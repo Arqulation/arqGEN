@@ -495,6 +495,8 @@ u32 mdColor(u32 index);  // a dot of the picture as 0x00rrggbb
 // compact row holds its line's pixels (320 or 256) from its first dot, and its last dot is MD_COMPACT
 // plus how many: no colour is that high.
 extern bool mdSparseDots;
+// The 68000's page table for Balanced and Fast emptied (the mode changed): made again as needed.
+void mdPagesLost(void);
 enum { MD_COMPACT = 0x10000 };
 
 static inline void mdCpuRaise(unsigned interrupt) {

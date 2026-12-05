@@ -1077,7 +1077,7 @@ u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 
 void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (address <= 0x3fffff || (address >= 0xa13000 && address <= 0xa1ffff)) {
-		pagesMade = false;  // (a bank, the save RAM or the boot ROM may be switched)
+		mdPagesLost();  // (a bank, the save RAM or the boot ROM may be switched)
 	}
 	catchUpFor(address);
 	sync32x(address);
@@ -1123,6 +1123,10 @@ static inline const u16* plainRom(u32 address) {
 static const u16* readPages[256];
 
 static void makePages(void) {
+	pagesMade = true;
+	if (arq_genMode == MODE_EXACT) {
+		return;  // (the table stays empty: every read the long way)
+	}
 	for (u32 page = 0; page < 256; ++page) {
 		u32 address = page << 16;
 		const u16* first = NULL;
@@ -1135,32 +1139,18 @@ static void makePages(void) {
 		}
 		readPages[page] = first;
 	}
-	pagesMade = true;
+}
+
+// The table emptied, to be made again at the next read the long way.
+void mdPagesLost(void) {
+	memset(readPages, 0, sizeof(readPages));
+	pagesMade = false;
 }
 
 
-static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
-	if (arq_genMode != MODE_EXACT && !md.bus.acquired) {
-		if (!pagesMade) {
-			makePages();
-		}
-		// (straight, unless a refresh falls on it: the RAM's every 132 clocks, the cartridge's 128)
-		const u16* page = readPages[address >> 16 & 0xff];
-		if (page && (address & 0xffffff) >= 0xe00000) {
-			while (md.cpu.refresh.ram >= 132) {
-				md.cpu.refresh.ram -= 132;
-			}
-			if (md.cpu.refresh.ram < 113) {
-				return page[address >> 1 & 0x7fff];
-			}
-		} else if (page) {
-			while (md.cpu.refresh.external >= 128) {
-				md.cpu.refresh.external -= 128;
-			}
-			if (md.cpu.refresh.external < 121) {
-				return page[address >> 1 & 0x7fff];
-			}
-		}
+static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
+	if (arq_genMode != MODE_EXACT && !pagesMade) {
+		makePages();
 	}
 	while (md.bus.acquired) {
 		mdCpuWait(1);
@@ -1184,6 +1174,22 @@ static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
 	}
 	// An open bus leaves the word last prefetched.
 	return mdBusRead(upper, lower, address, md.cpu.m68k.r.irc);
+}
+
+// (Balanced and Fast: straight from the page table, unless a refresh falls on the read: the RAM's every
+// 132 clocks, the cartridge's every 128.)
+static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
+	const u16* page = readPages[address >> 16 & 0xff];
+	if (page && !md.bus.acquired) {
+		if ((address & 0xffffff) >= 0xe00000) {
+			if (md.cpu.refresh.ram < 113) {
+				return page[address >> 1 & 0x7fff];
+			}
+		} else if (md.cpu.refresh.external < 121) {
+			return page[address >> 1 & 0x7fff];
+		}
+	}
+	return cpuReadSlow(upper, lower, address);
 }
 
 static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
@@ -1264,7 +1270,7 @@ void mdPower(bool reset) {
 	catchAt = 0;
 	waited = mdSoundDue = 0;
 	plainCart = !md.megaCD && !md.mega32X && md.cart.board == MD_BOARD_STANDARD && !md.cart.replayRom && !md.cart.upmem;
-	pagesMade = false;
+	mdPagesLost();
 	cartPower();
 	if (!reset && md.cart.replayRom) {
 		replayPatch(false);
@@ -1869,7 +1875,7 @@ void mdStateSave(u8* state) {
 }
 
 bool mdStateLoad(const u8* state, size_t size) {
-	pagesMade = false;
+	mdPagesLost();
 	mdRenderFence();  // nothing left drawing on the canvas
 	struct StateHeader h;
 	if (size < sizeof(h)) {

@@ -81,10 +81,10 @@ static bool sibling(const char* path, const char* extension, char* out, size_t s
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_gen_mode", "Mode", NULL,
-		"Exact runs as ares does, clock for clock. Balanced gives the same results, bringing the parts of "
-		"the console up to date only when the CPU can see them; faster. Fast lets the sound CPU run in "
-		"batches, fastest; its timing differences are too small to see or hear. Saved states load in any "
-		"mode. (So far only the Mega Drive's Balanced and Fast differ from Exact.)",
+		"Exact runs as ares does, clock for clock. Balanced runs the Mega Drive a line at a time, as Genesis "
+		"Plus GX does: much faster, with its timing as close as that. Fast is Balanced with the picture drawn "
+		"on a thread of its own. Saved states load in any mode. (The Master System, Game Gear and SG-1000 run "
+		"as Exact in every mode.)",
 		NULL, "system", { { "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
 	{ "arq_gen_threads", "Fast Mode Threads", NULL,
 		"Fast mode's picture drawn on a thread of its own, as the device's cores allow. Off keeps it on the "
@@ -242,6 +242,7 @@ static int percent(const char* key) {
 static void readOptions(void) {
 	optionsRefresh(environment);
 	arq_genMode = optionIs(environment, "arq_gen_mode", "Exact") ? MODE_EXACT : optionIs(environment, "arq_gen_mode", "Balanced") ? MODE_BALANCED : MODE_FAST;
+	mdPagesLost();
 	mdRenderThreads(!optionIs(environment, "arq_gen_threads", "Off"));
 	psgVolume = percent("arq_gen_psg_volume") / 100.0;
 	fmVolume = percent("arq_gen_fm_volume") / 100.0;
