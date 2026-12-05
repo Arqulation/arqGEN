@@ -16,16 +16,18 @@ set(APP_MIME application/x-genesis-rom application/x-sms-rom application/x-gameg
 # The console's screen: the window is a multiple of it before a game says its own.
 set(APP_WINDOW 320 224)
 # The game list's files (archives too), and what's looked for inside an archive.
-set(APP_EXTENSIONS md gen bin smd 32x cue chd iso m3u sms gg sg sc zip)
+set(APP_EXTENSIONS md gen bin smd 32x cue chd iso m3u sms gg sg sc zip 7z)
 set(APP_ARCHIVED md gen bin smd 32x sms gg sg sc cue iso)
 # The systems: each one's key (its folder setting is <key>_folder), name, and the folder names it's
-# found by in the Games folder (its key and these, any case).
+# found by in the Games folder (its key and these, any case): ROCKNIX's (genesis, megadrive, its
+# -japan and hack folders, segacd, megacd, sega32x, mastersystem, gamegear, sg-1000), ES-DE's (the jp
+# and na folders, mark3), Batocera's (sg1000) and the short names of Onion and GarlicOS.
 set(APP_SYSTEMS megadrive segacd sega32x mastersystem gamegear sg1000)
-set(APP_SYSTEM_megadrive "Mega Drive" genesis md "mega drive" "sega genesis" "sega mega drive")
-set(APP_SYSTEM_segacd "Mega CD" megacd "sega cd" "mega cd" "sega mega cd")
-set(APP_SYSTEM_sega32x "32X" 32x "sega 32x")
-set(APP_SYSTEM_mastersystem "Master System" sms "master system" "sega master system" mark3)
-set(APP_SYSTEM_gamegear "Game Gear" gg "game gear" "sega game gear")
+set(APP_SYSTEM_megadrive "Mega Drive" genesis megadrive-japan megadrivejp megadriveh genh md gen "mega drive" "sega genesis" "sega mega drive")
+set(APP_SYSTEM_segacd "Mega CD" megacd megacdjp "sega cd" "mega cd" "sega mega cd" "mega-cd")
+set(APP_SYSTEM_sega32x "32X" 32x sega32xjp sega32xna "sega 32x")
+set(APP_SYSTEM_mastersystem "Master System" sms ms mark3 markiii "master system" "sega master system")
+set(APP_SYSTEM_gamegear "Game Gear" gg ggh "game gear" "sega game gear")
 set(APP_SYSTEM_sg1000 "SG-1000" sg-1000 sc3000 sc-3000 "sega sg-1000")
 # The keyboard's default keys, as SDL names them (NONE for none), in libretro's order: B, Y, Select,
 # Start, Up, Down, Left, Right, A, X, L, R, L2, R2, L3, R3. APP_BUTTON_NAMES names them in the menus
