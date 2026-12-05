@@ -379,6 +379,19 @@ static inline i32 clampBits(i32 x, i32 limit) {
 	return x > limit - 1 ? limit - 1 : x < -limit ? -limit : x;
 }
 
+// A channel whose operators are all released to silence, keyed off, without SSG-EG, and whose last
+// outputs were all 0: each sample it is clocked it would only move its phases on (which a key-on resets)
+// and give 0 again.
+static inline bool quiet(const struct Ym2612Operator* op) {
+	for (int n = 0; n < 4; ++n) {
+		if (op[n].keyOn | op[n].keyLine | op[n].ssg.enable | op[n].output | op[n].prior || op[n].envelope.state != Release ||
+		    op[n].envelope.value != 0x3ff) {
+			return false;
+		}
+	}
+	return !op[0].priorBuffer;
+}
+
 void ym2612Clock(Y, i16 out[2]) {
 	i32 left = 0, right = 0;
 
@@ -428,6 +441,10 @@ void ym2612Clock(Y, i16 out[2]) {
 #define mod(n) (op[n].output & modMask)
 #define out(n) (op[n].output & sumMask)
 
+		i32 accumulator = 0;
+		if (quiet(op)) {
+			goto voice;  // (nothing it does can be heard, or matters once it is keyed on)
+		}
 		op[0].priorBuffer = op[0].prior;
 		for (int n = 0; n < 4; ++n) {
 			op[n].prior = op[n].output;
@@ -441,7 +458,6 @@ void ym2612Clock(Y, i16 out[2]) {
 		}
 
 		i32 feedback = modMask & ((op[0].prior + op[0].priorBuffer) >> (9 - channel->feedback));
-		i32 accumulator = 0;
 		op[0].output = (i16) wave(&op[0], (u32) (feedback * (channel->feedback > 0)));
 
 		// The operators run in the order 0-2-1-3, so one's new output isn't there for the next.
@@ -499,6 +515,7 @@ void ym2612Clock(Y, i16 out[2]) {
 #undef mod
 #undef out
 
+	voice:;
 		i32 voiceData = clampBits(accumulator, 1 << 13) & outMask;
 		if (y->dac.enable && c == 5) {
 			voiceData = ((i32) y->dac.sample - 0x80) * 64;

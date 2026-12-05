@@ -46,6 +46,7 @@ struct M68kEa {
 };
 struct M68kOp {
 	u16 handler, a, b;
+	u16 fast;  // its case in m68kExecuteFast (m68k-fast.inc)
 };
 static struct M68kOp m68kOps[65536];
 
@@ -66,7 +67,7 @@ ALWAYS struct M68kEa m_unpackEa(u32 packed) {
 }
 
 static void m68kBind(u32 opcode, u32 handler, u32 a, u32 b) {
-	m68kOps[opcode & 0xffff] = (struct M68kOp) { (u16) handler, (u16) a, (u16) b };
+	m68kOps[opcode & 0xffff] = (struct M68kOp) { (u16) handler, (u16) a, (u16) b, 0 };
 }
 
 // traits.cpp
@@ -642,6 +643,7 @@ static bool m_supervisor(void) {
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "m68k-ops.inc"
+#include "m68k-fast.inc"
 #pragma GCC diagnostic pop
 
 static void m68kInterrupt(u32 vector, u32 priority) {
@@ -651,7 +653,7 @@ static void m68kInterrupt(u32 vector, u32 priority) {
 static void m68kInstruction(void) {
 	if (!m68k.r.stop) {
 		m68k.r.ird = m68k.r.ir;
-		m68kExecute(&m68kOps[m68k.r.ird]);
+		m68kExecuteFast(&m68kOps[m68k.r.ird]);
 	} else {
 		m_wait(1);
 	}
@@ -660,6 +662,9 @@ static void m68kInstruction(void) {
 static void m68kPower(void) {
 	if (!m68kOps[0x4e71].handler) {
 		m68kBuildTable();
+		for (u32 n = 0; n < 65536; ++n) {
+			m68kOps[n].fast = m68kFastOf(m68kOps[n].handler, m68kOps[n].a, m68kOps[n].b);
+		}
 	}
 	memset(&m68k.r, 0, sizeof(m68k.r));
 	m68k.r.i = 7;

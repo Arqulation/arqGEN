@@ -78,6 +78,7 @@ struct MdLine {
 	u32* out;  // where its first column goes on the canvas; for a CRAM dot, where the dot goes
 	u8 dot;    // a CRAM dot (its colour in "color") instead of a line
 	u8 wide, h40, top, den, interlace, field, shadowHighlight, background, vramMode;
+	u8 compact;  // drawn a dot a pixel from out (a compact row: see MD_COMPACT)
 	u8 hscrollMode, vscrollMode, nametableWidth, nametableHeight;
 	u16 vcounter, color;
 	struct {
@@ -490,6 +491,11 @@ void mdCartStandardWrite(unsigned upper, unsigned lower, u32 address, u16 data);
 void mdCartHblank(bool line);
 void mdCartVblank(bool line);
 u32 mdColor(u32 index);  // a dot of the picture as 0x00rrggbb
+// Balanced and Fast: whether lines may be drawn as compact rows, the frontend showing no side borders. A
+// compact row holds its line's pixels (320 or 256) from its first dot, and its last dot is MD_COMPACT
+// plus how many: no colour is that high.
+extern bool mdSparseDots;
+enum { MD_COMPACT = 0x10000 };
 
 static inline void mdCpuRaise(unsigned interrupt) {
 	md.cpu.state.interruptPending |= 1u << interrupt;

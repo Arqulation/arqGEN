@@ -127,7 +127,7 @@ extern bool m32xJitOn;
 void m32xSync(void);  // the 68000 lets the 32X catch up
 void m32xVblank(bool line);
 void m32xHblank(bool line);
-void m32xScanline(u32* pixels, u32 y);
+void m32xScanline(u32* pixels, u32 y, int dots);  // dots: a pixel's on the canvas (1: a compact row)
 u16 m32xCartRead(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xCartWrite(unsigned upper, unsigned lower, u32 address, u16 data);
 u16 m32xReadExternal(unsigned upper, unsigned lower, u32 address, u16 data);

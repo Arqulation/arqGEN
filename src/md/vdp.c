@@ -22,6 +22,12 @@
 
 #define v md.vdp
 
+bool mdSparseDots;
+// Balanced and Fast: until when a fill or copy done at once still shows as under way, and when each of
+// the FIFO's four last writes (written at once) would have left it, oldest first. Not in a state.
+static u64 lineDmaBusy;
+static u64 lineFifo[4];
+
 static inline u32 vcounter(void) {
 	return v.state.vcounter;
 }
@@ -219,6 +225,10 @@ void mdVdpIrqAcknowledge(unsigned level) {
 	}
 	if (level == 6 && v.irq.vblank.enable) {
 		v.irq.vblank.pending = 0;
+	}
+	if (arq_genMode != MODE_EXACT) {
+		v.irq.delay = 0;
+		irqPoll();
 	}
 }
 
@@ -1427,7 +1437,7 @@ static void frame(void) {
 	md.pending++;
 	// ares's screen clears a picture once it has been shown, so a frame is drawn on a blank one. (Fast
 	// draws over the last picture but one: each row shown is drawn again unless the screen's size changes.)
-	if (arq_genMode != MODE_FAST) {
+	if (arq_genMode == MODE_EXACT) {
 		memset(md.canvas, 0, sizeof(u32) * MD_SCREEN_WIDTH * md.rows);
 	}
 	// As ares's scheduler does when it leaves for a frame: every clock back by the one furthest behind.
@@ -1444,6 +1454,10 @@ static void frame(void) {
 	}
 	md.vdpDue -= reduce;
 	md.vdpUntil -= reduce;
+	lineDmaBusy = lineDmaBusy > reduce ? lineDmaBusy - reduce : 0;
+	for (int n = 0; n < 4; ++n) {
+		lineFifo[n] = lineFifo[n] > reduce ? lineFifo[n] - reduce : 0;
+	}
 	mdClocksReduced(reduce);
 	md.drawnFirst = ~0u, md.drawnLast = 0;
 }
@@ -1603,7 +1617,7 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 }
 
 // Sixteen pixels as dacColumn draws them (no shadow and highlight), from the layers' and sprites' pixels.
-static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, bool wide) {
+static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, bool wide, bool single) {
 	u8 index[16], backdrop[16];
 #if defined(VDP_SSE2) || defined(VDP_NEON)
 #if defined(VDP_SSE2)
@@ -1655,6 +1669,12 @@ static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8*
 		backdrop[n] = fg->backdrop;
 	}
 #endif
+	if (single) {
+		for (u32 n = 0; n < 16; ++n) {
+			out[n] = (u32) backdrop[n] << 11 | 1 << 9 | cram[index[n]];
+		}
+		return;
+	}
 	for (u32 n = 0; n < 16; ++n) {
 		u32 color = (u32) backdrop[n] << 11 | 1 << 9 | cram[index[n]];
 #if defined(VDP_SSE2)
@@ -1719,7 +1739,7 @@ void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const
 	u32 const pixels = l->wide ? 320 : 256;
 	if (!l->den || l->top) {
 		u32 px = 5 << 9 | cram[l->background & 63];
-		for (u32 n = 0; n < pixels * dots; ++n) {
+		for (u32 n = 0; n < (l->compact ? pixels : pixels * dots); ++n) {
 			l->out[n] = px;
 		}
 		return;
@@ -1728,9 +1748,21 @@ void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const
 	drawLayer(l, 0, a, vram, vsram);
 	drawLayer(l, 1, b, vram, vsram);
 	u32* out = l->out;
+	if (l->compact) {
+		if (!l->shadowHighlight) {
+			for (u32 x = 0; x < pixels; x += 16) {
+				composeColumn(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, l->wide, true);
+			}
+		} else {
+			for (u32 x = 0; x < pixels; ++x) {
+				out[x] = shadowPixel(a[16 + x], b[16 + x], l->sprites[x], l->background, cram);
+			}
+		}
+		return;
+	}
 	if (!l->shadowHighlight) {
 		for (u32 x = 0; x < pixels; x += 16, out += 16 * dots) {
-			composeColumn(out, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, l->wide);
+			composeColumn(out, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, l->wide, false);
 		}
 		return;
 	}
@@ -1842,12 +1874,19 @@ static void fastSprites(bool wide) {
 	}
 }
 
+// Balanced and Fast: the line drawn as a compact row (MD_COMPACT): not with side borders shown, nor a 32X
+// picture over a 256-wide line (which sits between its dots).
+static inline bool lineCompact(bool wide) {
+	return mdSparseDots && arq_genMode != MODE_EXACT && (wide || !md.mega32X);
+}
+
 static void fastLine(bool wide) {
 	if (v.dac.pixels < 0) {
 		return;
 	}
-	struct MdLine* l = mdLineNext(!md.mega32X);
-	l->out = &md.canvas[v.dac.active];
+	struct MdLine* l = mdLineNext(arq_genMode == MODE_FAST && !md.mega32X);  // (Balanced: drawn here)
+	l->compact = lineCompact(wide);
+	l->out = l->compact ? md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH : &md.canvas[v.dac.active];
 	l->dot = 0;
 	l->wide = wide, l->h40 = h40(), l->top = v.top, l->den = displayEnable();
 	l->interlace = v.io.interlaceMode == 3, l->field = v.state.field, l->vcounter = (u16) vcounter();
@@ -1977,7 +2016,7 @@ static bool line(void) {
 		fillBorder(14, 0x118, 0x15a);
 		if (md.mega32X && v.dac.pixels >= 0) {
 			// The 32X's picture goes over the line; on a 256-wide line it sits a little to the right.
-			m32xScanline(&md.canvas[v.dac.pixels + (wide ? 13 * 4 : 13 * 5 + 13)], vcounter());
+			m32xScanline(&md.canvas[v.dac.pixels + (wide ? 13 * 4 : 13 * 5 + 13)], vcounter(), 4);
 		}
 
 		TICK(false);
@@ -2078,10 +2117,218 @@ static bool line(void) {
 #undef FETCH
 }
 
+
+// Balanced and Fast: the line engine. The VDP steps a line at a time, at its three events: the line's
+// edge (hcounter 0: the vertical interrupt and the Z80's, and the line drawn at once), the counter's
+// tick (the horizontal interrupt's count) and the line's end. The ports reach its memories at once, a
+// DMA runs whole as it starts (the 68000 held for as long as the transfer would take), and what the
+// 68000 reads of the counters and the blanking is worked out from where it is in the line. v.pc is 1
+// between the edge and the tick, 2 after the tick; the VDP's clock is only ever at an event, so the
+// line's start is known from it.
+static inline bool lineEngine(void) {
+	return arq_genMode != MODE_EXACT;
+}
+
+static inline u32 lineClocks(bool wide) {
+	return wide && !v.latch.clockSelect ? 210 * 16 : 3420;
+}
+
+static inline u32 tickClocks(bool wide) {
+	return wide ? 0xa5 * 16 : 0x85 * 20;
+}
+
+static inline u64 lineStart(void) {
+	return md.vdpThread.clock - (v.pc == 2 ? (u64) tickClocks(v.latch.displayWidth) * md.vdpThread.scalar : 0);
+}
+
+// The counter and the blanking where the 68000 (or the Z80) is now, from the line's events.
+static void linePlace(void) {
+	if (!lineEngine() || (v.pc != 1 && v.pc != 2)) {
+		return;
+	}
+	bool wide = v.latch.displayWidth;
+	u64 now = md.active == MD_ACTIVE_APU ? md.apuThread.clock : md.cpuThread.clock;
+	u64 start = lineStart(), into = now > start ? (now - start) / md.vdpThread.scalar : 0;
+	u32 steps = wide ? 210 : 171, slot = (u32) (into * steps / lineClocks(wide));
+	slot = slot < steps ? slot : steps - 1;
+	u32 before = wide ? 0xb7 : 0x95;
+	u32 h = slot < before ? slot : (wide ? 0xe4 : 0xe9) + slot - before;
+	v.state.hcounter = h & 0xff;
+	v.state.hblank = wide ? h >= 0xb3 || h < 0x05 : h >= 0x93 || h < 0x05;
+}
+
+static void linePoll(void) {
+	v.irq.delay = 0;
+	irqPoll();
+}
+
+// A word through the data port, written at once (as the FIFO would write it).
+static void lineWrite(unsigned target, u32 address, u16 data) {
+	if (target == 1 && v.vram.mode == 0) {
+		vramWriteByte(address ^ 1, (u8) data);
+		vramWriteByte(address, (u8) (data >> 8));
+	} else if (target == 1) {
+		vramWriteByte(address | 1, (u8) data);
+	} else if (target == 3) {
+		cramWrite(address >> 1, data);
+	} else if (target == 5) {
+		vsramWrite(address >> 1, data);
+	}
+}
+
+// The free slots in a line for a DMA (a byte of VRAM each): GPGX's rates, with the display on and off.
+static u32 lineDmaRate(void) {
+	bool wide = v.latch.displayWidth, blank = v.state.vblank || !v.io.displayEnable;
+	return wide ? (blank ? 205 : 18) : (blank ? 167 : 16);
+}
+
+// A write through the data port takes its place in the FIFO, which empties a byte of VRAM (or a word of
+// CRAM or VSRAM) a free slot: the 68000 waits for room while all four places are taken.
+static void lineFifoWrite(unsigned target) {
+	if (md.active != MD_ACTIVE_CPU) {
+		return;
+	}
+	u64 now = md.cpuThread.clock;
+	if (lineFifo[0] > now) {
+		mdCpuWait((u32) ((lineFifo[0] - now) / md.vdpThread.scalar / 7) + 1);
+		now = md.cpuThread.clock;
+	}
+	u64 last = lineFifo[3] > now ? lineFifo[3] : now;
+	u64 cost = (u64) ((target & 0xf) == 1 ? 2 : 1) * lineClocks(v.latch.displayWidth) / lineDmaRate() * md.vdpThread.scalar;
+	lineFifo[0] = lineFifo[1], lineFifo[1] = lineFifo[2], lineFifo[2] = lineFifo[3];
+	lineFifo[3] = last + cost;
+}
+
+// A DMA, done as it starts (a fill once its data is written).
+static void lineDma(void) {
+	if (!v.command.pending) {
+		return;
+	}
+	if (v.dma.mode <= 1) {
+		u32 words = 0;
+		while (v.command.pending) {
+			u32 address = (v.dma.mode & 1) << 23 | v.dma.source << 1;
+			u16 data = mdBusAccessRead(1, 1, address & 0xffffff, 0);
+			lineWrite(v.command.target, v.command.address, data);
+			dmaNext();
+			++words;
+			if (--v.dma.length == 0) {
+				v.command.pending = 0;
+				v.dma.wait = 1;
+			}
+		}
+		v.dma.active = 0;
+		md.bus.acquired &= ~(u32) MD_BUS_VDPDMA;
+		// A word to VRAM takes two of the line's free slots (a byte each); to CRAM or VSRAM, one.
+		u32 slots = words * ((v.command.target & 0xf) == 1 ? 2 : 1);
+		u32 clocks = (u32) ((u64) slots * lineClocks(v.latch.displayWidth) / lineDmaRate() / 7);
+		if (md.active == MD_ACTIVE_CPU && clocks) {
+			mdCpuWait(clocks);
+		}
+	} else if (v.dma.mode == 3 || v.dma.read) {
+		// Done at once, but busy (the status's bit 1) for as long as it would take: a byte a free slot,
+		// a copy's every other one.
+		u32 bytes = 0;
+		bool copy = v.dma.mode == 3;
+		while (v.command.pending) {
+			copy ? dmaCopy() : dmaFill();
+			bytes += copy ? !v.dma.read : 1;
+		}
+		u64 now = md.active == MD_ACTIVE_APU ? md.apuThread.clock : md.cpuThread.clock;
+		lineDmaBusy = now + (u64) bytes * (copy ? 2 : 1) * lineClocks(v.latch.displayWidth) / lineDmaRate() * md.vdpThread.scalar;
+	}
+	v.dma.active = 0;
+	md.bus.acquired &= ~(u32) MD_BUS_VDPDMA;
+}
+
+// Up to md.vdpUntil, by events.
+static void lineRun(void) {
+	while (true) {
+		bool wide = v.latch.displayWidth;
+		u64 scalar = md.vdpThread.scalar;
+		if (v.pc != 1 && v.pc != 2) {
+			while (!fifoEmpty()) {  // (what Exact left in it)
+				fifoRun();
+			}
+			v.latch.displayWidth = v.io.displayWidth;
+			v.latch.clockSelect = v.io.clockSelect;
+			v.state.edclkPos = 0;
+			wide = v.latch.displayWidth;
+			v.dac.pixels = linePixels();
+			if (v.dac.pixels >= 0) {
+				u32 row = (u32) v.dac.pixels / MD_SCREEN_WIDTH;
+				md.drawnFirst = row < md.drawnFirst ? row : md.drawnFirst;
+				md.drawnLast = row > md.drawnLast ? row : md.drawnLast;
+			}
+			v.dac.active = v.dac.pixels < 0 ? -1 : v.dac.pixels + 13 * (wide ? 4 : 5);
+			v.state.hcounter = 0;
+			v.latch.displayEnable = v.io.displayEnable;
+			vedge();
+			hblankSet(0);
+			v.top = vcounter() == v.state.topline;
+			if (!lineCompact(wide)) {
+				fillBorder(13, 0x00b, 0x00d);
+				fastLine(wide);
+				fillBorder(14, 0x118, 0x15a);
+				if (md.mega32X && v.dac.pixels >= 0) {
+					m32xScanline(&md.canvas[v.dac.pixels + (wide ? 13 * 4 : 13 * 5 + 13)], vcounter(), 4);
+				}
+			} else if (v.dac.pixels >= 0) {
+				u32* row = md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH;
+				fastLine(wide);
+				if (md.mega32X) {
+					m32xScanline(row, vcounter(), 1);
+				}
+				row[MD_SCREEN_WIDTH - 1] = MD_COMPACT + (wide ? 320 : 256);
+			}
+			linePoll();
+			v.pc = 1;
+		}
+		u64 start = lineStart();
+		if (v.pc == 1) {
+			u64 at = start + scalar * tickClocks(wide);
+			if (md.vdpUntil < at) {
+				md.vdpHorizon = at;
+				return;
+			}
+			md.vdpThread.clock = at;
+			// The scroll values and the window for the next line, latched in their slots around the tick.
+			vscrollFetch();
+			v.state.hcounter = wide ? 0xa5 : 0x85;
+			vtick();
+			hblankSet(1);
+			windowBegin();
+			if (displayEnable()) {
+				hscrollFetch();
+			}
+			linePoll();
+			v.pc = 2;
+		}
+		u64 end = start + scalar * lineClocks(wide);
+		if (md.vdpUntil < end) {
+			md.vdpHorizon = end;
+			return;
+		}
+		md.vdpThread.clock = end;
+		v.pc = 0;
+		if (vcounter() == v.state.bottomline) {
+			v.latch.interlace = v.io.interlaceMode & 1;
+			v.latch.overscan = v.io.overscan;
+			frame();
+			v.state.field ^= 1;
+			updateScreenParams();
+		}
+	}
+}
+
 void mdVdpRun(void) {
 	u8 active = md.active;
 	md.active = MD_ACTIVE_VDP;
-	while (!line()) {
+	if (lineEngine()) {
+		lineRun();
+	} else {
+		while (!line()) {
+		}
 	}
 	md.active = active;
 }
@@ -2095,6 +2342,10 @@ void mdVdpSync(void) {
 	if (md.vdpThread.clock < md.vdpDue) {
 		md.vdpUntil = md.vdpDue;
 		mdVdpRun();
+	}
+	if (lineEngine()) {
+		linePlace();
+		return;
 	}
 	md.vdpHorizon = 0;
 	mdCatchNow();
@@ -2143,15 +2394,20 @@ static u16 readControlPort(void) {
 	v.command.latch = 0;
 	u16 result = 0;
 	result |= (u16) (pal() << 0);
-	result |= (u16) (v.command.pending << 1);
+	result |= (u16) ((v.command.pending || (arq_genMode != MODE_EXACT && md.cpuThread.clock < lineDmaBusy)) << 1);
 	result |= (u16) (v.state.hblank << 2);
 	result |= (u16) ((v.state.vblank || !displayEnable()) << 3);
 	result |= (u16) (((v.io.interlaceMode & 1) && v.state.field) << 4);
 	result |= (u16) (v.sprite.collision << 5);
 	result |= (u16) (v.sprite.overflow << 6);
 	result |= (u16) (v.irq.vblank.pending << 7);
-	result |= (u16) (fifoFull() << 8);
-	result |= (u16) (fifoEmpty() << 9);
+	if (arq_genMode != MODE_EXACT) {
+		result |= (u16) ((md.cpuThread.clock < lineFifo[0]) << 8);
+		result |= (u16) ((md.cpuThread.clock >= lineFifo[3]) << 9);
+	} else {
+		result |= (u16) (fifoFull() << 8);
+		result |= (u16) (fifoEmpty() << 9);
+	}
 	result |= md.cpu.m68k.r.irc & 0xfc00;  // open bus
 	v.sprite.collision = 0;
 	v.sprite.overflow = 0;
@@ -2320,6 +2576,11 @@ u16 mdVdpRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	switch (address & 0x1c) {
 	case 0x00:
 		mdVdpReadDataBegin();
+		if (lineEngine()) {
+			while (!slotFull(&v.prefetch.slot)) {
+				prefetchRun();
+			}
+		}
 		while (!mdVdpPrefetchFull()) {
 			mdCpuWait(1);
 		}
@@ -2340,6 +2601,18 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	switch (address & 0x1c) {
 	case 0x00:
 		mdVdpWriteDataBegin();
+		if (lineEngine()) {
+			lineFifoWrite(v.command.target);
+			lineWrite(v.command.target, v.command.address, data);
+			v.command.address = (v.command.address + v.command.increment) & 0x1ffff;
+			if (v.command.pending && v.dma.mode == 2) {
+				v.dma.data = data;
+				v.dma.read = 1;
+				v.dma.wait = 0;
+				lineDma();
+			}
+			return;
+		}
 		if (mdVdpFifoFull()) {
 			md.bus.acquired |= MD_BUS_VDPFIFO;
 			while (mdVdpFifoFull()) {
@@ -2351,12 +2624,19 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		return;
 	case 0x04:
 		writeControlPort(data);
+		if (lineEngine()) {
+			if (v.command.pending && v.dma.mode != 2) {
+				v.dma.wait = 0;
+				lineDma();
+			}
+			linePoll();
+		}
 		return;
 	case 0x10:
 	case 0x14:
 		// A byte written to an even address doesn't reach the PSG.
 		if (lower) {
-			u64 due = arq_genMode == MODE_FAST ? md.apuThread.clock : mdSoundDue;
+			u64 due = arq_genMode != MODE_EXACT ? md.apuThread.clock : mdSoundDue;
 			if (arq_genMode != MODE_EXACT && md.active == MD_ACTIVE_APU && md.psgThread.clock < due) {
 				mdPsgRunTo(due);  // Balanced and Fast: the PSG is behind the Z80 that writes to it
 			}

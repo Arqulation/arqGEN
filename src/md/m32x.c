@@ -138,9 +138,9 @@ static void fill(void) {
 	}
 }
 
-static inline void plot(u32* output, u16 color) {
+static inline void plot(u32* output, u16 color, int dots) {
 	unsigned throughbit = color >> 15;
-	for (int i = 0; i < 4; ++i) {
+	for (int i = 0; i < dots; ++i) {
 		unsigned backdrop = output[i] >> 11 & 1;
 		if (m32x.vdp.latch.priority == 0) {
 			if (throughbit || backdrop) {
@@ -153,7 +153,7 @@ static inline void plot(u32* output, u16 color) {
 }
 
 // A line of the picture, over the Mega Drive's: four of its dots to a pixel.
-void m32xScanline(u32* pixels, u32 y) {
+void m32xScanline(u32* pixels, u32 y, int dots) {
 	if (y >= (m32x.vdp.latch.lines ? 240u : 224u)) {
 		return;
 	}
@@ -163,11 +163,11 @@ void m32xScanline(u32* pixels, u32 y) {
 		for (u32 x = 0; x < 320; ++x) {
 			u16 word = fbram[(address + ((x + m32x.vdp.latch.dotshift) >> 1)) & 0xffff];
 			u8 color = (x + m32x.vdp.latch.dotshift) & 1 ? (u8) word : (u8) (word >> 8);
-			plot(&pixels[x * 4], m32x.vdp.cram[color]);
+			plot(&pixels[x * dots], m32x.vdp.cram[color], dots);
 		}
 	} else if (m32x.vdp.latch.mode == 2) {
 		for (u32 x = 0; x < 320; ++x) {
-			plot(&pixels[x * 4], fbram[address++]);
+			plot(&pixels[x * dots], fbram[address++], dots);
 		}
 	} else if (m32x.vdp.latch.mode == 3) {
 		for (u32 x = 0; x < 320;) {
@@ -176,7 +176,7 @@ void m32xScanline(u32* pixels, u32 y) {
 			u16 pixel = m32x.vdp.cram[word & 0xff];
 			u32 count = length + 1 < 320 - x ? length + 1 : 320 - x;
 			for (u32 repeat = 0; repeat < count; ++repeat) {
-				plot(&pixels[x * 4], pixel);
+				plot(&pixels[x * dots], pixel, dots);
 				x++;
 			}
 		}
@@ -281,7 +281,7 @@ static int stepTry(struct M32xCpu* c, u32 clocks) {
 		advance(c, clocks);
 		c->stage = 2;
 		if (c->cyclesUntilSh2Sync <= 0) {
-			c->cyclesUntilSh2Sync = arq_genMode == MODE_FAST ? 64 : 10;  // (Fast: coarser, as in md.c)
+			c->cyclesUntilSh2Sync = arq_genMode != MODE_EXACT ? 64 : 10;  // (Fast: coarser, as in md.c)
 			c->stage = 1;
 		}
 	}
@@ -303,7 +303,7 @@ static int stepTry(struct M32xCpu* c, u32 clocks) {
 	if (c->stage == 2) {
 		c->stage = 4;
 		if (c->cyclesUntilM68kSync <= 0) {
-			c->cyclesUntilM68kSync = arq_genMode == MODE_FAST ? 256 : 50;
+			c->cyclesUntilM68kSync = arq_genMode != MODE_EXACT ? 256 : 50;
 			c->stage = 3;
 		}
 	}
@@ -327,7 +327,7 @@ static inline void step(struct M32xCpu* c, u32 clocks) {
 		return;
 	}
 	// no handover can come of it (Fast hands over only between units: see run)
-	if ((c->stage == 0 && c->cyclesUntilSh2Sync > (i32) clocks && c->cyclesUntilM68kSync > (i32) clocks) || (arq_genMode == MODE_FAST && c->stage == 0)) {
+	if ((c->stage == 0 && c->cyclesUntilSh2Sync > (i32) clocks && c->cyclesUntilM68kSync > (i32) clocks) || (arq_genMode != MODE_EXACT && c->stage == 0)) {
 		advance(c, clocks);
 	} else {
 		stepNow(c, clocks);
@@ -847,7 +847,7 @@ wdt:
 }
 
 static inline u32 leanBudget(const struct M32xCpu* c) {
-	if (arq_genMode == MODE_FAST) {
+	if (arq_genMode != MODE_EXACT) {
 		// (Fast: up to the 68000's clock, at which it hands back: see fastHandover)
 		u64 m68k = md.cpuThread.clock > c->thread.clock ? (md.cpuThread.clock - c->thread.clock) / c->thread.scalar : 0;
 		u32 sync = c->cyclesUntilSh2Sync > 1 ? (u32) c->cyclesUntilSh2Sync - 1 : 0;
@@ -1070,7 +1070,7 @@ static int leanRun(struct M32xCpu* c) {
 				u32 n = 16, per = 2;
 				if (opcode == 0xaffe ? braToItself(l, address, opcode) : countdown(S, l, address, opcode, &n, &per)) {
 					u32 turns = n < 16 ? S->regs.R[n] - 1 : ~0u;
-					if (arq_genMode == MODE_FAST && !c->nested && turns) {
+					if (arq_genMode != MODE_EXACT && !c->nested && turns) {
 						// (Fast: parked instead, on past the others)
 						advance(c, used);
 						used = 0;
@@ -1095,10 +1095,10 @@ static int leanRun(struct M32xCpu* c) {
 		if (used) {
 			advance(c, used);
 		}
-		if (used < budget || (arq_genMode == MODE_FAST && !budget)) {
+		if (used < budget || (arq_genMode != MODE_EXACT && !budget)) {
 			return STEP_DONE;
 		}
-		if (arq_genMode == MODE_FAST) {
+		if (arq_genMode != MODE_EXACT) {
 			continue;
 		}
 		// Then one at a time, the timers counting or a handover coming in its clock.
@@ -1132,7 +1132,7 @@ static int leanRun(struct M32xCpu* c) {
 		}
 		if (c->cyclesUntilSh2Sync > 1 && c->cyclesUntilM68kSync > 1) {
 			advance(c, 1);
-		} else if (arq_genMode == MODE_FAST) {
+		} else if (arq_genMode != MODE_EXACT) {
 			return STEP_DONE;  // the handover, between units (run)
 		} else {
 			// A handover may come of the clock: the unit as run would leave it, with what it looked at.
@@ -1232,7 +1232,7 @@ static NOINLINE void run(struct M32xCpu* c) {
 			c->sh.regs = c->start;
 			c->sh.exceptions = c->startExceptions;
 		} else {
-			if (arq_genMode == MODE_FAST && fastUnits(c)) {
+			if (arq_genMode != MODE_EXACT && fastUnits(c)) {
 				fastHandover(c);
 				continue;
 			}
@@ -1248,7 +1248,7 @@ static NOINLINE void run(struct M32xCpu* c) {
 		c->at = 0;
 		unit(c);
 		c->running = false;
-		if (arq_genMode == MODE_FAST) {
+		if (arq_genMode != MODE_EXACT) {
 			fastHandover(c);
 		}
 	}

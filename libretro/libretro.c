@@ -249,6 +249,7 @@ static void readOptions(void) {
 	pwmVolume = percent("arq_gen_pwm_volume") / 100.0;
 	bordersMode = optionIs(environment, "arq_gen_borders", "Top and bottom") ? 1 : optionIs(environment, "arq_gen_borders", "Sides") ? 2
 	              : optionIs(environment, "arq_gen_borders", "Shown") ? 3 : 0;
+	mdSparseDots = bordersMode < 2;
 	leftBar = optionIs(environment, "arq_gen_left_bar", "Left") ? 1 : optionIs(environment, "arq_gen_left_bar", "Both sides") ? 2 : 0;
 	ggExtended = optionIs(environment, "arq_gen_gg_extended", "On");
 	singleField = optionIs(environment, "arq_gen_interlace", "Single field");
@@ -667,10 +668,23 @@ static struct Shown drawPicture(void) {
 			if (weave && (r & 1) != drawn) {
 				continue;
 			}
-			const u32* from = md.shown + (size_t) (first + r * step) * MD_SCREEN_WIDTH + x;
+			const u32* row = md.shown + (size_t) (first + r * step) * MD_SCREEN_WIDTH;
 			u16* to = output + (size_t) r * OUTPUT_WIDTH;
-			for (u32 c = 0; c < shown.width; ++c) {
-				to[c] = colors[from[c * 4] & 0xffff];
+			u32 compact = row[MD_SCREEN_WIDTH - 1];
+			if (compact == MD_COMPACT + 320 && shown.width == 320) {
+				for (u32 c = 0; c < 320; ++c) {
+					to[c] = colors[row[c] & 0xffff];
+				}
+			} else if (compact == MD_COMPACT + 256 && shown.width == 320) {
+				// (as the canvas's dots would show it: 320 columns from 256 pixels)
+				for (u32 c = 0; c < 320; ++c) {
+					to[c] = colors[row[c * 4 / 5] & 0xffff];
+				}
+			} else {
+				const u32* from = row + x;
+				for (u32 c = 0; c < shown.width; ++c) {
+					to[c] = colors[from[c * 4] & 0xffff];
+				}
 			}
 		}
 		// 320 dots of H40 make a 4:3 picture 224 lines high; the borders keep that pixel shape

@@ -112,6 +112,14 @@ static void mouseWrite(struct MdPort* port, unsigned n, u8 data) {
 	port->th = BIT(data, 6);
 }
 
+static NOINLINE void megasdStep(u32 clocks) {
+	md.megasd.counter += clocks;
+	while (md.megasd.counter >= md.frequency / 7.0 / 44100.0) {
+		md.megasd.counter -= md.frequency / 7.0 / 44100.0;
+		mdMegasdSample();
+	}
+}
+
 static inline void cpuStep(u32 clocks) {
 	if (md.cpu.state.stolenMcycles >= 7) {
 		clocks += (u32) (md.cpu.state.stolenMcycles / 7);
@@ -126,21 +134,19 @@ static inline void cpuStep(u32 clocks) {
 	md.cpuThread.clock += md.cpuThread.scalar * clocks;
 	md.cpu.cyclesUntilFullSync -= (int) clocks;
 	if (md.megasd.disc) {
-		md.megasd.counter += clocks;
-		while (md.megasd.counter >= md.frequency / 7.0 / 44100.0) {
-			md.megasd.counter -= md.frequency / 7.0 / 44100.0;
-			mdMegasdSample();
-		}
+		megasdStep(clocks);
 	}
 }
 
 // Balanced: the clock before which the 68000 runs on alone (0: it doesn't). Not in a state.
 static u64 catchAt;
+// Balanced and Fast: whether readPages (below) are made for what the cartridge maps now.
+static bool pagesMade;
 
 // The parts behind the 68000 catch up with it, in ares's order.
 static void catchUp(void) {
 	if (md.apuThread.clock < md.cpuThread.clock) {
-		if (arq_genMode == MODE_FAST && !md.apu.running && !md.bus.acquired) {
+		if (arq_genMode != MODE_EXACT && !md.apu.running && !md.bus.acquired) {
 			mdApuRunFast();
 		} else {
 			mdApuRun();
@@ -159,7 +165,7 @@ static void catchUp(void) {
 	}
 	if (md.cpu.cyclesUntilFullSync <= 0) {
 		// (Fast syncs the 32X's SH-2s more coarsely, and before the 68000 reaches the 32X: mdBusRead.)
-		md.cpu.cyclesUntilFullSync = arq_genMode == MODE_FAST && md.mega32X ? 128 : md.cpu.minCyclesBetweenSyncs;
+		md.cpu.cyclesUntilFullSync = arq_genMode != MODE_EXACT && md.mega32X ? 128 : md.cpu.minCyclesBetweenSyncs;
 		for (int n = 0; n < 2; ++n) {
 			if ((md.ports[n].device == MD_PAD_FIGHTING || md.ports[n].device == MD_PAD_MOUSE) && md.padThread[n].clock < md.cpuThread.clock) {
 				padRun(n);
@@ -177,7 +183,7 @@ static void catchUp(void) {
 	}
 	// Balanced: nothing else is seen by the 68000 before the VDP's next line event but through the bus, and
 // the Z80 (cpuWait).
-	catchAt = arq_genMode != MODE_EXACT && !md.mega32X && (!md.megaCD || arq_genMode == MODE_FAST) && md.cart.board != MD_BOARD_SVP ? md.vdpHorizon : 0;
+	catchAt = arq_genMode != MODE_EXACT && !md.mega32X && md.cart.board != MD_BOARD_SVP ? md.vdpHorizon : 0;
 }
 
 // The 68000's clock moved on, and the parts behind it catch up.
@@ -187,17 +193,17 @@ static void catchUp(void) {
 u64 mdSoundDue;
 static u64 waited;  // the 68000's clock at its last wait
 
+static NOINLINE void cpuCatchUp(u64 before) {
+	mdSoundDue = before;
+	catchUp();
+}
+
 static inline void cpuWait(u32 clocks) {
 	u64 before = waited;
 	cpuStep(clocks);
 	waited = md.cpuThread.clock;
 	if (md.cpuThread.clock >= catchAt) {
-		mdSoundDue = before;
-		catchUp();
-	} else if (arq_genMode == MODE_BALANCED && md.apuThread.clock < md.cpuThread.clock) {
-		mdSoundDue = md.vdpDue = before;
-		mdApuRun();
-		md.vdpDue = md.cpuThread.clock;
+		cpuCatchUp(before);
 	}
 }
 
@@ -1052,7 +1058,7 @@ static inline void catchUpFor(u32 address) {
 
 // Fast: the 32X's SH-2s brought up to the 68000 before it reaches the 32X (its frame buffer or registers).
 static inline void sync32x(u32 address) {
-	if (arq_genMode == MODE_FAST && md.mega32X && md.active == MD_ACTIVE_CPU &&
+	if (arq_genMode != MODE_EXACT && md.mega32X && md.active == MD_ACTIVE_CPU &&
 	    ((address >= 0x840000 && address <= 0x87ffff) || (address >= 0xa15100 && address <= 0xa153ff))) {
 		m32xSync();
 	}
@@ -1070,6 +1076,9 @@ u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
+	if (address <= 0x3fffff || (address >= 0xa13000 && address <= 0xa1ffff)) {
+		pagesMade = false;  // (a bank, the save RAM or the boot ROM may be switched)
+	}
 	catchUpFor(address);
 	sync32x(address);
 	int clocks = mdBusRefreshBegin(address);
@@ -1108,7 +1117,51 @@ static inline const u16* plainRom(u32 address) {
 	return c->romBank[address >> 19] > 0x3f || offset >= c->romSize * 2 ? NULL : &c->rom[offset >> 1 & c->romMask];
 }
 
+// Balanced and Fast: where each 64 KiB of the 68000's space reads straight from (the RAM, a plain
+// cartridge's ROM), or NULL for the long way. Made again after anything goes the long way to write
+// (a bank, the save RAM or the boot ROM switched), or the game or a state is loaded.
+static const u16* readPages[256];
+
+static void makePages(void) {
+	for (u32 page = 0; page < 256; ++page) {
+		u32 address = page << 16;
+		const u16* first = NULL;
+		if (address >= 0xe00000) {
+			first = md.cpu.ram;
+		} else if (address <= 0x3fffff && md.cart.sramSize && address < md.cart.sramAddr + md.cart.sramSize && address + 0x10000 > md.cart.sramAddr) {
+			first = NULL;
+		} else if ((first = plainRom(address)) && plainRom(address + 0xfffe) != first + 0x7fff) {
+			first = NULL;
+		}
+		readPages[page] = first;
+	}
+	pagesMade = true;
+}
+
+
 static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
+	if (arq_genMode != MODE_EXACT && !md.bus.acquired) {
+		if (!pagesMade) {
+			makePages();
+		}
+		// (straight, unless a refresh falls on it: the RAM's every 132 clocks, the cartridge's 128)
+		const u16* page = readPages[address >> 16 & 0xff];
+		if (page && (address & 0xffffff) >= 0xe00000) {
+			while (md.cpu.refresh.ram >= 132) {
+				md.cpu.refresh.ram -= 132;
+			}
+			if (md.cpu.refresh.ram < 113) {
+				return page[address >> 1 & 0x7fff];
+			}
+		} else if (page) {
+			while (md.cpu.refresh.external >= 128) {
+				md.cpu.refresh.external -= 128;
+			}
+			if (md.cpu.refresh.external < 121) {
+				return page[address >> 1 & 0x7fff];
+			}
+		}
+	}
 	while (md.bus.acquired) {
 		mdCpuWait(1);
 	}
@@ -1211,6 +1264,7 @@ void mdPower(bool reset) {
 	catchAt = 0;
 	waited = mdSoundDue = 0;
 	plainCart = !md.megaCD && !md.mega32X && md.cart.board == MD_BOARD_STANDARD && !md.cart.replayRom && !md.cart.upmem;
+	pagesMade = false;
 	cartPower();
 	if (!reset && md.cart.replayRom) {
 		replayPatch(false);
@@ -1815,6 +1869,7 @@ void mdStateSave(u8* state) {
 }
 
 bool mdStateLoad(const u8* state, size_t size) {
+	pagesMade = false;
 	mdRenderFence();  // nothing left drawing on the canvas
 	struct StateHeader h;
 	if (size < sizeof(h)) {

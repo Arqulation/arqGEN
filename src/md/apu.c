@@ -26,7 +26,7 @@
 // instruction: see apuLoop.)
 #define STEP(clocks, id) \
 	md.apuThread.clock += md.apuThread.scalar * (clocks); \
-	if (md.cpuThread.clock < md.apuThread.clock && (arq_genMode != MODE_FAST || (id) == 2 || (id) == 3)) { \
+	if (md.cpuThread.clock < md.apuThread.clock && (arq_genMode == MODE_EXACT || (id) == 2 || (id) == 3)) { \
 		APU.stage = (id); \
 		YIELD_JUMP(APU.yield); \
 	} \
@@ -65,7 +65,7 @@ static inline bool observe(bool value, bool* fresh) {
 
 // Balanced: the YM2612 is behind the Z80 that reaches it.
 static inline void opn2Sync(void) {
-	u64 due = arq_genMode == MODE_FAST ? md.apuThread.clock : mdSoundDue;
+	u64 due = arq_genMode != MODE_EXACT ? md.apuThread.clock : mdSoundDue;
 	if (arq_genMode != MODE_EXACT && md.active == MD_ACTIVE_APU && md.opn2Thread.clock < due) {
 		mdOpn2RunTo(due);
 	}
@@ -287,7 +287,7 @@ static void apuMain(void) {
 // Until the Z80 is ahead of the 68000.
 static NOINLINE void apuLoop(void) {
 	while (true) {
-		if (arq_genMode == MODE_FAST && !md.apu.running && md.cpuThread.clock < md.apuThread.clock) {
+		if (arq_genMode != MODE_EXACT && !md.apu.running && md.cpuThread.clock < md.apuThread.clock) {
 			return;
 		}
 		if (md.apu.running) {
