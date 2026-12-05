@@ -1,6 +1,6 @@
 display_name = "Sega - MS/GG/MD/CD/32X (arqGEN)"
 authors = "Magnominus"
-supported_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc"
+supported_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|zip|7z"
 corename = "arqGEN"
 manufacturer = "Sega"
 categories = "Emulator"

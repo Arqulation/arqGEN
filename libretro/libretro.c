@@ -5,6 +5,7 @@
 #include "options.h"
 #include "patch.h"
 
+#include "archive.h"
 #include "compactdisc.h"
 #include "md/m32x.h"
 #include "md/mcd.h"
@@ -14,6 +15,7 @@
 
 #include "composite.h"
 #include "files.h"
+#include "unpack.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -39,6 +41,10 @@ static int systemKind;
 static bool loaded;
 static struct CompactDisc* disc;
 static char gamePath[4096];
+// The name the game is known by for which console it's for: its path's, or in an archive its file's
+static char kindPath[4096];
+// A disc in a .zip or .7z, open while it plays
+static struct Archive* archive;
 
 static bool megaDrive(void) {
 	return systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
@@ -1575,6 +1581,9 @@ void retro_set_environment(retro_environment_t cb) {
 	}
 	bool noGame = false;
 	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
+	// RetroArch 1.22.2 extracts archives despite block_extract unless asked for their path
+	static const struct retro_system_content_info_override archives[] = {{"zip|7z", true, false}, {NULL, false, false}};
+	cb(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void*) archives);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t cb) {
@@ -1613,9 +1622,9 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqGEN";
 	info->library_version = "1.0";
-	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc";
+	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|zip|7z";
 	info->need_fullpath = true;
-	info->block_extract = false;
+	info->block_extract = true;
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
@@ -1686,7 +1695,7 @@ static bool loadMd(void) {
 	md.megasdSample = mdplusStereo;
 	const char* name = strrchr(gamePath, '/') ? strrchr(gamePath, '/') + 1 : gamePath;
 
-	if (arqHasExtension(gamePath, "cue") || arqHasExtension(gamePath, "chd") || arqHasExtension(gamePath, "iso") || arqHasExtension(gamePath, "m3u")) {
+	if (arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u")) {
 		systemKind = SYSTEM_MCD;
 		readPlaylist();
 		disc = compactDiscOpen(discPaths[discIndex]);
@@ -1710,7 +1719,7 @@ static bool loadMd(void) {
 		free(bios);
 		return ok;
 	}
-	if (arqHasExtension(gamePath, "32x")) {
+	if (arqHasExtension(kindPath, "32x")) {
 		systemKind = SYSTEM_32X;
 		size_t vectorsSize = 0, masterSize = 0, slaveSize = 0;
 		u8* vectors = systemFile("32X_G_BIOS.BIN", &vectorsSize);
@@ -1790,10 +1799,10 @@ static bool loadMd(void) {
 }
 
 static bool loadMs(void) {
-	bool gg = arqHasExtension(gamePath, "gg");
+	bool gg = arqHasExtension(kindPath, "gg");
 	systemKind = gg ? SYSTEM_GG : SYSTEM_MS;
 	struct MsGame identity;
-	msIdentify(game, gameSize, gg, arqHasExtension(gamePath, "sms"), &identity);
+	msIdentify(game, gameSize, gg, arqHasExtension(kindPath, "sms"), &identity);
 	int region = msRegion(identity.regions);
 	if (optionIs(environment, "arq_gen_region", "NTSC-U")) {
 		region = MS_NTSC_U;
@@ -1828,7 +1837,7 @@ static bool loadMs(void) {
 }
 
 static bool loadSg(void) {
-	systemKind = arqHasExtension(gamePath, "sc") ? SYSTEM_SC : SYSTEM_SG;
+	systemKind = arqHasExtension(kindPath, "sc") ? SYSTEM_SC : SYSTEM_SG;
 	sgSetModel(systemKind == SYSTEM_SC ? SG_SC3000 : SG_SG1000);
 	sg.psgSample = psgMono;
 	return sgLoad(game, gameSize, optionIs(environment, "arq_gen_region", "PAL") ? SG_PAL : SG_NTSC);
@@ -1924,9 +1933,30 @@ bool retro_load_game(const struct retro_game_info* info) {
 	if (!environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
 		return false;
 	}
-	bool cd = arqHasExtension(gamePath, "cue") || arqHasExtension(gamePath, "chd") || arqHasExtension(gamePath, "iso") || arqHasExtension(gamePath, "m3u");
-	if (!cd) {
+	snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
+	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
+	if (archiveIs(gamePath)) {
+		static const char* const cartridges[] = {"md", "gen", "smd", "bin", "32x", "sms", "gg", "sg", "sc", NULL};
+		char name[1024];
+		game = unpackFile(gamePath, cartridges, name, sizeof(name), &gameSize);
+		if (game) {
+			snprintf(kindPath, sizeof(kindPath), "%s", name);
+		} else {
+			char text[512];
+			archive = archiveOpen(gamePath, ARCHIVE_IN_PLACE, NULL, text, sizeof(text));
+			if (!archive) {
+				loadError("%s", text);
+				return false;
+			}
+			snprintf(gamePath, sizeof(gamePath), "%s", archiveImage(archive));
+			snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
+		}
+	}
+	bool cd = arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u");
+	if (!cd && !game) {
 		game = arqReadFile(gamePath, &gameSize);
+	}
+	if (!cd) {
 		if (!game) {
 			loadError("Can't read the game.");
 			return false;
@@ -1939,9 +1969,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 		game = data;
 	}
 	bool ok;
-	if (arqHasExtension(gamePath, "sms") || arqHasExtension(gamePath, "gg")) {
+	if (arqHasExtension(kindPath, "sms") || arqHasExtension(kindPath, "gg")) {
 		ok = loadMs();
-	} else if (arqHasExtension(gamePath, "sg") || arqHasExtension(gamePath, "sc")) {
+	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc")) {
 		ok = loadSg();
 	} else {
 		ok = loadMd();
@@ -1950,6 +1980,8 @@ bool retro_load_game(const struct retro_game_info* info) {
 		if (!disc && systemKind != SYSTEM_MCD) {
 			loadError("Can't load the game.");
 		}
+		archiveClose(archive);
+		archive = NULL;
 		return false;
 	}
 	bool megaDrive = systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
@@ -1993,6 +2025,8 @@ void retro_unload_game(void) {
 	if (systemKind == SYSTEM_MCD) {
 		closeDiscs();
 	}
+	archiveClose(archive);
+	archive = NULL;
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 		msUnload();
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
