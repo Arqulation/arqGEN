@@ -628,6 +628,8 @@ struct Shown {
 static int shownLeft, shownTop;  // where the picture shown starts on an 8-bit system's canvas
 static int mdShownLeft = 105, mdShownTop = 11, mdActiveTop = 11;  // and on the Mega Drive's (in 1495ths and lines)
 static unsigned mdShownWidth = 1280, mdShownRows = 224;
+static bool wasInterlaced;   // the last frame drawn was, so its other field is in output to weave with
+static unsigned wovenWidth;  // and this wide
 static unsigned shownWidth = 256, shownHeight = 192;
 
 // The part of the canvas shown: ares's active area, with as much of the border as chosen.
@@ -656,7 +658,15 @@ static struct Shown drawPicture(void) {
 		mdShownLeft = (int) x, mdShownWidth = width;
 		mdShownTop = (int) y, mdShownRows = height;  // in lines, not the canvas's interlaced rows
 		mdActiveTop = pal ? 30 + 8 * !md.vdp.latch.overscan : 11;
+		// Woven, a frame has only its own field's lines (each is drawn on a fresh canvas): the other
+		// field's are kept from the frame before.
+		bool weave = interlace && !singleField && wasInterlaced && shown.width == wovenWidth;
+		u32 drawn = md.vdp.state.field ^ 1;
+		wasInterlaced = interlace, wovenWidth = shown.width;
 		for (u32 r = 0; r < rows && r < OUTPUT_HEIGHT; ++r) {
+			if (weave && (r & 1) != drawn) {
+				continue;
+			}
 			const u32* from = md.shown + (size_t) (first + r * step) * MD_SCREEN_WIDTH + x;
 			u16* to = output + (size_t) r * OUTPUT_WIDTH;
 			for (u32 c = 0; c < shown.width; ++c) {
