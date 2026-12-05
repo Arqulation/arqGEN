@@ -142,6 +142,8 @@ static inline void cpuStep(u32 clocks) {
 static u64 catchAt;
 // Balanced and Fast: whether readPages (below) are made for what the cartridge maps now.
 static bool pagesMade;
+// Balanced and Fast: the clocks the 68000 has taken that the rest hasn't been told of yet (cpuPay).
+static u32 owed;
 
 // The parts behind the 68000 catch up with it, in ares's order.
 static void catchUp(void) {
@@ -207,7 +209,28 @@ static inline void cpuWait(u32 clocks) {
 	}
 }
 
+// Balanced and Fast: the 68000's idle and bus clocks kept count of, and handed on at once before it
+// reaches anything outside its RAM and ROM, and after each instruction.
+static inline void cpuOwe(u32 clocks, bool wait) {
+	if (arq_genMode != MODE_EXACT) {
+		owed += clocks;
+	} else if (wait) {
+		cpuWait(clocks);
+	} else {
+		cpuStep(clocks);
+	}
+}
+
+static inline void cpuPay(void) {
+	if (owed) {
+		u32 clocks = owed;
+		owed = 0;
+		cpuWait(clocks);
+	}
+}
+
 void mdCpuWait(u32 clocks) {
+	cpuPay();
 	cpuWait(clocks);
 }
 
@@ -1149,6 +1172,7 @@ void mdPagesLost(void) {
 
 
 static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
+	cpuPay();
 	if (arq_genMode != MODE_EXACT && !pagesMade) {
 		makePages();
 	}
@@ -1182,10 +1206,10 @@ static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
 	const u16* page = readPages[address >> 16 & 0xff];
 	if (page && !md.bus.acquired) {
 		if ((address & 0xffffff) >= 0xe00000) {
-			if (md.cpu.refresh.ram < 113) {
+			if (md.cpu.refresh.ram + (int) owed < 113) {
 				return page[address >> 1 & 0x7fff];
 			}
-		} else if (md.cpu.refresh.external < 121) {
+		} else if (md.cpu.refresh.external + (int) owed < 121) {
 			return page[address >> 1 & 0x7fff];
 		}
 	}
@@ -1193,6 +1217,9 @@ static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
 }
 
 static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
+	if ((address & 0xffffff) < 0xe00000 || md.cpu.refresh.ram + (int) owed >= 113 || md.bus.acquired) {
+		cpuPay();
+	}
 	while (md.bus.acquired) {
 		mdCpuWait(1);
 	}
@@ -1207,8 +1234,8 @@ static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 dat
 }
 
 #define m68k md.cpu.m68k
-#define M68K_IDLE(clocks) cpuStep(clocks)
-#define M68K_WAIT(clocks) cpuWait(clocks)
+#define M68K_IDLE(clocks) cpuOwe((clocks), false)
+#define M68K_WAIT(clocks) cpuOwe((clocks), true)
 #define M68K_READ(upper, lower, address, data) cpuRead((upper), (lower), (address))
 #define M68K_WRITE(upper, lower, address, data) cpuWrite((upper), (lower), (address), (data))
 // The bus lock doesn't work on a Mega Drive, so TAS doesn't write.
@@ -1251,6 +1278,7 @@ static void cpuMain(void) {
 void mdRunFrame(void) {
 	while (!md.pending) {
 		cpuMain();
+		cpuPay();
 	}
 	if (catchAt) {
 		// Balanced: the frame's sound made up to the 68000's last wait, as Exact has it.
