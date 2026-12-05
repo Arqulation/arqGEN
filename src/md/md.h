@@ -257,9 +257,18 @@ struct MdCart {
 	struct {
 		u8 bank, size, enable;
 	} realtec;
+	// The T-5740 board's SPI EEPROM (an M95320's 4 KiB, in ram): its pins as last written (select,
+	// clock, hold), the bit it drives, and where it is in a command.
+	struct {
+		u8 select, clock, hold, out;
+		u8 state, opcode, in, inBits, outByte, outBits, status, pageCount;
+		u16 address;
+		u8 page[32];
+	} spi;
 };
 
-enum { MD_BOARD_STANDARD, MD_BOARD_JCART, MD_BOARD_REALTEC, MD_BOARD_SVP };
+// T5740: Pier Solar's: its last three 512 KiB banks chosen at $a13003, 05 and 07, and an SPI EEPROM.
+enum { MD_BOARD_STANDARD, MD_BOARD_JCART, MD_BOARD_REALTEC, MD_BOARD_SVP, MD_BOARD_T5740 };
 
 // The SVP cartridge's SSP1601 and what goes with it (svp.c).
 struct MdSvp {

@@ -247,8 +247,119 @@ static void realtecWrite(unsigned upper, u32 address, u16 data) {
 	}
 }
 
+// The T-5740 board's SPI EEPROM, an M95320 (4 KiB, 32-byte pages) as its datasheet has it, on $a13009's
+// bits: 0 the data in, 1 the clock, 2 hold (low holds it), 3 select (low selects it); the data out is
+// bit 0 of a read in $a130xx. A bit is taken on the clock's rise and given on its fall, highest first;
+// a write's page is kept until select goes high, then written, and the write latch cleared.
+enum { SPI_OPCODE, SPI_ADDRESS_HIGH, SPI_ADDRESS_LOW, SPI_READ, SPI_WRITE, SPI_STATUS, SPI_STATUS_WRITE, SPI_IGNORE };
+#define SPI_SIZE 4096
+
+static void spiByte(struct MdCart* c, u8 byte) {
+	switch (c->spi.state) {
+	case SPI_OPCODE:
+		c->spi.opcode = byte;
+		if (byte == 0x06) {
+			c->spi.status |= 2;  // WREN
+		} else if (byte == 0x04) {
+			c->spi.status &= (u8) ~2;  // WRDI
+		} else if (byte == 0x05) {
+			c->spi.state = SPI_STATUS;
+			c->spi.outByte = c->spi.status;
+			c->spi.outBits = 0;
+			return;
+		} else if (byte == 0x01) {
+			c->spi.state = SPI_STATUS_WRITE;
+			return;
+		} else if (byte == 0x03 || byte == 0x02) {
+			c->spi.state = SPI_ADDRESS_HIGH;
+			return;
+		}
+		c->spi.state = SPI_IGNORE;
+		return;
+	case SPI_ADDRESS_HIGH:
+		c->spi.address = (u16) (byte << 8);
+		c->spi.state = SPI_ADDRESS_LOW;
+		return;
+	case SPI_ADDRESS_LOW:
+		c->spi.address = (u16) ((c->spi.address | byte) & (SPI_SIZE - 1));
+		if (c->spi.opcode == 0x03) {
+			c->spi.state = SPI_READ;
+			c->spi.outByte = c->ram[c->spi.address];
+			c->spi.outBits = 0;
+		} else {
+			c->spi.state = (c->spi.status & 2) ? SPI_WRITE : SPI_IGNORE;
+			c->spi.pageCount = 0;
+		}
+		return;
+	case SPI_WRITE:
+		// Up to a page, wrapping within it
+		c->spi.page[(c->spi.address + c->spi.pageCount) & 31] = byte;
+		c->spi.pageCount = (u8) (c->spi.pageCount < 32 ? c->spi.pageCount + 1 : 32);
+		return;
+	case SPI_STATUS_WRITE:
+		if (c->spi.status & 2) {
+			c->spi.status = (u8) ((c->spi.status & 3) | (byte & 0x8c));
+		}
+		c->spi.state = SPI_IGNORE;
+		return;
+	default:
+		return;
+	}
+}
+
+static void spiWrite(struct MdCart* c, u8 data) {
+	u8 const select = BIT(data, 3), clock = BIT(data, 1), hold = BIT(data, 2);
+	if (select && !c->spi.select) {
+		// Deselected: a write's page written, and the latch cleared
+		if (c->spi.state == SPI_WRITE && c->spi.pageCount) {
+			u16 base = c->spi.address & (u16) ~31;
+			for (u8 n = 0; n < c->spi.pageCount; ++n) {
+				u16 at = (u16) (base | ((c->spi.address + n) & 31));
+				c->ram[at] = c->spi.page[(c->spi.address + n) & 31];
+			}
+		}
+		if (c->spi.state == SPI_WRITE || (c->spi.opcode == 0x01 && c->spi.state != SPI_STATUS_WRITE)) {
+			c->spi.status &= (u8) ~2;
+		}
+		c->spi.state = SPI_OPCODE;
+		c->spi.inBits = 0;
+		c->spi.out = 1;
+	}
+	if (!select && c->spi.select) {
+		c->spi.state = SPI_OPCODE;
+		c->spi.inBits = 0;
+	}
+	if (!select && hold && c->spi.hold) {
+		if (clock && !c->spi.clock) {
+			c->spi.in = (u8) (c->spi.in << 1 | BIT(data, 0));
+			if (++c->spi.inBits == 8) {
+				c->spi.inBits = 0;
+				spiByte(c, c->spi.in);
+			}
+		} else if (!clock && c->spi.clock && (c->spi.state == SPI_READ || c->spi.state == SPI_STATUS)) {
+			c->spi.out = BIT(c->spi.outByte, 7 - c->spi.outBits);
+			if (++c->spi.outBits == 8) {
+				c->spi.outBits = 0;
+				if (c->spi.state == SPI_READ) {
+					c->spi.address = (u16) ((c->spi.address + 1) & (SPI_SIZE - 1));
+					c->spi.outByte = c->ram[c->spi.address];
+				} else {
+					c->spi.outByte = c->spi.status;
+				}
+			}
+		}
+	}
+	c->spi.select = select;
+	c->spi.clock = clock;
+	c->spi.hold = hold;
+}
+
 static u16 cartRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	const struct MdCart* c = &md.cart;
+	if (c->board == MD_BOARD_T5740 && (address & 0xffff00) == 0x018100 && !(upper && lower)) {
+		// A byte read here at power on finds the first 32 KiB mirrored, which the game looks for
+		return c->rom[(address & 0x7fff) >> 1];
+	}
 	if (c->replayRom && !c->replayGame && address < 0x10000) {
 		return c->replayRom[address >> 1 & 0x3fff];
 	}
@@ -411,6 +522,17 @@ static void cartWriteIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (c->board == MD_BOARD_REALTEC || !lower) {
 		return;
 	}
+	if (c->board == MD_BOARD_T5740) {
+		// Its registers by the address's low byte: $a13001 the mode, 03, 05 and 07 the banks at
+		// $280000, $300000 and $380000 (of sixteen), 09 the EEPROM's pins.
+		u8 const reg = (u8) (address & 0xfe);
+		if (reg >= 0x02 && reg <= 0x06) {
+			c->romBank[5 + ((reg - 2) >> 1)] = data & 0x0f;
+		} else if (reg == 0x08) {
+			spiWrite(c, (u8) data);
+		}
+		return;
+	}
 	if (address == 0xa130f0) {
 		c->ramEnable = BIT(data, 0);
 		c->ramWritable = !BIT(data, 1);
@@ -435,6 +557,8 @@ static void cartPower(void) {
 	}
 	c->ramWritable = 1;
 	c->eepromEnable = c->m24c && c->wscl != 8;
+	memset(&c->spi, 0, sizeof(c->spi));
+	c->spi.select = c->spi.hold = c->spi.out = 1;
 	if (c->m24c) {
 		m24cPower(c->m24c);
 	}
@@ -825,7 +949,12 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 		if (md.megaCD) {
 			data = mcdReadExternalIO(upper, lower, address, data);
 		}
-		return cpuReadIO(upper, lower, address, data);
+		data = cpuReadIO(upper, lower, address, data);
+		if (md.cart.board == MD_BOARD_T5740 && (address & 0xffff00) == 0xa13000) {
+			// The EEPROM's data out
+			data = (u16) ((data & 0xfefe) | md.cart.spi.out | md.cart.spi.out << 8);
+		}
+		return data;
 	}
 	if (address <= 0xdfffff) {
 		// (These should lock the machine up, or read the VDP's open bus.)
@@ -1368,6 +1497,10 @@ static void identifyStorage(u8* rom, size_t* length) {
 	if (c->board == MD_BOARD_REALTEC) {
 		return;
 	}
+	if (!memcmp(&rom[0x183], "T-5740", 6)) {
+		c->board = MD_BOARD_T5740;
+		return;
+	}
 	if (game && game->eeprom && game->eepromSize) {
 		// An EEPROM comes before any RAM. (ares doesn't know the X24C02, the table's type 13: nothing answers.)
 		c->sramAddr = address;
@@ -1825,7 +1958,11 @@ bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 		c->rom[n] = (u16) (image[n * 2] << 8 | image[n * 2 + 1]);
 	}
 	free(image);
-	if (c->ramMode) {
+	if (c->board == MD_BOARD_T5740) {
+		c->ramMask = SPI_SIZE - 1;
+		c->ram = malloc(SPI_SIZE);
+		memset(c->ram, 0xff, SPI_SIZE);
+	} else if (c->ramMode) {
 		c->ramMask = roundUp(c->ramSize) - 1;
 		size_t bytes = (size_t) (c->ramMask + 1) * (c->ramMode == 1 ? 2 : 1);
 		c->ram = malloc(bytes);
