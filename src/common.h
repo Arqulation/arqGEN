@@ -33,18 +33,27 @@ struct Thread {
 #define THREAD_SECOND ((u64) -1 >> 1)
 
 // A part that is left partway through by a jump out (the Z80, the Mega CD's 68000, the 32X's SH-2s), with
-// the compilers' own jump where they have one: it keeps no signal mask and unwinds nothing. Its jump must
-// come from a function other than the one that set it.
-#if defined(__GNUC__) || defined(__clang__)
+// the compilers' own jump where they have one: it keeps no signal mask and unwinds nothing. GCC has it
+// everywhere, Clang on x86 alone (not on Android's 64-bit ARM), so elsewhere it's POSIX's _setjmp, which
+// keeps no signal mask either. Its jump must come from a function other than the one that set it.
+#if (defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && (defined(__x86_64__) || defined(__i386__)))
 typedef void* Yield[5];
 #define YIELD_SET(point) __builtin_setjmp(point)
 #define YIELD_JUMP(point) __builtin_longjmp(point, 1)
-#define NOINLINE __attribute__((noinline))
 #else
 #include <setjmp.h>
 typedef jmp_buf Yield;
+#if defined(__unix__) || defined(__APPLE__)
+#define YIELD_SET(point) _setjmp(point)
+#define YIELD_JUMP(point) _longjmp(point, 1)
+#else
 #define YIELD_SET(point) setjmp(point)
 #define YIELD_JUMP(point) longjmp(point, 1)
+#endif
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define NOINLINE __attribute__((noinline))
+#else
 #define NOINLINE
 #endif
 
