@@ -22,7 +22,7 @@
 #include "a64emit.h"
 #endif
 
-enum { JIT_MAX = 32, JIT_TABLE_BITS = 14, JIT_CODE = 16 << 20 };
+enum { JIT_MAX = 32, JIT_TABLE_BITS = 14, JIT_CODE = 16 << 20, JIT_INCOMING = 6 };
 enum { JIT_EMPTY, JIT_NATIVE, JIT_INTERPRETED };
 
 struct JitBlock {
@@ -32,10 +32,16 @@ struct JitBlock {
 	// A wait it is (parked): a countdown of register wait (dt: turns of it while that's above 1; tst: while
 	// above 0) or, wait 16, a "bra" to itself; per: a turn's clocks. 0: none.
 	u8 wait, waitReg, waitPer;
-	u8 bytes;            // of code that can change (SDRAM, the data array): source, and a copy in jitCopy
+	u8 bytes;            // of code that can change (the data array): source, and a copy in jitCopy
+	u16 sdramPage;       // code from SDRAM: its first 256 bytes' (it may run into the next), and their
+	u32 sdramWrites;     // writes when it was compiled (m32xSdramWrites), summed; else sdramPage is 0xffff
 	u32 fetched;         // the cache's changes when its fetches last left its lines there
-	void (*code)(struct SH2* S);
+	a64ins* code;  // its entry, run through jitEnter
 	const void* source;
+	// Links: the jumps in other blocks straight into it (put back to their stubs when it goes), as arqGBA's
+	// recompiler has them.
+	a64ins* incoming[JIT_INCOMING];
+	u8 incomingCount;
 };
 
 static struct JitBlock jitTable[2][1 << JIT_TABLE_BITS];
@@ -48,10 +54,104 @@ bool m32xJitOn = true;
 #define OFF(field) ((u32) offsetof(struct SH2, field))
 #define OFF_R(n) (OFF(regs.R) + 4 * (n))
 
+// Blocks run one after another in compiled code, linked (as arqGBA's are): a block's direct branch, once
+// its target has been compiled, jumps straight to it while the budget the run loop gave lasts. The run loop
+// enters through jitEnter (x0 the SH-2, x1 the block) and comes back through jitLeaveCode with the clocks
+// of every block run added up in jitClocks. A stub after an unlinked jump notes it in jitLinkSite, so the
+// run loop links it when its target is compiled. A memory helper that reaches past plain memory (what the
+// run loop must look at before more runs) ends the budget.
+static i32 jitBudget;
+static a64ins* jitLinkSite;
+static a64ins* jitLeaveCode;
+static void (*jitEnter)(struct SH2* S, const a64ins* code);
+
+static void jitShared(void) {
+	struct A64 e = { .p = jitNext, .end = jitEnd };
+	a64ins* enter = e.p;
+	a64_stp_x_pre(&e, 29, 30, SP, -48);
+	a64_stp_x(&e, 19, 20, SP, 16);
+	a64_stp_x(&e, 21, 22, SP, 32);
+	a64_mov_x(&e, 19, 0);
+	a64_br(&e, 1);
+	jitLeaveCode = e.p;
+	a64_ldp_x(&e, 19, 20, SP, 16);
+	a64_ldp_x(&e, 21, 22, SP, 32);
+	a64_ldp_x_post(&e, 29, 30, SP, 48);
+	a64_ret(&e);
+	__builtin___clear_cache((char*) enter, (char*) e.p);
+	jitEnter = (void (*)(struct SH2*, const a64ins*)) (void*) enter;
+	jitNext = e.p;
+}
+
+// A link site back to the no-op a64_link_site wrote (on into its stub).
+static void jitUnlinkSite(a64ins* site) {
+#if defined(__x86_64__)
+	static const u8 nop5[5] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
+	memcpy(site, nop5, sizeof(nop5));
+#else
+	*site = 0xD503201F;
+	__builtin___clear_cache((char*) site, (char*) (site + 1));
+#endif
+}
+
+static void jitUnlink(struct JitBlock* b) {
+	for (u8 n = 0; n < b->incomingCount; n++) {
+		jitUnlinkSite(b->incoming[n]);
+	}
+	b->incomingCount = 0;
+}
+
+// The SDRAM blocks linked to, by their pages, unlinked when a page is written (m32xSdramCode): a jump
+// straight to one never passes the run loop's check of its code.
+enum { JIT_PAGE_BLOCKS = 16 };
+static struct JitBlock* jitPageBlocks[1024][JIT_PAGE_BLOCKS];
+static u8 jitPageCount[1024];
+
+void m32xSdramCodeWritten(u32 page) {
+	m32xSdramCode[page] = 0;
+	for (u8 n = 0; n < jitPageCount[page]; n++) {
+		jitUnlink(jitPageBlocks[page][n]);
+	}
+	jitPageCount[page] = 0;
+}
+
+// A link to an SDRAM block noted on its pages; false if a page has no room.
+static bool jitPageNote(struct JitBlock* b) {
+	if (b->sdramPage == 0xffff) {
+		return true;
+	}
+	u32 pages[2] = { b->sdramPage, (b->sdramPage + 1u) & 1023 };
+	for (int k = 0; k < 2; k++) {
+		bool listed = false;
+		for (u8 n = 0; n < jitPageCount[pages[k]]; n++) {
+			listed |= jitPageBlocks[pages[k]][n] == b;
+		}
+		if (!listed && jitPageCount[pages[k]] >= JIT_PAGE_BLOCKS) {
+			return false;
+		}
+	}
+	for (int k = 0; k < 2; k++) {
+		bool listed = false;
+		for (u8 n = 0; n < jitPageCount[pages[k]]; n++) {
+			listed |= jitPageBlocks[pages[k]][n] == b;
+		}
+		if (!listed) {
+			jitPageBlocks[pages[k]][jitPageCount[pages[k]]++] = b;
+		}
+		m32xSdramCode[pages[k]] = 1;
+	}
+	return true;
+}
+
 static void jitReset(void) {
 	memset(jitTable, 0, sizeof(jitTable));
+	memset(jitPageCount, 0, sizeof(jitPageCount));
+	memset(m32xSdramCode, 0, sizeof(m32xSdramCode));
 	jitNext = jitCode;
 	jitFlush = false;
+	if (jitCode) {
+		jitShared();
+	}
 }
 
 void m32xJitFlush(void) {
@@ -70,12 +170,21 @@ static bool jitWaits(u32 address) {
 	return address >= 0x4200 && address <= 0x43ff && m32x.vdp.framebufferAccess && paletteEngaged();
 }
 
+// Whether an access reaches registers (the SH-2's own, the 32X's system registers), which can raise an
+// interrupt or change what the run loop does next: the blocks linked after it don't run on.
+static inline bool jitRegisters(u32 address) {
+	return address >> 29 == SH2_AREA_IO || (address >> 29 <= SH2_AREA_UNCACHED && (address & 0x1fffffff) >= 0x4000 && (address & 0x1fffffff) <= 0x43ff);
+}
+
 static u32 jitRead(struct SH2* S, u32 address, unsigned size) {
 	if (jitWaits(address)) {
 		jitBail = 1;
 		return 0;
 	}
 	CPU(S)->at = CPU(S)->done = 0;
+	if (jitRegisters(address)) {
+		jitBudget = 0;  // (the run loop looks again before more runs)
+	}
 	return shRead(S, size, SH2_FROM_CPU, address);
 }
 
@@ -97,6 +206,9 @@ static void jitWrite(struct SH2* S, u32 address, u32 data, unsigned size) {
 		return;
 	}
 	CPU(S)->at = CPU(S)->done = 0;
+	if (jitRegisters(address)) {
+		jitBudget = 0;
+	}
 	shWrite(S, size, SH2_FROM_CPU, address, data);
 }
 
@@ -173,6 +285,30 @@ static void jitLeave(struct JitCtx* x, u32 address, u32 count) {
 	a64_str_w(&x->e, 9, 19, OFF(regs.PC));
 	a64_mov_w_imm(&x->e, 0, count);
 	x->exits[x->exitCount++] = a64_b(&x->e);
+}
+
+// Leaves for the instruction at address (its PC, address + 4, known now) with count clocks: on into its
+// block, linked, while the budget lasts; else back to the run loop (noting the link to be made).
+static void jitLeaveLinked(struct JitCtx* x, u32 address, u32 count) {
+	struct A64* e = &x->e;
+	a64_mov_w_imm(e, 9, address + 4);
+	a64_str_w(e, 9, 19, OFF(regs.PC));
+	a64_mov_x_imm(e, 10, (uintptr_t) &jitClocks);
+	a64_ldr_w(e, 9, 10, 0);
+	a64_add_w_imm(e, 9, 9, count);
+	a64_str_w(e, 9, 10, 0);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jitBudget);
+	a64_ldr_w(e, 9, 10, 0);
+	a64_subs_w_imm(e, 9, 9, count);
+	a64_str_w(e, 9, 10, 0);
+	a64ins* more = a64_bcond(e, A64_GT);
+	a64_patch(a64_b(e), jitLeaveCode);
+	a64_patch(more, e->p);
+	a64ins* site = a64_link_site(e);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jitLinkSite);
+	a64_mov_x_imm(e, 9, (uintptr_t) site);
+	a64_str_x(e, 9, 10, 0);
+	a64_patch(a64_b(e), jitLeaveCode);
 }
 
 static void jitCall(struct JitCtx* x, const void* function) {
@@ -533,11 +669,9 @@ static void jitBranchNative(struct JitCtx* x, u16 op, u32 address, u16 slot, u32
 		a64_mov_w_imm(e, 9, target);
 		a64_str_w(e, 9, 19, OFF(regs.PPC));
 		if (!delayed) {
-			a64_str_w(e, 9, 19, OFF(regs.PC));
-			a64_mov_w_imm(e, 0, done + 1);
-			x->exits[x->exitCount++] = a64_b(e);
+			jitLeaveLinked(x, target - 4, done + 1);
 			a64_patch(notTaken, e->p);
-			jitLeave(x, address + 2, done + 1);
+			jitLeaveLinked(x, address + 2, done + 1);
 			return;
 		}
 		break;
@@ -586,13 +720,20 @@ static void jitBranchNative(struct JitCtx* x, u16 op, u32 address, u16 slot, u32
 		a64_mov_x_imm(e, 9, (uintptr_t) jitExecute);
 		a64_call_c(e, 9);
 	}
-	a64_ldr_w(e, 9, 19, OFF(regs.PPC));
-	a64_str_w(e, 9, 19, OFF(regs.PC));
-	a64_mov_w_imm(e, 0, done + 2);
-	x->exits[x->exitCount++] = a64_b(e);
+	u32 kind = op >> 12;
+	if (kind == 0xa || kind == 0xb || kind == 0x8) {
+		// (a target known as it is compiled)
+		u32 target = kind == 0x8 ? address + 8 + (u32) (i32) (s8) op * 2 : address + 8 + (u32) ((i32) ((u32) op << 20) >> 20) * 2;
+		jitLeaveLinked(x, target - 4, done + 2);
+	} else {
+		a64_ldr_w(e, 9, 19, OFF(regs.PPC));
+		a64_str_w(e, 9, 19, OFF(regs.PC));
+		a64_mov_w_imm(e, 0, done + 2);
+		x->exits[x->exitCount++] = a64_b(e);
+	}
 	if (notTaken) {
 		a64_patch(notTaken, e->p);
-		jitLeave(x, address + 2, done + 1);
+		jitLeaveLinked(x, address + 2, done + 1);
 	}
 }
 
@@ -605,6 +746,8 @@ static bool jitCompilable(u16 op, u32 address) {
 }
 
 static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
+	b->sdramPage = 0xffff;
+	b->bytes = 0;
 	if (!jitCode) {
 		jitCode = a64_code_alloc(JIT_CODE);
 		if (!jitCode) {
@@ -615,10 +758,12 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 		}
 		jitNext = jitCode;
 		jitEnd = jitCode + JIT_CODE / sizeof(a64ins);
+		jitShared();
 	}
 	if (jitEnd - jitNext < (ptrdiff_t) (64 << 10)) {
 		jitReset();
 	}
+	jitUnlink(b);
 	b->address = start;
 	b->kind = JIT_INTERPRETED;
 	b->loop = false;
@@ -688,17 +833,22 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 	u32 words = count + slot;
 	b->source = source;
 	b->bytes = (u8) (source ? words * 2 : 0);
+	b->sdramPage = 0xffff;
+	if (source && (const u8*) source >= (const u8*) m32x.sdram && (const u8*) source < (const u8*) m32x.sdram + sizeof(m32x.sdram)) {
+		// (by its pages' write counts, not a comparison each time it runs)
+		u32 page = (u32) ((const u8*) source - (const u8*) m32x.sdram) >> 8;
+		b->sdramPage = (u16) page;
+		b->sdramWrites = m32xSdramWrites[page] + m32xSdramWrites[(page + 1) & 1023];
+		b->bytes = 0;
+		source = NULL;
+	}
 	if (source) {
 		memcpy(jitCopy[c == &m32x.shs][b - jitTable[c == &m32x.shs]], source, b->bytes);
 	}
 	bool fetched = start >> 29 <= SH2_AREA_UNCACHED;
 	struct JitCtx x = { .e = { .p = jitNext, .end = jitEnd } };
 	struct A64* e = &x.e;
-	a64ins* entry = e->p;
-	a64_stp_x_pre(e, 29, 30, SP, -48);
-	a64_stp_x(e, 19, 20, SP, 16);
-	a64_stp_x(e, 21, 22, SP, 32);
-	a64_mov_x(e, 19, 0);
+	a64ins* entry = e->p;  // (entered through jitEnter, x19 the SH-2)
 	// Its fetches are left out (x22 set) while the cache holds code as they last left it: no tag changed
 	// since, and the cache on for code. (Its LRU bits then aren't moved as they would be.)
 	u32 lastFetch = 0;
@@ -762,11 +912,10 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 	}
 	a64ins* epilogue = e->p;
 	a64_mov_x_imm(e, 10, (uintptr_t) &jitClocks);
-	a64_str_w(e, 0, 10, 0);
-	a64_ldp_x(e, 19, 20, SP, 16);
-	a64_ldp_x(e, 21, 22, SP, 32);
-	a64_ldp_x_post(e, 29, 30, SP, 48);
-	a64_ret(e);
+	a64_ldr_w(e, 9, 10, 0);
+	a64_add_w(e, 9, 9, 0);
+	a64_str_w(e, 9, 10, 0);
+	a64_patch(a64_b(e), jitLeaveCode);
 	for (unsigned i = 0; i < x.exitCount; i++) {
 		a64_patch(x.exits[i], epilogue);
 	}
@@ -776,8 +925,15 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 	}
 	__builtin___clear_cache((char*) entry, (char*) e->p);
 	jitNext = e->p;
-	b->code = (void (*)(struct SH2*)) (void*) entry;
+	b->code = entry;
 	b->kind = JIT_NATIVE;
+}
+
+// Whether a block can be jumped to straight from another: compiled, not from the cache's data array (from
+// SDRAM, its pages note it: jitPageNote), and not a wait the run loop parks. (A loop goes round in compiled
+// code while the budget lasts; the run loop looks for a poll in it when it enters it.)
+static bool jitLinkable(const struct JitBlock* b) {
+	return b->kind == JIT_NATIVE && !b->wait && !b->bytes;
 }
 
 // Whether nothing between units has work for the CPU, so a block can run.
@@ -799,6 +955,8 @@ static bool fastUnits(struct M32xCpu* c) {
 	}
 	bool ran = false;
 	u32 budget = 0, pending = 0, seen = ~0u;
+	a64ins* linkFrom = NULL;  // a jump to link to the block at linkTo, once it is compiled
+	u32 linkTo = 0;
 	u64 gap = 0;  // to the 68000's clock (pending counted in the thread's units against it: no division)
 	while (true) {
 		u32 touched = S->accesses + c->touches;
@@ -828,7 +986,8 @@ static bool fastUnits(struct M32xCpu* c) {
 		u32 address = S->regs.PC - 4;
 		u32 index = address >> 1 & ((1 << JIT_TABLE_BITS) - 1);
 		struct JitBlock* b = &jitTable[c == &m32x.shs][index];
-		if (b->address != address || b->kind == JIT_EMPTY || (b->bytes && memcmp(b->source, jitCopy[c == &m32x.shs][index], b->bytes))) {
+		if (b->address != address || b->kind == JIT_EMPTY || (b->bytes && memcmp(b->source, jitCopy[c == &m32x.shs][index], b->bytes)) ||
+		    (b->sdramPage != 0xffff && m32xSdramWrites[b->sdramPage] + m32xSdramWrites[(b->sdramPage + 1) & 1023] != b->sdramWrites)) {
 			jitCompile(c, address, b);
 		}
 		if (b->kind != JIT_NATIVE) {
@@ -862,14 +1021,29 @@ static bool fastUnits(struct M32xCpu* c) {
 				break;
 			}
 		}
+		if (linkFrom && linkTo == address && jitLinkable(b) && b->incomingCount < JIT_INCOMING && jitPageNote(b)) {
+			a64_link(linkFrom, b->code);
+			b->incoming[b->incomingCount++] = linkFrom;
+		}
+		linkFrom = NULL;
 		jitBail = 0;
-		b->code(S);
+		jitClocks = 0;
+		jitLinkSite = NULL;
+		// (as long as the run loop's own checks would let blocks run)
+		u64 room = gap / c->thread.scalar;
+		u32 left = budget - pending, ahead = room > pending ? (u32) (room - pending) : 1;
+		jitBudget = (i32) (left < ahead ? left : ahead);
+		jitBudget = jitBudget > 0 ? jitBudget : 1;
+		jitEnter(S, b->code);
 		S->dmac.dreq[1] = 0;
 		if (!jitClocks) {
 			break;
 		}
 		pending += jitClocks;
 		ran = true;
+		if (jitLinkSite && !jitBail) {
+			linkFrom = jitLinkSite, linkTo = S->regs.PC - 4;
+		}
 	}
 	if (pending) {
 		advance(c, pending);
@@ -878,6 +1052,10 @@ static bool fastUnits(struct M32xCpu* c) {
 }
 
 #else
+
+void m32xSdramCodeWritten(u32 page) {
+	m32xSdramCode[page] = 0;
+}
 
 bool m32xJitOn;
 

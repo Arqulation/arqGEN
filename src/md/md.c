@@ -1099,8 +1099,9 @@ u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
-	if (address <= 0x3fffff || (address >= 0xa13000 && address <= 0xa1ffff)) {
-		mdPagesLost();  // (a bank, the save RAM or the boot ROM may be switched)
+	if (address <= 0x3fffff || (address >= 0xa13000 && address <= 0xa130ff) || (address >= 0xa14000 && address <= 0xa14fff) ||
+	    (address >= 0xa15100 && address <= 0xa15107)) {
+		mdPagesLost();  // (a bank, the save RAM, the boot ROM or the 32X's mapping may be switched)
 	}
 	catchUpFor(address);
 	sync32x(address);
@@ -1145,10 +1146,48 @@ static inline const u16* plainRom(u32 address) {
 // (a bank, the save RAM or the boot ROM switched), or the game or a state is loaded.
 static const u16* readPages[256];
 
+// The cartridge's 64 KiB from a byte offset in its ROM, if the ROM has all of it (and no save RAM).
+static const u16* romPage(u32 offset) {
+	const struct MdCart* c = &md.cart;
+	if (!c->rom || offset + 0x10000 > c->romSize * 2 || (offset >> 1 & c->romMask) + 0x7fff > c->romMask ||
+	    (c->sramSize && offset < c->sramAddr + c->sramSize && offset + 0x10000 > c->sramAddr)) {
+		return NULL;
+	}
+	return &c->rom[offset >> 1 & c->romMask];
+}
+
+// A 32X's: the RAM, and the cartridge where the 68000 sees it with the adapter on (at $880000 and the
+// bank at $900000, or with RV set at $000000, past the vectors' 64 KiB).
+static void makePages32x(void) {
+	memset(readPages, 0, sizeof(readPages));
+	for (u32 page = 0xe0; page < 256; ++page) {
+		readPages[page] = md.cpu.ram;
+	}
+	if (!m32x.io.adapterEnable || md.cart.board != MD_BOARD_STANDARD) {
+		return;
+	}
+	if (m32x.dreq.vram) {
+		for (u32 page = 1; page < 0x40; ++page) {
+			readPages[page] = romPage(page << 16);
+		}
+		return;
+	}
+	for (u32 page = 0x88; page < 0x90; ++page) {
+		readPages[page] = romPage((page - 0x88) << 16);
+	}
+	for (u32 page = 0x90; page < 0xa0; ++page) {
+		readPages[page] = romPage(m32x.io.romBank * 0x100000u + ((page - 0x90) << 16));
+	}
+}
+
 static void makePages(void) {
 	pagesMade = true;
 	if (arq_genMode == MODE_EXACT) {
 		return;  // (the table stays empty: every read the long way)
+	}
+	if (md.mega32X) {
+		makePages32x();
+		return;
 	}
 	for (u32 page = 0; page < 256; ++page) {
 		u32 address = page << 16;

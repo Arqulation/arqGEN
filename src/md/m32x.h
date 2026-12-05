@@ -127,6 +127,11 @@ extern bool m32xJitOn;
 void m32xSync(void);  // the 68000 lets the 32X catch up
 void m32xVblank(bool line);
 void m32xHblank(bool line);
+// The writes to each 256 bytes of SDRAM so far (wrapping): compiled code from there is checked by them.
+extern u32 m32xSdramWrites[1024];
+// The pages with blocks linked to (m32xjit.inc), and the call that unlinks them when one is written.
+extern u8 m32xSdramCode[1024];
+void m32xSdramCodeWritten(u32 page);
 void m32xScanline(u32* pixels, u32 y, int dots);  // dots: a pixel's on the canvas (1: a compact row)
 u16 m32xCartRead(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xCartWrite(unsigned upper, unsigned lower, u32 address, u16 data);
