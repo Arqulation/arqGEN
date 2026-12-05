@@ -1043,9 +1043,6 @@ static void readMsPort(unsigned port, unsigned player) {
 		break;
 	}
 	}
-	if (systemKind == SYSTEM_GG && port == 0) {
-		pad |= held(player, RETRO_DEVICE_ID_JOYPAD_START) ? MS_START : 0;
-	}
 	ms.pad[port] = pad;
 }
 
@@ -1093,6 +1090,8 @@ static void readPads(void) {
 		bool pause = plugged[0] == MS_DEVICE_GAMEPAD || plugged[0] == MS_DEVICE_PADDLE || plugged[0] == MS_DEVICE_SPORTS_PAD
 		             ? held(0, RETRO_DEVICE_ID_JOYPAD_START) : held(0, RETRO_DEVICE_ID_JOYPAD_L2);
 		ms.console = (u8) ((pause ? MS_PAUSE : 0) | (held(0, RETRO_DEVICE_ID_JOYPAD_SELECT) ? MS_RESET : 0));
+	} else if (systemKind == SYSTEM_GG) {
+		ms.console = held(0, RETRO_DEVICE_ID_JOYPAD_START) ? MS_START : 0;  // the console's, as the core reads it
 	}
 }
 

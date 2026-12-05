@@ -163,8 +163,8 @@ struct Ms {
 		struct MsDpad dpad;
 	} controls;
 
-	// What is held now: each controller's buttons, and the console's (the Game Gear's are pad[0]'s
-	// with MS_START). The frontend sets them before each frame, with the paddle's position, the Sports
+	// What is held now: each controller's buttons, and the console's (on a Game Gear, Start: its other
+	// buttons are pad[0]'s). The frontend sets them before each frame, with the paddle's position, the Sports
 	// Pad's speed and the mouse's movement since it was last read (-32768 to 32767; right and down are
 	// positive, as is a paddle turned clockwise).
 	u32 pad[2];
