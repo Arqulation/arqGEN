@@ -49,3 +49,11 @@ set_target_properties(arq_gen_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_options(arq_gen_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
 endif()
+
+# arq_gen, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake
+option(ARQ_GEN_APP "Build arq_gen, the standalone SDL2 app" OFF)
+if(ARQ_GEN_APP)
+	arqulators_app(arq_gen-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
+		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${CMAKE_CURRENT_SOURCE_DIR}/src
+		LIBS arq_gen arqulators-libretro ZLIB::ZLIB m)
+endif()
