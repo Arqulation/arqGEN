@@ -35,6 +35,7 @@ struct JitBlock {
 	u8 bytes;            // of code that can change (the data array): source, and a copy in jitCopy
 	u16 sdramPage;       // code from SDRAM: its first 256 bytes' (it may run into the next), and their
 	u32 sdramWrites;     // writes when it was compiled (m32xSdramWrites), summed; else sdramPage is 0xffff
+	u8 sdramBytes;       // and its code's, a copy of them in jitCopy (compared when those writes change)
 	u32 fetched;         // the cache's changes when its fetches last left its lines there
 	a64ins* code;  // its entry, run through jitEnter
 	const void* source;
@@ -143,7 +144,11 @@ static bool jitPageNote(struct JitBlock* b) {
 	return true;
 }
 
+// Code memory emptied this many times: a link noted before it is no longer a place to patch.
+static u32 jitResets;
+
 static void jitReset(void) {
+	jitResets++;
 	memset(jitTable, 0, sizeof(jitTable));
 	memset(jitPageCount, 0, sizeof(jitPageCount));
 	memset(m32xSdramCode, 0, sizeof(m32xSdramCode));
@@ -839,6 +844,8 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 		u32 page = (u32) ((const u8*) source - (const u8*) m32x.sdram) >> 8;
 		b->sdramPage = (u16) page;
 		b->sdramWrites = m32xSdramWrites[page] + m32xSdramWrites[(page + 1) & 1023];
+		b->sdramBytes = b->bytes;
+		memcpy(jitCopy[c == &m32x.shs][b - jitTable[c == &m32x.shs]], source, b->bytes);
 		b->bytes = 0;
 		source = NULL;
 	}
@@ -955,9 +962,10 @@ static bool fastUnits(struct M32xCpu* c) {
 	}
 	bool ran = false;
 	u32 budget = 0, pending = 0, seen = ~0u;
-	a64ins* linkFrom = NULL;  // a jump to link to the block at linkTo, once it is compiled
+	a64ins* linkFrom = NULL;  // a jump to link to the block at linkTo, once it is compiled (before any reset since)
+	u32 linkResets = 0;
 	u32 linkTo = 0;
-	u64 gap = 0;  // to the 68000's clock (pending counted in the thread's units against it: no division)
+	u64 gap = 0, room = 0;  // to the 68000's clock (pending counted in the thread's units against it: no division)
 	while (true) {
 		u32 touched = S->accesses + c->touches;
 		if (touched != seen || pending >= budget || pending * c->thread.scalar > gap) {
@@ -978,6 +986,14 @@ static bool fastUnits(struct M32xCpu* c) {
 			budget = timerBudget(c, sync, S->frt.tier.ovie | S->frt.tier.ociae | S->frt.tier.ocibe);
 			budget += !budget;
 			gap = gap > c->thread.scalar ? gap : c->thread.scalar;  // (one block at least)
+			// (the gap in clocks: a multiply by the scalar's reciprocal, not a division each time; it may come
+			// out one short, which only ends a run a clock early)
+			static u64 scalar, reciprocal;
+			if (scalar != c->thread.scalar) {
+				scalar = c->thread.scalar;
+				reciprocal = ~0ull / scalar;
+			}
+			room = (u64) (((unsigned __int128) gap * reciprocal) >> 64);
 			seen = touched;
 		}
 		if (jitFlush) {
@@ -986,8 +1002,20 @@ static bool fastUnits(struct M32xCpu* c) {
 		u32 address = S->regs.PC - 4;
 		u32 index = address >> 1 & ((1 << JIT_TABLE_BITS) - 1);
 		struct JitBlock* b = &jitTable[c == &m32x.shs][index];
-		if (b->address != address || b->kind == JIT_EMPTY || (b->bytes && memcmp(b->source, jitCopy[c == &m32x.shs][index], b->bytes)) ||
-		    (b->sdramPage != 0xffff && m32xSdramWrites[b->sdramPage] + m32xSdramWrites[(b->sdramPage + 1) & 1023] != b->sdramWrites)) {
+		bool stale = b->address != address || b->kind == JIT_EMPTY || (b->bytes && memcmp(b->source, jitCopy[c == &m32x.shs][index], b->bytes));
+		if (!stale && b->sdramPage != 0xffff) {
+			// (its pages written: the code itself compared, as arqGBA does, before it is compiled again; data
+			// beside code is written far more often than the code)
+			u32 writes = m32xSdramWrites[b->sdramPage] + m32xSdramWrites[(b->sdramPage + 1) & 1023];
+			if (writes != b->sdramWrites) {
+				if (memcmp(b->source, jitCopy[c == &m32x.shs][index], b->sdramBytes)) {
+					stale = true;
+				} else {
+					b->sdramWrites = writes;
+				}
+			}
+		}
+		if (stale) {
 			jitCompile(c, address, b);
 		}
 		if (b->kind != JIT_NATIVE) {
@@ -1021,7 +1049,7 @@ static bool fastUnits(struct M32xCpu* c) {
 				break;
 			}
 		}
-		if (linkFrom && linkTo == address && jitLinkable(b) && b->incomingCount < JIT_INCOMING && jitPageNote(b)) {
+		if (linkFrom && linkResets == jitResets && linkTo == address && jitLinkable(b) && b->incomingCount < JIT_INCOMING && jitPageNote(b)) {
 			a64_link(linkFrom, b->code);
 			b->incoming[b->incomingCount++] = linkFrom;
 		}
@@ -1030,7 +1058,6 @@ static bool fastUnits(struct M32xCpu* c) {
 		jitClocks = 0;
 		jitLinkSite = NULL;
 		// (as long as the run loop's own checks would let blocks run)
-		u64 room = gap / c->thread.scalar;
 		u32 left = budget - pending, ahead = room > pending ? (u32) (room - pending) : 1;
 		jitBudget = (i32) (left < ahead ? left : ahead);
 		jitBudget = jitBudget > 0 ? jitBudget : 1;
@@ -1042,7 +1069,7 @@ static bool fastUnits(struct M32xCpu* c) {
 		pending += jitClocks;
 		ran = true;
 		if (jitLinkSite && !jitBail) {
-			linkFrom = jitLinkSite, linkTo = S->regs.PC - 4;
+			linkFrom = jitLinkSite, linkTo = S->regs.PC - 4, linkResets = jitResets;
 		}
 	}
 	if (pending) {
