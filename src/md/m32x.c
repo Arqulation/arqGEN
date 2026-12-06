@@ -686,10 +686,12 @@ static void writeSdram(unsigned upper, unsigned lower, u32 address, u16 data) {
 
 static u16 readInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address) {
 	struct SH2* S = &c->sh;
-	// (The VDP's status changes only at the 68000's line events, which wake a parked poll, unless a fill is
-	// counting down.)
+	// (The VDP's status changes only at the 68000's line events, which wake a parked poll, and in Balanced and
+	// Fast when a fill counting down ends, which a parked poll of it is held short of: see park. The H count
+	// changes only by an SH-2's write, which wakes it: Chaotix's slave waits on a command byte there.)
+	bool polled = arq_genMode != MODE_EXACT && (address == 0x410a || address == 0x4004);
 	if (address > 0x3fff && (address < 0x4020 || address > 0x402f) && (address < 0x06000000 || address > 0x0603ffff)
-	    && (address != 0x410a || m32x.vdp.framebufferWait)) {
+	    && (address != 0x410a || m32x.vdp.framebufferWait) && !polled) {
 		c->touches++;
 	} else if (arq_genMode != MODE_EXACT && address > 0x3fff && c->pollReadCount < 9) {
 		// (what a poll reads, so that only the other CPU's writes to it end its wait: see wake)
@@ -963,6 +965,18 @@ static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg, bool poll) {
 		if (pwm != ~0ull && pwm > c->thread.clock) {
 			u64 until = (pwm - c->thread.clock) / c->thread.scalar + 1;
 			limit = until < limit ? (u32) until : limit;
+		}
+	}
+	if (poll && m32x.vdp.framebufferWait > 0) {
+		// (A fill counting down ends in its own time, not at a write: a poll of the VDP's status is parked up
+		// to the turn that sees it end.)
+		bool status = c->pollReadCount > 8;
+		for (u32 k = 0; k < c->pollReadCount && k < 8; k++) {
+			status |= c->pollReads[k] == 0x410a >> 1;
+		}
+		if (status) {
+			u32 end = (u32) m32x.vdp.framebufferWait + per - 1;
+			limit = end < limit ? end : limit;
 		}
 	}
 	u32 fit = limit / per;

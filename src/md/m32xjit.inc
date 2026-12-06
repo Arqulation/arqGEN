@@ -247,6 +247,19 @@ static inline bool jitRegisters(u32 address) {
 	return address >> 29 == SH2_AREA_IO || (address >> 29 <= SH2_AREA_UNCACHED && (address & 0x1fffffff) >= 0x4000 && (address & 0x1fffffff) <= 0x43ff);
 }
 
+// Whether reading a register changes nothing and reads what only another part's run can change, so the
+// blocks after it run on: the comm registers, the H count, and the VDP's status while no fill counts down
+// (it changes at the 68000's line events).
+static inline bool jitQuietRead(u32 address) {
+	address &= 0x1fffffff;
+	return (address >= 0x4020 && address <= 0x402f) || address == 0x4004 || address == 0x4005
+	       || ((address == 0x410a || address == 0x410b) && m32x.vdp.framebufferWait <= 0);
+}
+
+// The block (its PC) that read one last in this run, and the clocks taken before it: a block back at such a
+// read in the same run is a loop on it, a poll perhaps, which the run loop looks at (pollSkip).
+static u32 jitQuietPC, jitQuietClocks;
+
 static u32 jitRead(struct SH2* S, u32 address, unsigned size) {
 	if (jitWaits(address)) {
 		jitBail = 1;
@@ -254,7 +267,12 @@ static u32 jitRead(struct SH2* S, u32 address, unsigned size) {
 	}
 	CPU(S)->at = CPU(S)->done = 0;
 	if (jitRegisters(address)) {
-		jitBudget = 0;  // (the run loop looks again before more runs)
+		if (address >> 29 == SH2_AREA_IO || !jitQuietRead(address) || (S->regs.PC == jitQuietPC && jitClocks != jitQuietClocks)) {
+			jitBudget = 0;  // (the run loop looks again before more runs)
+		} else {
+			jitQuietPC = S->regs.PC;
+			jitQuietClocks = jitClocks;
+		}
 	}
 	return shRead(S, size, SH2_FROM_CPU, address);
 }
@@ -281,6 +299,43 @@ static void jitWrite(struct SH2* S, u32 address, u32 data, unsigned size) {
 		jitBudget = 0;
 	}
 	shWrite(S, size, SH2_FROM_CPU, address, data);
+}
+
+// mac.w @Rm+,@Rn+ (4nmf) and mac.l (0nmf), as the interpreter does them: both reads made before anything
+// changes, so the block leaves before the instruction if either isn't (jitBail).
+static void jitMac(struct SH2* S, u32 op) {
+	unsigned n = op >> 8 & 15, m = op >> 4 & 15;
+	bool word = op & 0x4000;
+	u32 size = word ? 2 : 4;
+	u32 rn = S->regs.R[n], rm = S->regs.R[m] + (m == n ? size : 0);
+	s32 a = word ? (s32) (s16) jitRead(S, rn, SH2_WORD) : (s32) jitRead(S, rn, SH2_LONG);
+	if (jitBail) {
+		return;
+	}
+	s32 b = word ? (s32) (s16) jitRead(S, rm, SH2_WORD) : (s32) jitRead(S, rm, SH2_LONG);
+	if (jitBail) {
+		return;
+	}
+	S->regs.R[n] += size;
+	S->regs.R[m] += size;
+	if (word) {
+		if (!S->regs.SR.S) {
+			S->regs.MAC += (u64) ((s64) a * (s64) b);
+		} else {
+			s64 p = (s64) (s32) S->regs.MACL + (s64) a * (s64) b;
+			s64 clamped = p > INT32_MAX ? INT32_MAX : p < INT32_MIN ? INT32_MIN : p;
+			if (p != clamped) {
+				S->regs.MACH |= 1;
+			}
+			S->regs.MACL = (u32) clamped;
+		}
+	} else {
+		u64 sum = S->regs.MAC + (u64) ((s64) a * (s64) b);
+		if (S->regs.SR.S && sum > 0x00007fffffffffffull && sum < 0xffff800000000000ull) {
+			sum = (s32) (a ^ b) < 0 ? 0xffff800000000000ull : 0x00007fffffffffffull;
+		}
+		S->regs.MAC = sum;
+	}
 }
 
 static void jitWrite8(struct SH2* S, u32 address, u32 data) {
@@ -445,6 +500,12 @@ static bool jitNative(struct JitCtx* x, u16 op, u32 address, u32 count) {
 	struct A64* e = &x->e;
 	unsigned n = op >> 8 & 15, m = op >> 4 & 15, low = op & 15;
 	u32 imm = op & 0xff;
+	if ((op & 0xb00f) == 0x000f) {  // mac.l, mac.w @Rm+,@Rn+
+		a64_mov_w_imm(e, 1, op);
+		jitCall(x, (const void*) jitMac);
+		jitBailCheck(x, address, count);
+		return true;
+	}
 	switch (op >> 12) {
 	case 0x0:
 		if (op == 0x0009) {
@@ -1030,7 +1091,8 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 		}
 	}
 	if (!branch) {
-		jitLeave(&x, start + 2 * count, count);
+		// (on into the next block, linked, if it is one: the block was only as long as it may be)
+		jitLeaveLinked(&x, start + 2 * count, count);
 	}
 	a64ins* epilogue = e->p;
 	a64_mov_x_imm(e, 10, (uintptr_t) &jitClocks);
@@ -1190,6 +1252,7 @@ static bool fastUnits(struct M32xCpu* c) {
 		jitBail = 0;
 		jitClocks = 0;
 		jitLinkSite = NULL;
+		jitQuietPC = 0;
 		// (as long as the run loop's own checks would let blocks run)
 		u32 left = budget - pending, ahead = room > pending ? (u32) (room - pending) : 1;
 		jitBudget = (i32) (left < ahead ? left : ahead);
