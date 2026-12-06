@@ -104,16 +104,26 @@ static void jitUnlink(struct JitBlock* b) {
 
 // The SDRAM blocks linked to, by their pages, unlinked when a page is written (m32xSdramCode): a jump
 // straight to one never passes the run loop's check of its code.
-enum { JIT_PAGE_BLOCKS = 16 };
+enum { JIT_PAGE_BLOCKS = 64 };  // (a 256-byte page holds about twenty blocks of a dozen bytes)
 static struct JitBlock* jitPageBlocks[1024][JIT_PAGE_BLOCKS];
 static u8 jitPageCount[1024];
 
-void m32xSdramCodeWritten(u32 page) {
-	m32xSdramCode[page] = 0;
+// A write to SDRAM where blocks linked to have code: those its word falls in are unlinked; the others on
+// the page (data is often kept beside code) stay linked.
+void m32xSdramCodeWritten(u32 address) {
+	u32 page = address >> 8 & 1023, at = address & 0x3fffe;
+	u8 kept = 0;
 	for (u8 n = 0; n < jitPageCount[page]; n++) {
-		jitUnlink(jitPageBlocks[page][n]);
+		struct JitBlock* b = jitPageBlocks[page][n];
+		u32 from = (u32) ((const u8*) b->source - (const u8*) m32x.sdram);
+		if (b->sdramPage == 0xffff || (at >= from && at < from + b->sdramBytes)) {
+			jitUnlink(b);
+		} else {
+			jitPageBlocks[page][kept++] = b;
+		}
 	}
-	jitPageCount[page] = 0;
+	jitPageCount[page] = kept;
+	m32xSdramCode[page] = kept != 0;
 }
 
 // A link to an SDRAM block noted on its pages; false if a page has no room.
@@ -267,6 +277,7 @@ static bool jitWord(struct M32xCpu* c, u32 address, u16* word, const void** from
 
 struct JitCtx {
 	struct A64 e;
+	bool inSlot;  // compiling a delay slot: an access not made leaves the branch still to take
 	a64ins* exits[2 * JIT_MAX + 2];  // branches to the epilogue
 	unsigned exitCount;
 };
@@ -327,6 +338,11 @@ static void jitBailCheck(struct JitCtx* x, u32 address, u32 count) {
 	a64_mov_x_imm(&x->e, 10, (uintptr_t) &jitBail);
 	a64_ldrb_w(&x->e, 10, 10, 0);
 	a64ins* made = a64_cbz_w(&x->e, 10);
+	if (x->inSlot) {
+		// (as the interpreter is before a delay slot: the target in PPC, taken after the slot)
+		a64_mov_w_imm(&x->e, 9, SH2_BRANCH_TAKE);
+		a64_str_w(&x->e, 9, 19, OFF(regs.PPM));
+	}
 	jitLeave(x, address, count);
 	a64_patch(made, x->e.p);
 }
@@ -718,7 +734,10 @@ static void jitBranchNative(struct JitCtx* x, u16 op, u32 address, u16 slot, u32
 		a64_str_w(e, WZR, 19, OFF(regs.ID));
 		*id = false;
 	}
-	if (!jitNative(x, slot, address + 2, done + 1)) {
+	x->inSlot = true;
+	bool native = jitNative(x, slot, address + 2, done + 1);
+	x->inSlot = false;
+	if (!native) {
 		a64_mov_x(e, 0, 19);
 		a64_mov_w_imm(e, 1, slot);
 		a64_mov_w_imm(e, 2, address + 2);
@@ -792,7 +811,7 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 		if (jitIsBranch(op)) {
 			const void* slotFrom;
 			if (jitDelayed(op) && (!jitWord(c, address + 2, &ops[count + 1], &slotFrom) || (slotFrom != NULL) != (source != NULL)
-			                       || kinds[ops[count + 1]] != SH2_KIND_REGISTERS || (ops[count + 1] & 0xff00) == 0xc700)) {
+			                       || !jitCompilable(ops[count + 1], address + 2) || jitIsBranch(ops[count + 1]) || (ops[count + 1] & 0xff00) == 0xc700)) {
 				break;
 			}
 			// A loop of register instructions back to its start (a countdown, a wait for an interrupt) is
@@ -815,9 +834,9 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 						b->wait = 2, b->waitReg = ops[0] >> 8 & 15, b->waitPer = 3;
 					} else if (!count && op == 0xaffe && jitWord(c, address + 2, &ops[1], &from) && ops[1] == 0x0009) {
 						b->wait = 16, b->waitPer = 2;
-					} else {
-						return;  // (left to the interpreter)
 					}
+					// (any other loop of register instructions is compiled: it goes round in compiled code,
+					// linked to itself, for as long as the budget lasts)
 				}
 			}
 			slot = jitDelayed(op);
@@ -1080,8 +1099,8 @@ static bool fastUnits(struct M32xCpu* c) {
 
 #else
 
-void m32xSdramCodeWritten(u32 page) {
-	m32xSdramCode[page] = 0;
+void m32xSdramCodeWritten(u32 address) {
+	m32xSdramCode[address >> 8 & 1023] = 0;
 }
 
 bool m32xJitOn;

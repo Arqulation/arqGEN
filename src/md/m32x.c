@@ -641,7 +641,7 @@ static void writeSdram(unsigned upper, unsigned lower, u32 address, u16 data) {
 	u16* word = &m32x.sdram[address >> 1 & 0x1ffff];
 	m32xSdramWrites[address >> 8 & 1023]++;
 	if (m32xSdramCode[address >> 8 & 1023]) {
-		m32xSdramCodeWritten(address >> 8 & 1023);
+		m32xSdramCodeWritten(address);
 	}
 	if (upper) {
 		*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
