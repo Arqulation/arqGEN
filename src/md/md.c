@@ -1204,19 +1204,26 @@ static void makePages(void) {
 }
 
 // The table emptied, to be made again at the next read the long way.
+static void jit68Lost(void);
+
 void mdPagesLost(void) {
 	memset(readPages, 0, sizeof(readPages));
 	pagesMade = false;
+	jit68Lost();
 }
 
 
 // Balanced and Fast: the 68000's writes, and its reads past its RAM and a plain cartridge, counted for the
 // idle loops (idleWatch).
 static u32 idleWrites, idleReads;
+// Set by an access past RAM and a plain cartridge: compiled code leaves after the instruction (an event or
+// an interrupt may be due).
+static u8 jit68Stop;
 
 static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
 	cpuPay();
 	idleReads++;
+	jit68Stop = 1;
 	if (arq_genMode != MODE_EXACT && !pagesMade) {
 		makePages();
 	}
@@ -1260,8 +1267,17 @@ static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
 	return cpuReadSlow(upper, lower, address);
 }
 
+// Balanced and Fast: the 256-byte pages of RAM the recompiler has code from (m68kjit.inc).
+static u8 jit68RamCode[256];
+static void jit68RamWritten(u32 page);
+
 static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	idleWrites++;
+	if ((address & 0xffffff) < 0xe00000) {
+		jit68Stop = 1;
+	} else if (jit68RamCode[address >> 8 & 0xff]) {
+		jit68RamWritten(address >> 8 & 0xff);
+	}
 	if ((address & 0xffffff) < 0xe00000 || md.cpu.refresh.ram + (int) owed >= 113 || md.bus.acquired) {
 		cpuPay();
 	}
@@ -1286,6 +1302,7 @@ static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 dat
 // The bus lock doesn't work on a Mega Drive, so TAS doesn't write.
 #define M68K_LOCKABLE false
 #include "../m68k.inc"
+#include "m68kjit.inc"
 
 static void cpuMain(void) {
 	if (md.trace) {
@@ -1368,10 +1385,100 @@ static void idleWatch(u32 from) {
 	}
 }
 
+#if defined(__aarch64__) || defined(__x86_64__)
+// Balanced and Fast: the recompiler's block at the 68000's next instruction, compiled if it isn't yet; NULL
+// for the interpreter (an interrupt to take first, or nothing there the recompiler knows).
+static const a64ins* jit68Block(u32 from) {
+	if (!m68kJitOn || md.cpu.state.interruptPending || m68k.r.stop || m68k.r.t || md.trace || !pagesMade) {
+		return NULL;
+	}
+	struct Jit68Block* b = &jit68Table[(from & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];  // (the PC's 32 bits kept)
+	if (b->address != from || !jit68Current(b)) {
+		jit68Compile(b, from);
+	}
+	return b->code;
+}
+
+// ARQ_GEN_JITCHECK: a block run on the interpreter too, from the same state, when it touched only RAM and
+// the cartridge (one block at a time: no links taken); what differs said.
+static void jit68Checked(const a64ins* code, u32 from) {
+	struct Jit68Block* b = &jit68Table[(from & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];
+	struct M68000 before = m68k;
+	static u16 ram[0x8000], compiledRam[0x8000];
+	memcpy(ram, md.cpu.ram, sizeof(ram));
+	u32 reads = idleReads, writes = idleWrites, owedBefore = owed;
+	u64 clockBefore = md.cpuThread.clock;
+	int externalBefore = md.cpu.refresh.external, ramBefore = md.cpu.refresh.ram;
+	((void (*)(void)) (void*) code)();
+	if (idleReads != reads || md.cpuThread.clock < clockBefore) {
+		return;  // (it reached past memory, or a frame ended: not run again)
+	}
+	struct M68000 compiled = m68k;
+	memcpy(compiledRam, md.cpu.ram, sizeof(ram));
+	bool early = jit68Stop;
+	m68k = before;
+	memcpy(md.cpu.ram, ram, sizeof(ram));
+	owed = owedBefore;
+	md.cpuThread.clock = clockBefore;
+	md.cpu.refresh.external = externalBefore, md.cpu.refresh.ram = ramBefore;
+	idleWrites = writes;
+	// (the whole block, unless the compiled run left early after an access: then as far as it went)
+	for (u8 n = 0; n < b->count && (!early || !n || m68k.r.pc != compiled.r.pc); ++n) {
+		m68kInstruction();
+	}
+	bool same = !memcmp(compiled.r.d, m68k.r.d, sizeof(m68k.r.d)) && !memcmp(compiled.r.a, m68k.r.a, sizeof(m68k.r.a)) &&
+	            compiled.r.pc == m68k.r.pc && compiled.r.ir == m68k.r.ir && compiled.r.irc == m68k.r.irc && compiled.r.c == m68k.r.c &&
+	            compiled.r.v == m68k.r.v && compiled.r.z == m68k.r.z && compiled.r.n == m68k.r.n && compiled.r.x == m68k.r.x &&
+	            !memcmp(compiledRam, md.cpu.ram, sizeof(ram));
+	static unsigned reported;
+	if (!same && reported++ < 40) {
+		fprintf(stderr, "jit %06x (%u instructions, first %04x) DIFFERS", from, b->count, before.r.ir);
+		for (int n = 0; n < 8; ++n) {
+			if (compiled.r.d[n] != m68k.r.d[n]) fprintf(stderr, " d%d %08x/%08x", n, compiled.r.d[n], m68k.r.d[n]);
+			if (compiled.r.a[n] != m68k.r.a[n]) fprintf(stderr, " a%d %08x/%08x", n, compiled.r.a[n], m68k.r.a[n]);
+		}
+		fprintf(stderr, " pc %06x/%06x ccr %d%d%d%d%d/%d%d%d%d%d%s\n", compiled.r.pc, m68k.r.pc, compiled.r.x, compiled.r.n, compiled.r.z, compiled.r.v,
+		        compiled.r.c, m68k.r.x, m68k.r.n, m68k.r.z, m68k.r.v, m68k.r.c, memcmp(compiledRam, md.cpu.ram, sizeof(ram)) ? " ram" : "");
+	}
+}
+
+static void jit68Run(const a64ins* code, u32 from, bool checking) {
+	jit68Stop = 0;
+	jit68LinkSite = NULL;
+	// (linked blocks run on until the next event; checking, one block at a time)
+	u64 ahead = catchAt > md.cpuThread.clock ? (catchAt - md.cpuThread.clock) / md.cpuThread.scalar : 0;
+	jit68Limit = checking ? 0 : ahead < 0x10000 ? (u32) ahead : 0x10000;
+	if (checking) {
+		jit68Checked(code, from);
+	} else {
+		((void (*)(void)) (void*) code)();
+	}
+	jit68LinkMade();
+}
+#else
+typedef u32 a64ins;
+static const a64ins* jit68Block(u32 from) {
+	(void) from;
+	return NULL;
+}
+static void jit68Run(const a64ins* code, u32 from, bool checking) {
+	(void) code, (void) from, (void) checking;
+}
+#endif
+
 void mdRunFrame(void) {
+	static int checking = -1;
+	if (checking < 0) {
+		checking = getenv("ARQ_GEN_JITCHECK") != NULL;
+	}
 	while (!md.pending) {
 		u32 from = m68k.r.pc - 4;
-		cpuMain();
+		const a64ins* code = arq_genMode != MODE_EXACT ? jit68Block(from) : NULL;
+		if (code) {
+			jit68Run(code, from, checking);
+		} else {
+			cpuMain();
+		}
 		cpuPay();
 		if (arq_genMode != MODE_EXACT) {
 			idleWatch(from);

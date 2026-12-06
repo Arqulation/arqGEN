@@ -1,0 +1,947 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+// Balanced and Fast: the 68000's recompiler, modelled on arqGBA's, with the emitter the SH-2s' uses
+// (AArch64, or its operations as x86-64 code).
+//
+// A block is the instructions from a PC that it knows (m68k-jitkinds.inc: the ones games run most) up to a
+// branch, or to one it doesn't, which the interpreter then runs. Each instruction's clocks, from the
+// 68000's timing tables, go to the clocks owed (md.c's owed) before its accesses, so a read of anything but
+// RAM and ROM sees the time it is made; memory goes through cpuRead and cpuWrite. A block leaves the PC and
+// the prefetch as the interpreter would (jit68Exit).
+//
+// Links: a branch to a known address jumps straight to its target block, once that is compiled, while
+// there is time before the next event (owed below jit68Limit). Events inside a block: an access past RAM
+// and the cartridge (md.c's jit68Stop: what can raise an interrupt or bring an event) makes the block
+// leave after that instruction. Code that changes: code is read through the page table as it is compiled;
+// a block from RAM is checked by its 256-byte pages' write counts, and a write to a page holding compiled
+// code takes back the links into its blocks; the page table made again (a bank switched) drops them all.
+// A short loop back to a block's own start isn't linked: the run loop looks at it for an idle loop
+// (md.c's idleWatch).
+//
+// ARQ_GEN_JITCHECK=1 runs each block that touches only RAM and the cartridge on the interpreter too, from
+// the same state, and says where the two differ.
+
+#include "../m68k-jitkinds.inc"
+
+#if defined(__aarch64__) || defined(__x86_64__)
+
+#if defined(__x86_64__)
+// x0-x30 (-1: a slot): x0-x2 for calls of C, x9-x12 scratch, x19 the registers, x22 x24 x25 x28 kept.
+#define A64X64_MAP { RDI, RSI, RDX, -1, -1, -1, -1, -1, -1, RAX, RCX, R8, R9, -1, -1, -1, -1, -1, -1, RBX, -1, -1, R12, -1, RBP, R13, -1, -1, R14, R15, -1 }
+#include "x64a64.h"
+#else
+#include "a64emit.h"
+#endif
+
+enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 8 << 20, JIT68_LINKS = 1 << 15 };
+
+struct Jit68Block {
+	u32 address;
+	u32 generation;  // jit68Rom's when it was compiled (from the cartridge): older is gone
+	a64ins* code;    // NULL: the interpreter's (nothing it knows there)
+	a64ins* body;    // past the entry's saving of registers: where links jump to
+	u8 count;        // instructions
+	// From RAM: its pages, and their writes (jit68PageWrites) summed when it was compiled.
+	bool ram;
+	u8 firstPage, lastPage;
+	u32 pageWrites;
+};
+
+struct Jit68Link {
+	a64ins* site;
+	struct Jit68Block* to;
+};
+
+static struct Jit68Block jit68Table[1 << JIT68_TABLE_BITS];
+static struct Jit68Link jit68Links[JIT68_LINKS];
+static u32 jit68LinkCount;
+static a64ins *jit68Code, *jit68Next, *jit68End;
+static u32 jit68Rom = 1;
+static u32 jit68PageWrites[256];
+static u32 jit68Limit;         // linked blocks run on while owed is below it (the clocks to the next event)
+static a64ins* jit68LinkSite;  // an exit not linked yet, taken: the run loop links it to jit68LinkTo
+static u32 jit68LinkTo;
+bool m68kJitOn = true;
+
+#define R68(field) ((u32) offsetof(struct M68000, r.field))
+#define D68(n) (R68(d) + 4 * (n))
+#define A68(n) (R68(a) + 4 * (n))
+
+// Links taken back.
+
+static void jit68UnlinkSite(a64ins* site) {
+#if defined(__x86_64__)
+	static const u8 nop5[5] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
+	memcpy(site, nop5, sizeof(nop5));
+#else
+	*site = 0xD503201F;
+	__builtin___clear_cache((char*) site, (char*) (site + 1));
+#endif
+}
+
+static void jit68Unlink(bool (*gone)(const struct Jit68Block*, u32), u32 arg) {
+	u32 kept = 0;
+	for (u32 n = 0; n < jit68LinkCount; n++) {
+		if (gone(jit68Links[n].to, arg)) {
+			jit68UnlinkSite(jit68Links[n].site);
+		} else {
+			jit68Links[kept++] = jit68Links[n];
+		}
+	}
+	jit68LinkCount = kept;
+}
+
+static bool jit68Any(const struct Jit68Block* b, u32 arg) {
+	(void) b, (void) arg;
+	return true;
+}
+
+static bool jit68OnPage(const struct Jit68Block* b, u32 page) {
+	return b->ram && page >= b->firstPage && page <= b->lastPage;
+}
+
+static bool jit68Is(const struct Jit68Block* b, u32 index) {
+	return b == &jit68Table[index];
+}
+
+// A RAM page with compiled code written (md.c's cpuWrite): its blocks go, and the links into them.
+static void jit68RamWritten(u32 page) {
+	jit68RamCode[page] = 0;
+	jit68PageWrites[page]++;
+	jit68Unlink(jit68OnPage, page);
+}
+
+// The page table made again (a bank switched, a state loaded): every block goes.
+static void jit68Lost(void) {
+	jit68Rom++;
+	jit68Unlink(jit68Any, 0);
+	for (u32 page = 0; page < 256; page++) {
+		if (jit68RamCode[page]) {
+			jit68RamCode[page] = 0;
+			jit68PageWrites[page]++;
+		}
+	}
+}
+
+// Whether a block is still the code where it was compiled from.
+static bool jit68Current(const struct Jit68Block* b) {
+	if (!b->ram) {
+		return b->generation == jit68Rom;
+	}
+	u32 sum = 0;
+	for (u32 page = b->firstPage; page <= b->lastPage; page++) {
+		sum += jit68PageWrites[page];
+	}
+	return sum == b->pageWrites;
+}
+
+// The helpers compiled code calls.
+
+static u32 jit68Read8(u32 address) {
+	address &= 0xffffff;
+	u16 word = cpuRead(!(address & 1), address & 1, address & ~1u);
+	return address & 1 ? word & 0xff : word >> 8;
+}
+
+static u32 jit68Read16(u32 address) {
+	return cpuRead(1, 1, address & 0xfffffe);
+}
+
+static u32 jit68Read32(u32 address) {
+	u32 hi = cpuRead(1, 1, address & 0xfffffe);
+	return hi << 16 | cpuRead(1, 1, (address + 2) & 0xfffffe);
+}
+
+static void jit68Write8(u32 address, u32 data) {
+	address &= 0xffffff;
+	cpuWrite(!(address & 1), address & 1, address & ~1u, (u16) ((data & 0xff) << 8 | (data & 0xff)));
+}
+
+static void jit68Write16(u32 address, u32 data) {
+	cpuWrite(1, 1, address & 0xfffffe, (u16) data);
+}
+
+static void jit68Write32(u32 address, u32 data) {
+	cpuWrite(1, 1, address & 0xfffffe, (u16) (data >> 16));
+	cpuWrite(1, 1, (address + 2) & 0xfffffe, (u16) data);
+}
+
+// The PC and the prefetch as the interpreter leaves them before the instruction at next.
+static void jit68Exit(u32 next) {
+	m68k.r.pc = next + 4;  // (all 32 bits, as the interpreter keeps them)
+	m68k.r.ir = cpuRead(1, 1, next & 0xffffff);
+	m68k.r.irc = cpuRead(1, 1, (next + 2) & 0xffffff);
+}
+
+static const void* const jit68Reads[3] = { (const void*) jit68Read8, (const void*) jit68Read16, (const void*) jit68Read32 };
+static const void* const jit68Writes[3] = { (const void*) jit68Write8, (const void*) jit68Write16, (const void*) jit68Write32 };
+
+// Compiling.
+
+struct Jit68Ctx {
+	struct A64 e;
+	u32 pc;         // the next word of code
+	u32 start;      // the block's first instruction
+	bool ram;       // code from RAM, on these pages
+	u8 firstPage, lastPage;
+	bool fail;      // a word of code that can't be read
+	bool accessed;  // the instruction reached memory (and may have reached past it)
+};
+
+static u16 jit68Word(struct Jit68Ctx* x) {
+	u32 address = x->pc & 0xffffff;  // (the bus's 24 bits; the PC keeps all 32)
+	const u16* page = readPages[address >> 16];
+	x->pc += 2;
+	if (!page || (address & 1)) {
+		x->fail = true;
+		return 0;
+	}
+	if (address >= 0xe00000) {
+		u8 at = address >> 8 & 0xff;
+		x->firstPage = x->ram && x->firstPage < at ? x->firstPage : at;
+		x->lastPage = x->ram && x->lastPage > at ? x->lastPage : at;
+		x->ram = true;
+		jit68RamCode[at] = 1;
+	}
+	return page[address >> 1 & 0x7fff];
+}
+
+static void jit68Call(struct Jit68Ctx* x, const void* function) {
+	a64_mov_x_imm(&x->e, 9, (uintptr_t) function);
+	a64_call_c(&x->e, 9);
+	x->accessed |= function != (const void*) jit68Exit;
+}
+
+static void jit68Cycles(struct Jit68Ctx* x, u32 clocks) {
+	a64_mov_x_imm(&x->e, 10, (uintptr_t) &owed);
+	a64_ldr_w(&x->e, 9, 10, 0);
+	a64_add_w_imm(&x->e, 9, 9, clocks);
+	a64_str_w(&x->e, 9, 10, 0);
+}
+
+// A value cut to its size: zero-extended.
+static void jit68Zero(struct Jit68Ctx* x, int reg, unsigned size) {
+	if (size == 0) {
+		a64_uxtb_w(&x->e, reg, reg);
+	} else if (size == 1) {
+		a64_uxth_w(&x->e, reg, reg);
+	}
+}
+
+static void jit68Sign(struct Jit68Ctx* x, int reg, unsigned size) {
+	if (size == 0) {
+		a64_sxtb_w(&x->e, reg, reg);
+	} else if (size == 1) {
+		a64_sxth_w(&x->e, reg, reg);
+	}
+}
+
+static const u32 jit68Bits[3] = { 8, 16, 32 };
+
+// An effective address's clocks (the 68000's tables): byte and word, and long.
+static u32 jit68EaClocks(unsigned mode, unsigned size) {
+	static const u8 short_[12] = { 0, 0, 4, 4, 6, 8, 10, 8, 12, 8, 10, 4 };
+	static const u8 long_[12] = { 0, 0, 8, 8, 10, 12, 14, 12, 16, 12, 14, 8 };
+	return size == 2 ? long_[mode] : short_[mode];
+}
+
+// The address of a memory operand into w25 (its extension words read; (An)+ and -(An) moved on).
+static void jit68Address(struct Jit68Ctx* x, unsigned mode, unsigned reg, unsigned size) {
+	struct A64* e = &x->e;
+	u32 step = size == 2 ? 4 : size == 1 || reg == 7 ? 2 : 1;
+	switch (mode) {
+	case 2:
+		a64_ldr_w(e, 25, 19, A68(reg));
+		break;
+	case 3:
+		a64_ldr_w(e, 25, 19, A68(reg));
+		a64_add_w_imm(e, 9, 25, step);
+		a64_str_w(e, 9, 19, A68(reg));
+		break;
+	case 4:
+		a64_ldr_w(e, 9, 19, A68(reg));
+		a64_sub_w_imm(e, 25, 9, step);
+		a64_str_w(e, 25, 19, A68(reg));
+		break;
+	case 5: {
+		u32 d = (u32) (s16) jit68Word(x);
+		a64_ldr_w(e, 25, 19, A68(reg));
+		a64_mov_w_imm(e, 9, d);
+		a64_add_w(e, 25, 25, 9);
+		break;
+	}
+	case 6:
+	case 10: {
+		u32 base = x->pc;
+		u16 ext = jit68Word(x);
+		if (mode == 6) {
+			a64_ldr_w(e, 25, 19, A68(reg));
+		} else {
+			a64_mov_w_imm(e, 25, base);
+		}
+		a64_ldr_w(e, 9, 19, ext & 0x8000 ? A68(ext >> 12 & 7) : D68(ext >> 12 & 7));
+		if (!(ext & 0x800)) {
+			a64_sxth_w(e, 9, 9);
+		}
+		a64_add_w(e, 25, 25, 9);
+		a64_mov_w_imm(e, 9, (u32) (s8) ext);
+		a64_add_w(e, 25, 25, 9);
+		break;
+	}
+	case 7:
+		a64_mov_w_imm(e, 25, (u32) (s16) jit68Word(x));
+		break;
+	case 8: {
+		u32 hi = jit68Word(x);
+		a64_mov_w_imm(e, 25, hi << 16 | jit68Word(x));
+		break;
+	}
+	case 9: {
+		u32 base = x->pc;
+		a64_mov_w_imm(e, 25, base + (u32) (s16) jit68Word(x));
+		break;
+	}
+	}
+}
+
+// An operand's value into w24, zero-extended.
+static void jit68Read(struct Jit68Ctx* x, unsigned mode, unsigned reg, unsigned size) {
+	struct A64* e = &x->e;
+	if (mode == 0 || mode == 1) {
+		a64_ldr_w(e, 24, 19, mode ? A68(reg) : D68(reg));
+		jit68Zero(x, 24, size);
+	} else if (mode == 11) {
+		u32 value = jit68Word(x);
+		if (size == 2) {
+			value = value << 16 | jit68Word(x);
+		}
+		a64_mov_w_imm(e, 24, size == 0 ? value & 0xff : value);
+	} else {
+		jit68Address(x, mode, reg, size);
+		a64_mov_w(e, 0, 25);
+		jit68Call(x, jit68Reads[size]);
+		a64_mov_w(e, 24, 0);
+	}
+}
+
+// Dn's low byte, word or all of it set to a register's value.
+static void jit68SetD(struct Jit68Ctx* x, unsigned reg, unsigned size, int value) {
+	struct A64* e = &x->e;
+	if (size == 2) {
+		a64_str_w(e, value, 19, D68(reg));
+		return;
+	}
+	a64_ldr_w(e, 9, 19, D68(reg));
+	a64_mov_w_imm(e, 10, size ? 0xffff0000u : 0xffffff00u);
+	a64_and_w(e, 9, 9, 10);
+	a64_mov_w(e, 11, value);
+	jit68Zero(x, 11, size);
+	a64_orr_w(e, 9, 9, 11);
+	a64_str_w(e, 9, 19, D68(reg));
+}
+
+// w24 to an operand (a memory one's address already in w25 when known is set).
+static void jit68Write(struct Jit68Ctx* x, unsigned mode, unsigned reg, unsigned size, bool known) {
+	struct A64* e = &x->e;
+	if (mode == 0) {
+		jit68SetD(x, reg, size, 24);
+		return;
+	}
+	if (!known) {
+		jit68Address(x, mode, reg, size);
+	}
+	a64_mov_w(e, 0, 25);
+	a64_mov_w(e, 1, 24);
+	jit68Call(x, jit68Writes[size]);
+}
+
+static void jit68Flag(struct Jit68Ctx* x, u32 field, int cond) {
+	a64_cset_w(&x->e, 12, cond);
+	a64_strb_w(&x->e, 12, 19, field);
+}
+
+// N and Z from w24 at its size, V and C cleared (a move, a test, a logical operation).
+static void jit68Logic(struct Jit68Ctx* x, unsigned size) {
+	struct A64* e = &x->e;
+	a64_mov_w(e, 9, 24);
+	if (size < 2) {
+		a64_lsl_w_imm(e, 9, 9, 32 - (int) jit68Bits[size]);
+	}
+	a64_cmp_w_imm(e, 9, 0);
+	jit68Flag(x, R68(z), A64_EQ);
+	jit68Flag(x, R68(n), A64_MI);
+	a64_strb_w(e, WZR, 19, R68(v));
+	a64_strb_w(e, WZR, 19, R68(c));
+}
+
+// w11 - w24 (subtract) or w11 + w24 at a size, its flags set (X too unless compare), the result in w24.
+static void jit68Arith(struct Jit68Ctx* x, unsigned size, bool add, bool compare) {
+	struct A64* e = &x->e;
+	int shift = 32 - (int) jit68Bits[size];
+	a64_lsl_w_imm(e, 9, 11, shift);
+	a64_lsl_w_imm(e, 10, 24, shift);
+	if (add) {
+		a64_adds_w(e, 9, 9, 10);
+	} else {
+		a64_subs_w(e, 9, 9, 10);
+	}
+	jit68Flag(x, R68(z), A64_EQ);
+	jit68Flag(x, R68(n), A64_MI);
+	jit68Flag(x, R68(v), A64_VS);
+	jit68Flag(x, R68(c), add ? A64_HS : A64_LO);
+	if (!compare) {
+		a64_strb_w(e, 12, 19, R68(x));
+	}
+	if (shift) {
+		a64_lsr_w_imm(e, 24, 9, shift);
+	} else {
+		a64_mov_w(e, 24, 9);
+	}
+}
+
+// A condition (the 68000's 0-15) from the flags, into w9 (1 when it holds).
+static void jit68Condition(struct Jit68Ctx* x, unsigned test) {
+	struct A64* e = &x->e;
+	a64_ldrb_w(e, 9, 19, R68(c));
+	a64_ldrb_w(e, 10, 19, R68(v));
+	a64_ldrb_w(e, 11, 19, R68(z));
+	a64_ldrb_w(e, 12, 19, R68(n));
+	switch (test & 15) {
+	case 0: a64_mov_w_imm(e, 9, 1); break;
+	case 1: a64_mov_w_imm(e, 9, 0); break;
+	case 2: a64_orr_w(e, 9, 9, 11); a64_eor_w_imm(e, 9, 9, 1); break;  // HI
+	case 3: a64_orr_w(e, 9, 9, 11); break;                             // LS
+	case 4: a64_eor_w_imm(e, 9, 9, 1); break;                          // CC
+	case 5: break;                                                     // CS
+	case 6: a64_eor_w_imm(e, 9, 11, 1); break;                         // NE
+	case 7: a64_mov_w(e, 9, 11); break;                                // EQ
+	case 8: a64_eor_w_imm(e, 9, 10, 1); break;                         // VC
+	case 9: a64_mov_w(e, 9, 10); break;                                // VS
+	case 10: a64_eor_w_imm(e, 9, 12, 1); break;                        // PL
+	case 11: a64_mov_w(e, 9, 12); break;                               // MI
+	case 12: a64_eor_w(e, 9, 12, 10); a64_eor_w_imm(e, 9, 9, 1); break;  // GE
+	case 13: a64_eor_w(e, 9, 12, 10); break;                           // LT
+	case 14: a64_eor_w(e, 9, 12, 10); a64_orr_w(e, 9, 9, 11); a64_eor_w_imm(e, 9, 9, 1); break;  // GT
+	default: a64_eor_w(e, 9, 12, 10); a64_orr_w(e, 9, 9, 11); break;  // LE
+	}
+}
+
+// Leaves for the instruction at the address in w0.
+static void jit68LeaveTo(struct Jit68Ctx* x) {
+	jit68Call(x, (const void*) jit68Exit);
+	a64_ldr_x(&x->e, 28, SP, 48);
+	a64_ldp_x(&x->e, 24, 25, SP, 32);
+	a64_ldp_x(&x->e, 19, 22, SP, 16);
+	a64_ldp_x_post(&x->e, 29, 30, SP, 64);
+	a64_ret(&x->e);
+}
+
+static void jit68Leave(struct Jit68Ctx* x, u32 next) {
+	a64_mov_w_imm(&x->e, 0, next);
+	jit68LeaveTo(x);
+}
+
+// Leaves for a known address: on into its block, linked, while there is time before the next event and
+// nothing asked to stop; else back to the run loop (noting the link to be made). A short loop back to the
+// block's own start isn't linked: the run loop looks at it for an idle loop.
+static void jit68LeaveLinked(struct Jit68Ctx* x, u32 next) {
+	struct A64* e = &x->e;
+	if (next <= x->start && x->start - next <= 16) {
+		jit68Leave(x, next);
+		return;
+	}
+	a64_mov_x_imm(e, 10, (uintptr_t) &jit68Stop);
+	a64_ldrb_w(e, 9, 10, 0);
+	a64ins* stop = a64_cbnz_w(e, 9);
+	a64_mov_x_imm(e, 10, (uintptr_t) &owed);
+	a64_ldr_w(e, 9, 10, 0);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jit68Limit);
+	a64_ldr_w(e, 10, 10, 0);
+	a64_cmp_w(e, 9, 10);
+	a64ins* late = a64_bcond(e, A64_HS);
+	a64ins* site = a64_link_site(e);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jit68LinkSite);
+	a64_mov_x_imm(e, 9, (uintptr_t) site);
+	a64_str_x(e, 9, 10, 0);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jit68LinkTo);
+	a64_mov_w_imm(e, 9, next);
+	a64_str_w(e, 9, 10, 0);
+	a64_patch(stop, e->p);
+	a64_patch(late, e->p);
+	jit68Leave(x, next);
+}
+
+// After an instruction that reached memory: if that reached past it (an event or an interrupt may be
+// due), the block leaves before the next instruction.
+static void jit68StopCheck(struct Jit68Ctx* x) {
+	struct A64* e = &x->e;
+	a64_mov_x_imm(e, 10, (uintptr_t) &jit68Stop);
+	a64_ldrb_w(e, 9, 10, 0);
+	a64ins* go = a64_cbz_w(e, 9);
+	jit68Leave(x, x->pc);
+	a64_patch(go, e->p);
+}
+
+static void jit68Push(struct Jit68Ctx* x, u32 value) {
+	struct A64* e = &x->e;
+	a64_ldr_w(e, 25, 19, A68(7));
+	a64_sub_w_imm(e, 25, 25, 4);
+	a64_str_w(e, 25, 19, A68(7));
+	a64_mov_w(e, 0, 25);
+	a64_mov_w_imm(e, 1, value);
+	jit68Call(x, (const void*) jit68Write32);
+}
+
+// One instruction at address (x->pc just past its opcode); true if it ended the block (it left).
+static bool jit68Instruction(struct Jit68Ctx* x, u32 address, u16 opcode) {
+	struct A64* e = &x->e;
+	const struct M68kOp* op = &m68kOps[opcode];
+	unsigned kind = m68kJitKinds[op->handler][0], size = m68kJitKinds[op->handler][1];
+	unsigned am = op->a >> 3, ar = op->a & 7, bm = op->b >> 3, br = op->b & 7;
+	switch (kind) {
+	case JK_BCC_II:
+	case JK_BRA_I:
+	case JK_BSR_I: {
+		u32 disp = kind == JK_BCC_II ? op->b : op->a;
+		u32 target = disp ? address + 2 + (u32) (s8) disp : address + 2 + (u32) (s16) jit68Word(x);
+		u32 next = disp ? address + 2 : address + 4;
+		if (kind == JK_BSR_I) {
+			jit68Cycles(x, 18);
+			jit68Push(x, next);
+			jit68LeaveLinked(x, target);
+			return true;
+		}
+		if (kind == JK_BRA_I) {
+			jit68Cycles(x, 10);
+			jit68LeaveLinked(x, target);
+			return true;
+		}
+		jit68Condition(x, op->a);
+		a64ins* not = a64_cbz_w(e, 9);
+		jit68Cycles(x, 10);
+		jit68LeaveLinked(x, target);
+		a64_patch(not, e->p);
+		jit68Cycles(x, disp ? 8 : 12);
+		jit68LeaveLinked(x, next);
+		return true;
+	}
+	case JK_DBCC_ID: {
+		u32 target = address + 2 + (u32) (s16) jit68Word(x), next = address + 4;
+		jit68Condition(x, op->a);
+		a64ins* held = a64_cbnz_w(e, 9);
+		a64_ldr_w(e, 24, 19, D68(op->b));
+		a64_sub_w_imm(e, 11, 24, 1);
+		jit68SetD(x, op->b, 1, 11);
+		a64_uxth_w(e, 11, 11);
+		a64_mov_w_imm(e, 10, 0xffff);
+		a64_cmp_w(e, 11, 10);
+		a64ins* expired = a64_bcond(e, A64_EQ);
+		jit68Cycles(x, 10);
+		jit68LeaveLinked(x, target);
+		a64_patch(expired, e->p);
+		jit68Cycles(x, 14);
+		jit68LeaveLinked(x, next);
+		a64_patch(held, e->p);
+		jit68Cycles(x, 12);
+		jit68LeaveLinked(x, next);
+		return true;
+	}
+	case JK_RTS:
+		jit68Cycles(x, 16);
+		a64_ldr_w(e, 25, 19, A68(7));
+		a64_add_w_imm(e, 9, 25, 4);
+		a64_str_w(e, 9, 19, A68(7));
+		a64_mov_w(e, 0, 25);
+		jit68Call(x, (const void*) jit68Read32);
+		jit68LeaveTo(x);
+		return true;
+	case JK_JSR_E:
+	case JK_JMP_E: {
+		static const u8 jsr[12] = { 0, 0, 16, 0, 0, 18, 22, 18, 20, 18, 22, 0 };
+		static const u8 jmp[12] = { 0, 0, 8, 0, 0, 10, 14, 10, 12, 10, 14, 0 };
+		jit68Cycles(x, kind == JK_JSR_E ? jsr[am] : jmp[am]);
+		// (an absolute or PC-relative target is known as it is compiled: linked)
+		bool fixed = am == 7 || am == 8 || am == 9;
+		u32 known = 0;
+		if (fixed) {
+			u32 at = x->pc;
+			u32 word = jit68Word(x);
+			known = am == 7 ? (u32) (s16) word : am == 8 ? word << 16 | jit68Word(x) : at + (u32) (s16) word;
+		} else {
+			jit68Address(x, am, ar, 2);
+		}
+		if (kind == JK_JSR_E) {
+			a64_mov_w(e, 22, 25);
+			jit68Push(x, x->pc);
+			a64_mov_w(e, 25, 22);
+		}
+		if (fixed) {
+			jit68LeaveLinked(x, known);
+			return true;
+		}
+		a64_mov_w(e, 0, 25);
+		jit68LeaveTo(x);
+		return true;
+	}
+	case JK_TST_E:
+		jit68Cycles(x, 4 + jit68EaClocks(am, size));
+		jit68Read(x, am, ar, size);
+		jit68Logic(x, size);
+		return false;
+	case JK_CMP_ED:
+	case JK_CMPA_EA:
+		jit68Cycles(x, (size == 2 || kind == JK_CMPA_EA ? 6 : 4) + jit68EaClocks(am, size));
+		jit68Read(x, am, ar, size);
+		if (kind == JK_CMPA_EA) {
+			jit68Sign(x, 24, size);
+			a64_ldr_w(e, 11, 19, A68(br));
+			size = 2;
+		} else {
+			a64_ldr_w(e, 11, 19, D68(br));
+		}
+		jit68Arith(x, size, false, true);
+		return false;
+	case JK_CMPI_E: {
+		u32 value = jit68Word(x);
+		if (size == 2) {
+			value = value << 16 | jit68Word(x);
+		}
+		jit68Cycles(x, am == 0 ? (size == 2 ? 14 : 8) : (size == 2 ? 12 : 8) + jit68EaClocks(am, size));
+		jit68Read(x, am, ar, size);
+		a64_mov_w(e, 11, 24);
+		a64_mov_w_imm(e, 24, size == 0 ? value & 0xff : value);
+		jit68Arith(x, size, false, true);
+		return false;
+	}
+	case JK_MOVE_EE: {
+		static const u8 dstShort[12] = { 0, 0, 4, 4, 4, 8, 10, 8, 12, 0, 0, 0 };
+		static const u8 dstLong[12] = { 0, 0, 8, 8, 8, 12, 14, 12, 16, 0, 0, 0 };
+		jit68Cycles(x, 4 + jit68EaClocks(am, size) + (size == 2 ? dstLong[bm] : dstShort[bm]));
+		jit68Read(x, am, ar, size);
+		jit68Logic(x, size);
+		jit68Write(x, bm, br, size, false);
+		return false;
+	}
+	case JK_MOVEA_EA:
+		jit68Cycles(x, 4 + jit68EaClocks(am, size));
+		jit68Read(x, am, ar, size);
+		jit68Sign(x, 24, size);
+		a64_str_w(e, 24, 19, A68(br));
+		return false;
+	case JK_MOVEQ_ID:
+		jit68Cycles(x, 4);
+		a64_mov_w_imm(e, 24, (u32) (s8) op->a);
+		a64_str_w(e, 24, 19, D68(op->b));
+		jit68Logic(x, 2);
+		return false;
+	case JK_ADD_ED:
+	case JK_SUB_ED:
+	case JK_AND_ED:
+	case JK_OR_ED:
+		jit68Cycles(x, (size == 2 ? (am <= 1 || am == 11 ? 8 : 6) : 4) + jit68EaClocks(am, size));
+		jit68Read(x, am, ar, size);
+		a64_ldr_w(e, 11, 19, D68(br));
+		if (kind == JK_AND_ED || kind == JK_OR_ED) {
+			if (kind == JK_AND_ED) {
+				a64_and_w(e, 24, 24, 11);
+			} else {
+				a64_orr_w(e, 24, 24, 11);
+			}
+			jit68Zero(x, 24, size);
+			jit68Logic(x, size);
+		} else {
+			jit68Arith(x, size, kind == JK_ADD_ED, false);
+		}
+		jit68SetD(x, br, size, 24);
+		return false;
+	case JK_ADDQ_IE:
+	case JK_SUBQ_IE: {
+		u32 n = op->a ? op->a : 8;
+		bool add = kind == JK_ADDQ_IE;
+		if (bm == 0) {
+			jit68Cycles(x, size == 2 ? 8 : 4);
+			a64_ldr_w(e, 11, 19, D68(br));
+			a64_mov_w_imm(e, 24, n);
+			jit68Arith(x, size, add, false);
+			jit68SetD(x, br, size, 24);
+			return false;
+		}
+		jit68Cycles(x, (size == 2 ? 12 : 8) + jit68EaClocks(bm, size));
+		jit68Address(x, bm, br, size);
+		a64_mov_w(e, 0, 25);
+		jit68Call(x, jit68Reads[size]);
+		a64_mov_w(e, 11, 0);
+		a64_mov_w_imm(e, 24, n);
+		jit68Arith(x, size, add, false);
+		jit68Write(x, bm, br, size, true);
+		return false;
+	}
+	case JK_ADDQ_IA:
+	case JK_SUBQ_IA: {
+		u32 n = op->a ? op->a : 8;
+		jit68Cycles(x, 8);
+		a64_ldr_w(e, 9, 19, A68(op->b & 7));
+		a64_mov_w_imm(e, 10, n);
+		if (kind == JK_ADDQ_IA) {
+			a64_add_w(e, 9, 9, 10);
+		} else {
+			a64_sub_w(e, 9, 9, 10);
+		}
+		a64_str_w(e, 9, 19, A68(op->b & 7));
+		return false;
+	}
+	case JK_ADDA_EA:
+	case JK_SUBA_EA:
+		jit68Cycles(x, (size == 2 ? (am <= 1 || am == 11 ? 8 : 6) : 8) + jit68EaClocks(am, size));
+		jit68Read(x, am, ar, size);
+		jit68Sign(x, 24, size);
+		a64_ldr_w(e, 9, 19, A68(br));
+		if (kind == JK_ADDA_EA) {
+			a64_add_w(e, 9, 9, 24);
+		} else {
+			a64_sub_w(e, 9, 9, 24);
+		}
+		a64_str_w(e, 9, 19, A68(br));
+		return false;
+	case JK_ANDI_E:
+	case JK_ORI_E: {
+		u32 value = jit68Word(x);
+		if (size == 2) {
+			value = value << 16 | jit68Word(x);
+		}
+		value = size == 0 ? value & 0xff : value;
+		bool and = kind == JK_ANDI_E;
+		if (am == 0) {
+			jit68Cycles(x, size == 2 ? (and ? 14 : 16) : 8);
+			a64_ldr_w(e, 24, 19, D68(ar));
+		} else {
+			jit68Cycles(x, (size == 2 ? 20 : 12) + jit68EaClocks(am, size));
+			jit68Address(x, am, ar, size);
+			a64_mov_w(e, 0, 25);
+			jit68Call(x, jit68Reads[size]);
+			a64_mov_w(e, 24, 0);
+		}
+		a64_mov_w_imm(e, 10, value);
+		if (and) {
+			a64_and_w(e, 24, 24, 10);
+		} else {
+			a64_orr_w(e, 24, 24, 10);
+		}
+		jit68Zero(x, 24, size);
+		jit68Logic(x, size);
+		jit68Write(x, am, ar, size, true);
+		return false;
+	}
+	case JK_LEA_EA: {
+		static const u8 lea[12] = { 0, 0, 4, 0, 0, 8, 12, 8, 12, 8, 12, 0 };
+		jit68Cycles(x, lea[am]);
+		jit68Address(x, am, ar, 2);
+		a64_str_w(e, 25, 19, A68(br));
+		return false;
+	}
+	case JK_EXT_D:
+		jit68Cycles(x, 4);
+		a64_ldr_w(e, 24, 19, D68(ar));
+		if (size == 1) {
+			a64_sxtb_w(e, 24, 24);
+			jit68SetD(x, ar, 1, 24);
+			jit68Zero(x, 24, 1);
+		} else {
+			a64_sxth_w(e, 24, 24);
+			a64_str_w(e, 24, 19, D68(ar));
+		}
+		jit68Logic(x, size);
+		return false;
+	case JK_SWAP_D:
+		jit68Cycles(x, 4);
+		a64_ldr_w(e, 24, 19, D68(ar));
+		a64_ror_w_imm(e, 24, 24, 16);
+		a64_str_w(e, 24, 19, D68(ar));
+		jit68Logic(x, 2);
+		return false;
+	case JK_NOP:
+		jit68Cycles(x, 4);
+		return false;
+	case JK_LSL_ID:
+	case JK_LSR_ID:
+	case JK_ASR_ID: {
+		u32 n = op->a ? op->a : 8, bits = jit68Bits[size];
+		unsigned reg = op->b & 7;
+		jit68Cycles(x, (size == 2 ? 8 : 6) + 2 * n);
+		a64_ldr_w(e, 24, 19, D68(reg));
+		if (kind == JK_ASR_ID) {
+			jit68Sign(x, 24, size);
+		} else {
+			jit68Zero(x, 24, size);
+		}
+		// C (and X): the last bit shifted out.
+		if (kind == JK_LSL_ID) {
+			a64_lsr_w_imm(e, 9, 24, (int) (bits - n));
+			a64_lsl_w_imm(e, 24, 24, (int) n);
+		} else {
+			a64_lsr_w_imm(e, 9, 24, (int) (n - 1));
+			if (kind == JK_ASR_ID) {
+				a64_asr_w_imm(e, 24, 24, (int) n);
+			} else {
+				a64_lsr_w_imm(e, 24, 24, (int) n);
+			}
+		}
+		a64_and_w_imm(e, 22, 9, 1);
+		a64_strb_w(e, 22, 19, R68(x));
+		jit68Zero(x, 24, size);
+		jit68Logic(x, size);
+		a64_strb_w(e, 22, 19, R68(c));
+		jit68SetD(x, reg, size, 24);
+		return false;
+	}
+	case JK_CLR_E:
+		jit68Cycles(x, am == 0 ? (size == 2 ? 6 : 4) : (size == 2 ? 12 : 8) + jit68EaClocks(am, size));
+		a64_mov_w_imm(e, 24, 0);
+		jit68Write(x, am, ar, size, false);
+		jit68Logic(x, size);
+		return false;
+	}
+	x->fail = true;  // (not one it knows)
+	return false;
+}
+
+// Whether the recompiler takes an instruction.
+static bool jit68Knows(u16 opcode) {
+	const struct M68kOp* op = &m68kOps[opcode];
+	unsigned kind = m68kJitKinds[op->handler][0];
+	if (kind == JK_NONE || kind == JK_ASL_ID) {
+		return false;
+	}
+	unsigned am = op->a >> 3;
+	if ((kind == JK_JSR_E || kind == JK_JMP_E || kind == JK_LEA_EA) && (am < 2 || am == 3 || am == 4 || am == 11)) {
+		return false;
+	}
+	if ((kind == JK_CLR_E || kind == JK_ANDI_E || kind == JK_ORI_E) && am == 1) {
+		return false;
+	}
+	if (kind == JK_MOVE_EE && (op->b >> 3 == 1 || op->b >> 3 >= 9)) {
+		return false;
+	}
+	if ((kind == JK_ADDQ_IE || kind == JK_SUBQ_IE) && op->b >> 3 >= 9) {
+		return false;
+	}
+	return true;
+}
+
+// The code memory full: every block and link goes.
+static void jit68Flush(void) {
+	jit68Next = jit68Code;
+	jit68Lost();
+	jit68LinkCount = 0;
+	memset(jit68Table, 0, sizeof(jit68Table));
+}
+
+static void jit68Compile(struct Jit68Block* b, u32 start) {
+	if (b->code) {
+		jit68Unlink(jit68Is, (u32) (b - jit68Table));  // (what jumped to the code here before)
+	}
+	b->address = start;
+	b->generation = jit68Rom;
+	b->code = NULL;
+	b->count = 0;
+	b->ram = false;
+	if (!jit68Code) {
+		jit68Code = a64_code_alloc(JIT68_CODE);
+		if (!jit68Code) {
+			m68kJitOn = false;
+			return;
+		}
+		jit68Next = jit68Code;
+		jit68End = jit68Code + JIT68_CODE / sizeof(a64ins);
+	}
+	if (jit68End - jit68Next < (ptrdiff_t) (32 << 10)) {
+		jit68Flush();
+		b->address = start;
+		b->generation = jit68Rom;
+	}
+	struct Jit68Ctx x = { .e = { .p = jit68Next, .end = jit68End }, .pc = start, .start = start };
+	u16 first = jit68Word(&x);
+	if (x.fail || !jit68Knows(first)) {
+		return;
+	}
+	x.pc = start;
+	x.ram = false;
+	a64ins* entry = x.e.p;
+	a64_stp_x_pre(&x.e, 29, 30, SP, -64);
+	a64_stp_x(&x.e, 19, 22, SP, 16);
+	a64_stp_x(&x.e, 24, 25, SP, 32);
+	a64_str_x(&x.e, 28, SP, 48);
+	a64ins* body = x.e.p;
+	a64_mov_x_imm(&x.e, 19, (uintptr_t) &m68k.r);
+	u32 count = 0;
+	bool left = false;
+	while (count < JIT68_MAX) {
+		u32 address = x.pc;
+		u16 opcode = jit68Word(&x);
+		if (x.fail || !jit68Knows(opcode)) {
+			x.fail = false;
+			x.pc = address;
+			break;
+		}
+		count++;
+		x.accessed = false;
+		left = jit68Instruction(&x, address, opcode);
+		if (x.fail) {
+			return;  // (an extension word it couldn't read: nothing kept)
+		}
+		if (left) {
+			break;
+		}
+		if (x.accessed) {
+			jit68StopCheck(&x);
+		}
+	}
+	if (!left) {
+		jit68LeaveLinked(&x, x.pc);  // (on in the interpreter, or the next block)
+	}
+	if (x.e.full) {
+		jit68Flush();
+		return;
+	}
+	__builtin___clear_cache((char*) entry, (char*) x.e.p);
+	jit68Next = x.e.p;
+	b->code = entry;
+	b->body = body;
+	b->count = (u8) count;
+	b->ram = x.ram;
+	b->firstPage = x.firstPage, b->lastPage = x.lastPage;
+	b->pageWrites = 0;
+	for (u32 page = x.firstPage; x.ram && page <= x.lastPage; page++) {
+		b->pageWrites += jit68PageWrites[page];
+	}
+}
+
+// A link noted by the blocks that ran (jit68LinkSite) made, if its target is compiled and current.
+static void jit68LinkMade(void) {
+	a64ins* site = jit68LinkSite;
+	jit68LinkSite = NULL;
+	if (!site || jit68LinkCount >= JIT68_LINKS) {
+		return;
+	}
+	struct Jit68Block* to = &jit68Table[(jit68LinkTo & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];
+	if (to->address != jit68LinkTo || !to->code || !jit68Current(to)) {
+		return;
+	}
+	a64_link(site, to->body);
+	jit68Links[jit68LinkCount++] = (struct Jit68Link) { site, to };
+}
+
+#else
+
+bool m68kJitOn;
+
+static void jit68RamWritten(u32 page) {
+	jit68RamCode[page] = 0;
+}
+
+static void jit68Lost(void) {
+}
+
+#endif
