@@ -1018,9 +1018,16 @@ static bool jitLinkable(const struct JitBlock* b) {
 }
 
 // Whether nothing between units has work for the CPU, so a block can run.
+// (As leanResumable, but a DMA channel armed for a request that hasn't come, which moves nothing, doesn't
+// stop blocks: the request comes between runs, from the PWM or the 68000, and is seen then.)
+static bool jitResumable(const struct SH2* S) {
+	return !S->exceptions && shDmacReady(S, 0) != 1 && shDmacReady(S, 1) != 1
+	       && !(S->frt.pendingOutputIRQ | S->dmac.pendingIRQ | S->wdt.pendingIRQ | S->sci.pendingTransmitEmptyIRQ | S->sci.pendingReceiveFullIRQ);
+}
+
 static bool jitReady(struct M32xCpu* c) {
 	struct SH2* S = &c->sh;
-	return !c->nested && !c->stage && m32x.io.adapterReset && S->regs.PPM == SH2_BRANCH_STEP && !S->exceptions && leanResumable(S)
+	return !c->nested && !c->stage && m32x.io.adapterReset && S->regs.PPM == SH2_BRANCH_STEP && !S->exceptions && jitResumable(S)
 	       && (S->regs.ID || !irqPending(c));
 }
 
