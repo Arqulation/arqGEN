@@ -5,6 +5,8 @@
  * Ported from ares (ISC); see LICENSES/ISC-ares.txt. */
 #include "md.h"
 
+#include <string.h>
+
 // Fast's Z80: the same core as apu.c's, run with the rest of the console at the 68000's catch-up points a
 // whole instruction at a time, so it never stops partway and nothing is logged to run it again. Where it
 // waits on the 68000's side (the VDP's FIFO full, or its read not yet fetched), the VDP is run on to the
@@ -96,7 +98,13 @@ static inline void opn2Sync(void) {
 	}
 }
 
+// Reads past the Z80's RAM and all its writes, counted for the loops it waits in (mdApuRunFast).
+static u32 farReads, writes;
+
 static u8 read(u16 address) {
+	if (address >= 0x2000) {
+		farReads++;  // (past the RAM's first 8 KiB: its mirror too, to keep the test short)
+	}
 	if (address >= 0x8000) {
 		return readExternal((u32) md.apu.bank << 15 | (address & 0x7fff));
 	}
@@ -114,6 +122,7 @@ static u8 read(u16 address) {
 }
 
 static void write(u16 address, u8 data) {
+	writes++;
 	if (address >= 0x7f00 && address <= 0x7fff) {
 		writeExternal(0xc00000 | (address & 0xff), data);
 	} else if (address >= 0x8000) {
@@ -142,9 +151,19 @@ static void write(u16 address, u8 data) {
 #undef z80
 
 // Until the Z80 is ahead of the 68000, as apu.c's apuMain does it one instruction at a time.
+//
+// Nothing else runs meanwhile: no interrupt comes and nothing else reaches its RAM. So a halt goes on to the
+// end at once, and a short loop back that goes round once to its head with every register as it was
+// (but R), having written nothing and read only its RAM, goes round the same way to the end: the rounds
+// before the last are skipped, their clocks counted at once and R moved on as they move it.
 void mdApuRunFast(void) {
 	u8 active = md.active;
 	md.active = MD_ACTIVE_APU;
+	bool watching = false;
+	u16 head = 0;
+	u32 watchReads = 0, watchWrites = 0;
+	u64 watchClock = 0;
+	struct Z80 watched;
 	while (!(md.cpuThread.clock < md.apuThread.clock)) {
 		if (!md.apu.resLine || md.apu.busreqLatch) {
 			// Stalled until the 68000 lets go of the bus, which it can't before it runs again.
@@ -158,7 +177,38 @@ void mdApuRunFast(void) {
 		if (md.apu.intLine) {
 			z80Irq(0xff);  // level-sensitive
 		}
+		if (md.apu.z80.halt && !md.apu.intLine) {
+			// (a clock at a time to the end, as z80Instruction does it)
+			md.apu.z80.ei = md.apu.z80.p = 0;
+			step((u32) ((md.cpuThread.clock - md.apuThread.clock) / md.apuThread.scalar) + 1);
+			break;
+		}
+		u16 from = md.apu.z80.pc;
 		z80Instruction();
+		u16 to = md.apu.z80.pc;
+		if (to > from || from - to > 32) {
+			continue;
+		}
+		// Back to a loop's head (or a jump back to one).
+		if (watching && to == head && farReads == watchReads && writes == watchWrites) {
+			u8 r = md.apu.z80.ir.byte.lo, r0 = watched.ir.byte.lo;
+			watched.ir.byte.lo = r;
+			if (!memcmp(&watched, &md.apu.z80, sizeof(watched))) {
+				u64 round = md.apuThread.clock - watchClock;
+				u64 rounds = round && md.cpuThread.clock > md.apuThread.clock ? (md.cpuThread.clock - md.apuThread.clock) / round : 0;
+				if (rounds > 1) {
+					md.apuThread.clock += (rounds - 1) * round;
+					md.apu.z80.ir.byte.lo = (u8) ((r & 0x80) | ((r + (rounds - 1) * (u64) ((r - r0) & 0x7f)) & 0x7f));
+				}
+				watching = false;
+				continue;
+			}
+		}
+		watching = true;
+		head = to;
+		watchReads = farReads, watchWrites = writes;
+		watchClock = md.apuThread.clock;
+		watched = md.apu.z80;
 	}
 	md.active = active;
 }
