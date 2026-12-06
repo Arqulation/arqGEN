@@ -1279,7 +1279,8 @@ static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
 }
 
 // (Balanced and Fast: straight from the page table, unless a refresh falls on the read: the RAM's every
-// 132 clocks, the cartridge's every 128.)
+// 132 clocks, the cartridge's every 128 below $800000, which takes in the 32X's view of the cartridge at
+// $880000 on.)
 static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
 	const u16* page = readPages[address >> 16 & 0xff];
 	if (page && !md.bus.acquired) {
@@ -1287,7 +1288,7 @@ static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
 			if (md.cpu.refresh.ram + (int) owed < 113) {
 				return page[address >> 1 & 0x7fff];
 			}
-		} else if (md.cpu.refresh.external + (int) owed < 121) {
+		} else if (md.cpu.refresh.external + (int) owed < 121 || (address & 0x800000)) {
 			return page[address >> 1 & 0x7fff];
 		}
 	}
