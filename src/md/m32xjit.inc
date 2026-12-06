@@ -259,17 +259,35 @@ static inline bool jitRegisters(u32 address) {
 }
 
 // Whether reading a register changes nothing and reads what only another part's run can change, so the
-// blocks after it run on: the comm registers, the H count, and the VDP's status while no fill counts down
-// (it changes at the 68000's line events).
+// blocks after it run on: the comm registers, the H count, the PWM's queues, and the VDP's status while
+// no fill counts down (it changes at the 68000's line events).
 static inline bool jitQuietRead(u32 address) {
 	address &= 0x1fffffff;
-	return (address >= 0x4020 && address <= 0x402f) || address == 0x4004 || address == 0x4005
+	return (address >= 0x4020 && address <= 0x402f) || address == 0x4004 || address == 0x4005 || (address >= 0x4034 && address <= 0x4039)
 	       || ((address == 0x410a || address == 0x410b) && m32x.vdp.framebufferWait <= 0);
 }
 
 // The block (its PC) that read one last in this run, and the clocks taken before it: a block back at such a
 // read in the same run is a loop on it, a poll perhaps, which the run loop looks at (pollSkip).
 static u32 jitQuietPC, jitQuietClocks;
+
+// (what isn't plain memory, apart: the quick ways in jitRead stay lean)
+static NOINLINE u32 jitReadSlow(struct SH2* S, u32 address, unsigned size) {
+	if (jitWaits(address)) {
+		jitBail = 1;
+		return 0;
+	}
+	CPU(S)->at = CPU(S)->done = 0;
+	if (jitRegisters(address)) {
+		if (address >> 29 == SH2_AREA_IO || !jitQuietRead(address) || (S->regs.PC == jitQuietPC && jitClocks != jitQuietClocks)) {
+			jitBudget = 0;  // (the run loop looks again before more runs)
+		} else {
+			jitQuietPC = S->regs.PC;
+			jitQuietClocks = jitClocks;
+		}
+	}
+	return shRead(S, size, SH2_FROM_CPU, address);
+}
 
 static u32 jitRead(struct SH2* S, u32 address, unsigned size) {
 	// SDRAM read past the cache, and a hit in the cache, straight away: as the bus and shCacheLookup do them,
@@ -298,20 +316,7 @@ static u32 jitRead(struct SH2* S, u32 address, unsigned size) {
 			return shLineRead(&k->lines[(u32) way << 6 | entry], size, address);
 		}
 	}
-	if (jitWaits(address)) {
-		jitBail = 1;
-		return 0;
-	}
-	CPU(S)->at = CPU(S)->done = 0;
-	if (jitRegisters(address)) {
-		if (address >> 29 == SH2_AREA_IO || !jitQuietRead(address) || (S->regs.PC == jitQuietPC && jitClocks != jitQuietClocks)) {
-			jitBudget = 0;  // (the run loop looks again before more runs)
-		} else {
-			jitQuietPC = S->regs.PC;
-			jitQuietClocks = jitClocks;
-		}
-	}
-	return shRead(S, size, SH2_FROM_CPU, address);
+	return jitReadSlow(S, address, size);
 }
 
 static u32 jitRead8(struct SH2* S, u32 address) {
@@ -351,6 +356,17 @@ static void jitWriteHalf(struct M32xCpu* c, unsigned upper, unsigned lower, u32 
 	writeFramebuffer(upper, lower, address, data, overwrite);
 }
 
+static NOINLINE void jitWriteSlow(struct SH2* S, u32 address, u32 data, unsigned size) {
+	if (jitWaits(address)) {
+		jitBail = 1;
+		return;
+	}
+	if (jitRegisters(address)) {
+		jitBudget = 0;
+	}
+	shWrite(S, size, SH2_FROM_CPU, address, data);
+}
+
 static void jitWrite(struct SH2* S, u32 address, u32 data, unsigned size) {
 	CPU(S)->at = CPU(S)->done = 0;
 	// SDRAM and the framebuffer straight away, as shWrite and the bus do them, without the log the
@@ -373,17 +389,15 @@ static void jitWrite(struct SH2* S, u32 address, u32 data, unsigned size) {
 			jitWriteHalf(c, 1, 1, (a & ~3u) | 0, (u16) (data >> 16));
 			jitWriteHalf(c, 1, 1, (a & ~3u) | 2, (u16) data);
 		}
+		if (!quietWrite) {
+			// (for a poll that counts its turns, all its writes to one word: pollSkip; 3 for more than one)
+			c->pollWriteSize = c->pollWrites++ && (c->pollWriteAt != address || c->pollWriteSize != size) ? 3 : size;
+			c->pollWriteAt = address, c->pollWriteData = data;
+		}
 		quietWrite = false;
 		return;
 	}
-	if (jitWaits(address)) {
-		jitBail = 1;
-		return;
-	}
-	if (jitRegisters(address)) {
-		jitBudget = 0;
-	}
-	shWrite(S, size, SH2_FROM_CPU, address, data);
+	jitWriteSlow(S, address, data, size);
 }
 
 // mac.w @Rm+,@Rn+ (4nmf) and mac.l (0nmf), as the interpreter does them: both reads made before anything

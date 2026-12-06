@@ -43,13 +43,20 @@ struct M32xCpu {
 	u32 pollHead, pollLeft, pollTouches;
 	u64 pollClock;
 	u32 pollReads[8], pollReadCount;  // the words a poll read over the bus in its last turn (9: more)
+	bool pollPwm, parkPwm;  // it read the PWM's queues (in its last turn; in the wait parked)
 	struct SH2Registers pollRegs;
+	// (its writes to SDRAM in its last turn, and the last one; a poll that counts its turns writes one word
+	// each turn, by the same step each time: see pollSkip)
+	u32 pollWrites, pollWriteAt, pollWriteSize, pollWriteData;
+	u32 pollCountAt, pollCountSize, pollCountData, pollCountStep;
 	// Parked: run on ahead in whole turns of a wait, put back to its first turn after anything that could
 	// end it (see park).
 	bool parked;
 	u32 parkPer, parkTurns;
 	u32 parkReg, parkCount;  // the register a countdown counts down by one a turn (16: none), from
 	u32 parkReads[8], parkReadCount;  // what the wait reads over the bus (pollReads), when it is a poll
+	bool parkCounts;  // a poll that counts its turns in SDRAM: the word, its size, its value then, its step
+	u32 parkCountAt, parkCountSize, parkCountData, parkCountStep;
 	u64 parkClock;
 	i32 parkSh2Sync;
 	struct FRT parkFrt;

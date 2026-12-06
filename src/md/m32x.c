@@ -44,6 +44,7 @@ static void busWriteWord(struct M32xCpu* c, u32 address, u32 data);
 static void busWriteLong(struct M32xCpu* c, u32 address, u32 data);
 static void wake(struct M32xCpu* c, u64 t);
 static void wakeAt(struct M32xCpu* c, u64 t, u32 address, bool always);
+static void parkCountTo(struct M32xCpu* c, u32 turns);
 static unsigned irqPending(const struct M32xCpu* c);
 static bool jitFlush;  // all compiled code dropped before the next block (m32xjit.inc)
 static void wakeBoth(u64 t);
@@ -249,6 +250,16 @@ static void pwmRunTo(u64 until) {
 		}
 		// (A cycle of 1 stops it, and so do the two modes that aren't one.)
 		if (m32x.pwm.cycle != 1 && (((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
+			u32 l = m32x.pwm.lfifo.count, r = m32x.pwm.rfifo.count;
+			if (l == 3 || l == 1 || r == 3 || r == 1) {
+				// (a queue no longer full, or now empty: a parked poll of them looks again from then)
+				if (m32x.shm.parked && m32x.shm.parkPwm) {
+					wake(&m32x.shm, m32x.pwm.thread.clock);
+				}
+				if (m32x.shs.parked && m32x.shs.parkPwm) {
+					wake(&m32x.shs, m32x.pwm.thread.clock);
+				}
+			}
 			m32x.pwm.lsample = pwmRead(&m32x.pwm.lfifo);
 			m32x.pwm.rsample = pwmRead(&m32x.pwm.rfifo);
 			if (m32x.pwm.periods++ == ((m32x.pwm.timer - 1u) & 15)) {
@@ -656,7 +667,7 @@ static void writeInternalIO(struct M32xCpu* c, unsigned upper, unsigned lower, u
 
 // The SH-2s' bus.
 
-static void writeFramebuffer(unsigned upper, unsigned lower, u32 address, u16 data, bool overwrite) {
+static inline __attribute__((always_inline)) void writeFramebuffer(unsigned upper, unsigned lower, u32 address, u16 data, bool overwrite) {
 	u16* word = &m32x.vdp.dram[m32x.vdp.bbram + (address >> 1 & 0xffff)];
 	// (In the overwrite image a zero byte leaves what is there.)
 	if (upper && (!overwrite || data >> 8)) {
@@ -670,7 +681,7 @@ static void writeFramebuffer(unsigned upper, unsigned lower, u32 address, u16 da
 u32 m32xSdramWrites[1024];
 u8 m32xSdramCode[1024];
 
-static void writeSdram(unsigned upper, unsigned lower, u32 address, u16 data) {
+static inline __attribute__((always_inline)) void writeSdram(unsigned upper, unsigned lower, u32 address, u16 data) {
 	u16* word = &m32x.sdram[address >> 1 & 0x1ffff];
 	m32xSdramWrites[address >> 8 & 1023]++;
 	if (m32xSdramCode[address >> 8 & 1023]) {
@@ -705,8 +716,11 @@ static u16 readInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 a
 	struct SH2* S = &c->sh;
 	// (The VDP's status changes only at the 68000's line events, which wake a parked poll, and in Balanced and
 	// Fast when a fill counting down ends, which a parked poll of it is held short of: see park. The H count
-	// changes only by an SH-2's write, which wakes it: Chaotix's slave waits on a command byte there.)
-	bool polled = arq_genMode != MODE_EXACT && (address == 0x410a || address == 0x4004);
+	// changes only by an SH-2's write, which wakes it: Chaotix's slave waits on a command byte there. The
+	// PWM's queues change at its writes and as it takes samples, which wake a poll of them: pwmRunTo.)
+	bool pwm = address >= 0x4034 && address <= 0x4038;
+	bool polled = arq_genMode != MODE_EXACT && (address == 0x410a || address == 0x4004 || pwm);
+	c->pollPwm |= pwm;
 	if (address > 0x3fff && (address < 0x4020 || address > 0x402f) && (address < 0x06000000 || address > 0x0603ffff)
 	    && (address != 0x410a || m32x.vdp.framebufferWait) && !polled) {
 		c->touches++;
@@ -951,7 +965,7 @@ static inline u32 leanBudget(const struct M32xCpu* c) {
 // timers' events and about a frame at most, then over to the part behind. Anything that could end the wait
 // (wake: the other one's writes, the 68000's to the 32X, an interrupt asked for) puts it back to its first
 // turn after. False if no turn fits.
-static u64 pwmNextInterrupt(void);
+static inline u64 pwmNextInterrupt(void);
 
 static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg, bool poll) {
 	struct SH2* S = &c->sh;
@@ -997,7 +1011,14 @@ static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg, bool poll) {
 	// (a poll's reads, from its last turn; a countdown or a wait for an interrupt reads nothing, so no write
 	// ends it: only an interrupt, whose wake is always)
 	c->parkReadCount = poll ? c->pollReadCount : 0;
+	c->parkPwm = poll && c->pollPwm;
 	memcpy(c->parkReads, c->pollReads, sizeof(c->parkReads));
+	c->parkCounts = poll && c->pollCountStep && c->pollWrites;
+	if (c->parkCounts) {
+		c->parkCountAt = c->pollCountAt, c->parkCountSize = c->pollCountSize;
+		c->parkCountData = c->pollCountData, c->parkCountStep = c->pollCountStep;
+		parkCountTo(c, c->parkTurns);  // (as all its turns leave it: see wake)
+	}
 	if (reg < 16) {
 		c->parkCount = S->regs.R[reg];
 		S->regs.R[reg] -= clocks / per;
@@ -1009,6 +1030,26 @@ static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg, bool poll) {
 	advance(c, clocks);
 	c->cyclesUntilSh2Sync = 0;
 	return true;
+}
+
+// A poll that counts its turns: its word as the turns parked over so far leave it, written as its own
+// write would be (through its cache), without waking anything.
+static void parkCountTo(struct M32xCpu* c, u32 turns) {
+	u32 size = c->parkCountSize, at = c->parkCountAt;
+	u32 data = c->parkCountData + turns * c->parkCountStep;
+	data &= size == SH2_BYTE ? 0xffu : size == SH2_WORD ? 0xffffu : ~0u;
+	if (at >> 29 == SH2_AREA_CACHED) {
+		shCacheWrite(&c->sh, size, at, data);
+	}
+	at &= 0x1fffffff;
+	if (size == SH2_BYTE) {
+		writeSdram(!(at & 1), at & 1, at & ~1u, (u16) (data << 8 | data));
+	} else if (size == SH2_WORD) {
+		writeSdram(1, 1, at & ~1u, (u16) data);
+	} else {
+		writeSdram(1, 1, (at & ~3u) | 0, (u16) (data >> 16));
+		writeSdram(1, 1, (at & ~3u) | 2, (u16) data);
+	}
 }
 
 // Something at clock t that could end a parked CPU's wait.
@@ -1031,6 +1072,9 @@ static void wake(struct M32xCpu* c, u64 t) {
 	c->sh.wdt = c->parkWdt;
 	if (c->parkReg < 16) {
 		c->sh.regs.R[c->parkReg] = c->parkCount - (u32) turns;
+	}
+	if (c->parkCounts) {
+		parkCountTo(c, (u32) turns);
 	}
 	advance(c, (u32) turns * c->parkPer);
 }
@@ -1082,6 +1126,7 @@ void m32xClocksReduced(u64 reduce) {
 			S->wdt = wdt;
 			c->parkClock += turns * per;
 			c->parkCount -= (u32) turns;
+			c->parkCountData += (u32) turns * c->parkCountStep;
 			c->parkSh2Sync -= (i32) clocks;
 		}
 		c->parkClock = c->parkClock >= reduce ? c->parkClock - reduce : 0;
@@ -1343,19 +1388,51 @@ static void pollSkip(struct M32xCpu* c) {
 		if (c->pollLeft && --c->pollLeft) {
 			return;
 		}
-	} else if (c->pollLeft && c->touches + S->accesses == c->pollTouches && !m32x.trace && !memcmp(&S->regs, &c->pollRegs, sizeof(S->regs))
-	           && fastResumable(S) && !irqPending(c)) {
+	} else if (c->pollLeft && !m32x.trace && !memcmp(&S->regs, &c->pollRegs, sizeof(S->regs)) && fastResumable(S) && !irqPending(c)) {
+		// (nothing touched in its turn, or only the word it counts its turns in: writes to one word of SDRAM,
+		// the last of what it wrote the turn before by the same step as then, which no poll of the other CPU
+		// reads)
+		u32 moved = c->touches + S->accesses - c->pollTouches;
+		bool counts = false;
+		if (moved && c->pollWriteSize < 3 && moved == c->pollWrites * (c->pollWriteSize == SH2_LONG ? 3u : 2u) && c->pollCountStep
+		    && c->pollWriteAt == c->pollCountAt && c->pollWriteSize == c->pollCountSize) {
+			u32 mask = c->pollWriteSize == SH2_BYTE ? 0xffu : c->pollWriteSize == SH2_WORD ? 0xffffu : ~0u;
+			struct M32xCpu* o = c == &m32x.shm ? &m32x.shs : &m32x.shm;
+			bool read = o->parked && o->parkReadCount > 8;
+			for (u32 k = 0; o->parked && k < o->parkReadCount && k < 8; k++) {
+				read |= o->parkReads[k] >> 1 == (c->pollWriteAt & 0x1fffffff) >> 2;
+			}
+			counts = ((c->pollWriteData - c->pollCountData) & mask) == c->pollCountStep && !read;
+			if (counts) {
+				c->pollCountData = c->pollWriteData;
+			}
+		}
 		u64 per = (c->thread.clock - c->pollClock) / c->thread.scalar;
-		if (!per || per > 256 || !park(c, (u32) per, ~0u, 16, true)) {
-			c->cyclesUntilSh2Sync = 0;  // over to the one behind after this unit
+		if ((moved && !counts) || !per || per > 256 || !park(c, (u32) per, ~0u, 16, true)) {
+			if (!moved || counts) {
+				c->cyclesUntilSh2Sync = 0;  // over to the one behind after this unit
+			}
 		}
 	}
+	// (the word its turn wrote, if one: the step from the turn before's)
+	bool one = c->pollWrites && c->pollWriteSize < 3;
+	if (one && c->pollWriteAt == c->pollCountAt && c->pollWriteSize == c->pollCountSize) {
+		u32 mask = c->pollWriteSize == SH2_BYTE ? 0xffu : c->pollWriteSize == SH2_WORD ? 0xffffu : ~0u;
+		c->pollCountStep = (c->pollWriteData - c->pollCountData) & mask;
+	} else {
+		c->pollCountStep = 0;
+	}
+	c->pollCountAt = one ? c->pollWriteAt : ~0u;
+	c->pollCountSize = c->pollWriteSize;
+	c->pollCountData = c->pollWriteData;
+	c->pollWrites = 0;
 	c->pollHead = S->regs.PC;
 	c->pollLeft = 16;
 	c->pollTouches = c->touches + S->accesses;
 	c->pollClock = c->thread.clock;
 	c->pollRegs = S->regs;
 	c->pollReadCount = 0;
+	c->pollPwm = false;
 }
 
 #include "m32xjit.inc"
@@ -1430,7 +1507,7 @@ static void resume(struct M32xCpu* volatile c) {
 }
 
 // When the PWM next asks the SH-2s for samples (its timer's interrupt), or ~0 if it won't.
-static u64 pwmNextInterrupt(void) {
+static inline __attribute__((always_inline)) u64 pwmNextInterrupt(void) {
 	if (m32x.pwm.cycle == 1 || !(((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
 		return ~0ull;
 	}
