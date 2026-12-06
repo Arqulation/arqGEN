@@ -1210,8 +1210,13 @@ void mdPagesLost(void) {
 }
 
 
+// Balanced and Fast: the 68000's writes, and its reads past its RAM and a plain cartridge, counted for the
+// idle loops (idleWatch).
+static u32 idleWrites, idleReads;
+
 static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
 	cpuPay();
+	idleReads++;
 	if (arq_genMode != MODE_EXACT && !pagesMade) {
 		makePages();
 	}
@@ -1256,6 +1261,7 @@ static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
 }
 
 static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
+	idleWrites++;
 	if ((address & 0xffffff) < 0xe00000 || md.cpu.refresh.ram + (int) owed >= 113 || md.bus.acquired) {
 		cpuPay();
 	}
@@ -1314,10 +1320,62 @@ static void cpuMain(void) {
 	m68kInstruction();
 }
 
+// Balanced and Fast: idle loops, as arqGBA's recompiler finds them. A short loop back that goes round once
+// to its head with every register and flag as they were, having written nothing and read only its RAM
+// and ROM, goes round the same way until something else runs: nothing else reaches that RAM before the
+// next event (catchAt), so the rounds before it are skipped, their clocks counted at once.
+static struct {
+	bool watching;
+	u8 steps;
+	u32 head, writes, reads;
+	u64 clock;
+	u32 d[8], a[8];
+	bool c, v, z, n, x;
+	u8 i;
+	bool s;
+} idle;
+
+static void idleWatch(u32 from) {
+	u32 next = m68k.r.pc - 4;
+	if (!idle.watching) {
+		if (next <= from && from - next <= 16 && catchAt && !m68k.r.stop) {
+			idle.watching = true, idle.steps = 0, idle.head = next;
+			idle.writes = idleWrites, idle.reads = idleReads, idle.clock = md.cpuThread.clock;
+			memcpy(idle.d, m68k.r.d, sizeof(idle.d)), memcpy(idle.a, m68k.r.a, sizeof(idle.a));
+			idle.c = m68k.r.c, idle.v = m68k.r.v, idle.z = m68k.r.z, idle.n = m68k.r.n, idle.x = m68k.r.x, idle.i = m68k.r.i, idle.s = m68k.r.s;
+		}
+		return;
+	}
+	if (next < idle.head || next > idle.head + 16 || ++idle.steps > 8 || idle.writes != idleWrites || idle.reads != idleReads) {
+		idle.watching = false;
+		return;
+	}
+	if (next != idle.head) {
+		return;
+	}
+	idle.watching = false;
+	if (memcmp(idle.d, m68k.r.d, sizeof(idle.d)) || memcmp(idle.a, m68k.r.a, sizeof(idle.a)) || idle.c != m68k.r.c || idle.v != m68k.r.v ||
+	    idle.z != m68k.r.z || idle.n != m68k.r.n || idle.x != m68k.r.x || idle.i != m68k.r.i || idle.s != m68k.r.s || md.cpu.state.interruptPending) {
+		return;
+	}
+	u64 round = md.cpuThread.clock - idle.clock;
+	if (!round || !catchAt || catchAt <= md.cpuThread.clock) {
+		return;
+	}
+	u64 rounds = (catchAt - md.cpuThread.clock) / round;
+	if (rounds > 1) {
+		cpuStep((u32) ((rounds - 1) * round / md.cpuThread.scalar));  // (short of the event: the last rounds run)
+	}
+}
+
 void mdRunFrame(void) {
 	while (!md.pending) {
+		u32 from = m68k.r.pc - 4;
 		cpuMain();
 		cpuPay();
+		if (arq_genMode != MODE_EXACT) {
+			idleWatch(from);
+		}
 	}
 	if (catchAt) {
 		// Balanced: the frame's sound made up to the 68000's last wait, as Exact has it.
