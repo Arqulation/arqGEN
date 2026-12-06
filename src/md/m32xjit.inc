@@ -424,6 +424,21 @@ static void jitStoreTo(struct JitCtx* x, unsigned size, u32 address, u32 count) 
 	jitBailCheck(x, address, count);
 }
 
+// The system register a stack load or store (4nx2, 4nx3, 4mx6, 4mx7) moves: mach, macl, pr, or gbr, vbr.
+static u32 jitSystemReg(u16 op) {
+	if (op & 1) {
+		return (op & 0xf0) == 0x10 ? OFF(regs.GBR) : OFF(regs.VBR);
+	}
+	return (op & 0xf0) == 0x00 ? OFF(regs.MACH) : (op & 0xf0) == 0x10 ? OFF(regs.MACL) : OFF(regs.PR);
+}
+
+// Whether a native instruction sets ID (holds off interrupts until the next one starts), as these do.
+static bool jitSetsID(u16 op) {
+	u16 low = op & 0xf0ff;
+	return low == 0x4002 || low == 0x4012 || low == 0x4022 || low == 0x4013 || low == 0x4023
+	       || low == 0x4006 || low == 0x4016 || low == 0x4026 || low == 0x4017 || low == 0x4027;
+}
+
 // One instruction as native code; false if it isn't one done so.
 static bool jitNative(struct JitCtx* x, u16 op, u32 address, u32 count) {
 	struct A64* e = &x->e;
@@ -561,6 +576,29 @@ static bool jitNative(struct JitCtx* x, u16 op, u32 address, u32 count) {
 			jitLoad(x, 9, n);
 			a64_cmp_w_imm(e, 9, 0);
 			jitSetT(x, op & 4 ? A64_GT : A64_GE);
+			return true;
+		case 0x02: case 0x12: case 0x22: case 0x13: case 0x23:  // sts.l mach/macl/pr, stc.l gbr/vbr,@-Rn
+			a64_ldr_w(e, 2, 19, jitSystemReg(op));
+			jitLoad(x, 1, n);
+			a64_sub_w_imm(e, 1, 1, 4);
+			jitStoreTo(x, 2, address, count);
+			jitLoad(x, 9, n);
+			a64_sub_w_imm(e, 9, 9, 4);
+			jitStore(x, 9, n);
+			a64_mov_w_imm(e, 9, 1);
+			a64_str_w(e, 9, 19, OFF(regs.ID));
+			return true;
+		case 0x06: case 0x16: case 0x26: case 0x17: case 0x27:  // lds.l @Rm+,mach/macl/pr, ldc.l @Rm+,gbr/vbr (m in n's place)
+			jitLoad(x, 1, n);
+			jitCall(x, jitReads[2]);
+			a64_mov_w(e, 12, 0);
+			jitBailCheck(x, address, count);
+			a64_str_w(e, 12, 19, jitSystemReg(op));
+			jitLoad(x, 9, n);
+			a64_add_w_imm(e, 9, 9, 4);
+			jitStore(x, 9, n);
+			a64_mov_w_imm(e, 9, 1);
+			a64_str_w(e, 9, 19, OFF(regs.ID));
 			return true;
 		default:
 			return false;
@@ -986,6 +1024,8 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 			a64_mov_x_imm(e, 9, (uintptr_t) jitExecute);
 			a64_call_c(e, 9);
 			id = true;
+		} else if (jitSetsID(op)) {
+			id = true;
 		}
 	}
 	if (!branch) {
@@ -1033,7 +1073,7 @@ static bool jitReady(struct M32xCpu* c) {
 
 // Fast's units from a CPU's next one on: blocks for as long as nothing between units has work (looked at
 // again after a block touches memory) and no handover or timer's interrupt is due, their clocks counted
-// together; polls parked (pollSkip) at blocks that loop to themselves. False when it ran none (the
+// together; polls parked (pollSkip), looked for as the interpreter's units are. False when it ran none (the
 // interpreter takes the unit, the poll looked at first).
 static bool fastUnits(struct M32xCpu* c) {
 	struct SH2* S = &c->sh;
@@ -1131,7 +1171,11 @@ static bool fastUnits(struct M32xCpu* c) {
 				ran = true;
 				break;
 			}
-		} else if (b->loop) {
+		} else if (S->regs.PC != c->pollHead && c->pollLeft > 1) {
+			c->pollLeft--;  // (as pollSkip counts units away from the head of a poll)
+		} else {
+			// (back at the head of what may be a poll, a loop of blocks or one that calls a function, or
+			// starting to look for one)
 			if (pending) {
 				advance(c, pending);
 				pending = 0;

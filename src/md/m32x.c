@@ -700,10 +700,14 @@ static u16 readInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 a
 	return 0;
 }
 
+static bool quietWrite;  // (see sdramSame)
+
 static void writeInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address, u16 data) {
 	struct SH2* S = &c->sh;
-	c->touches++;
-	wake(c == &m32x.shm ? &m32x.shs : &m32x.shm, c->thread.clock);
+	if (!quietWrite) {
+		c->touches++;
+		wake(c == &m32x.shm ? &m32x.shs : &m32x.shm, c->thread.clock);
+	}
 	if (address >= 0x00004000 && address <= 0x000043ff) {
 		writeInternalIO(c, upper, lower, address, data);
 		return;
@@ -742,17 +746,42 @@ static u32 busReadLong(struct M32xCpu* c, u32 address) {
 	return data | readInternal(c, 1, 1, (address & ~3u) | 2);
 }
 
+// Balanced and Fast: whether a write leaves SDRAM as it was (a stack pushed again with what it held, as a
+// poll that calls a function does each turn). Nothing another part or a poll could see changes, so it isn't
+// counted (see pollSkip) and doesn't wake the other CPU's wait. (The writer's cache, if it held older
+// data, is brought to SDRAM's, which it would be by the next such write anyway.)
+static bool sdramSame(struct M32xCpu* c, u32 address, u32 data, unsigned bytes) {
+	if (arq_genMode == MODE_EXACT || address < 0x06000000 || address > 0x0603ffff) {
+		return false;
+	}
+	const u16* word = &m32x.sdram[address >> 1 & 0x1ffff];
+	bool same = bytes == 4 ? word[0] == (u16) (data >> 16) && word[1] == (u16) data
+	            : bytes == 2 ? *word == (u16) data
+	                         : (u8) (address & 1 ? *word : *word >> 8) == (u8) data;
+	if (same) {
+		c->sh.accesses--;  // (shWrite counted it)
+		quietWrite = true;
+	}
+	return same;
+}
+
 static void busWriteByte(struct M32xCpu* c, u32 address, u32 data) {
+	sdramSame(c, address, data, 1);
 	writeInternal(c, !(address & 1), address & 1, address & ~1u, (u16) (data << 8 | (u8) data));
+	quietWrite = false;
 }
 
 static void busWriteWord(struct M32xCpu* c, u32 address, u32 data) {
+	sdramSame(c, address & ~1u, data, 2);
 	writeInternal(c, 1, 1, address & ~1u, (u16) data);
+	quietWrite = false;
 }
 
 static void busWriteLong(struct M32xCpu* c, u32 address, u32 data) {
+	sdramSame(c, address & ~3u, data, 4);
 	writeInternal(c, 1, 1, (address & ~3u) | 0, (u16) (data >> 16));
 	writeInternal(c, 1, 1, (address & ~3u) | 2, (u16) data);
+	quietWrite = false;
 }
 
 // The 32X's own interrupt asking now: 1 VRES, 2 VINT, 3 HINT, 4 CMD, 5 PWM.
