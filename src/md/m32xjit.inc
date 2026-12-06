@@ -64,6 +64,16 @@ bool m32xJitOn = true;
 static i32 jitBudget;
 static a64ins* jitLinkSite;
 static a64ins* jitLeaveCode;
+
+// A jump to a target known only as it runs (rts, jsr, jmp, braf, bsrf) is linked to the target it went to
+// last, its guess: it jumps there while the target is the same, and back to the run loop when it isn't,
+// which links it again (jitGuessSite names it) up to JIT_RELINKS times; one with more targets than that
+// always goes back.
+enum { JIT_GUESSES = 1 << 16, JIT_RELINKS = 16 };
+static u32 jitGuess[JIT_GUESSES];
+static u8 jitGuessLinks[JIT_GUESSES];
+static u32 jitGuessCount;
+static u32 jitGuessSite;  // (the guess whose jump stopped, or ~0)
 static void (*jitEnter)(struct SH2* S, const a64ins* code);
 
 static void jitShared(void) {
@@ -213,6 +223,7 @@ static u32 jitResets;
 
 static void jitReset(void) {
 	jitResets++;
+	jitGuessCount = 0;
 	memset(jitDataCount, 0, sizeof(jitDataCount));
 	memset(m32xDataCode, 0, sizeof(m32xDataCode));
 	memset(jitTable, 0, sizeof(jitTable));
@@ -261,6 +272,32 @@ static inline bool jitQuietRead(u32 address) {
 static u32 jitQuietPC, jitQuietClocks;
 
 static u32 jitRead(struct SH2* S, u32 address, unsigned size) {
+	// SDRAM read past the cache, and a hit in the cache, straight away: as the bus and shCacheLookup do them,
+	// without the log the interpreter's units keep (each access here starts it again).
+	u32 area = address >> 29;
+	if (area == SH2_AREA_UNCACHED && (address & 0x1fffffff) >= 0x06000000 && (address & 0x1fffffff) <= 0x0603ffff) {
+		struct M32xCpu* c = CPU(S);
+		u32 a = address & 0x1fffffff;
+		if (size == SH2_LONG) {
+			a &= ~3u;
+			pollRead(c, a);
+			pollRead(c, a + 2);
+			const u16* w = &m32x.sdram[a >> 1 & 0x1ffff];
+			return (u32) w[0] << 16 | w[1];
+		}
+		pollRead(c, a & ~1u);
+		u16 w = m32x.sdram[a >> 1 & 0x1ffff];
+		return size == SH2_WORD ? w : a & 1 ? w & 0xffu : (u32) w >> 8;
+	}
+	if (area == SH2_AREA_CACHED) {
+		int way = shCachePeek(S, address);
+		if (way >= 0) {
+			struct SH2Cache* k = &S->cache;
+			u32 entry = address >> 4 & 63;
+			k->lrus[entry] = k->lruUpdate[way][k->lrus[entry]];
+			return shLineRead(&k->lines[(u32) way << 6 | entry], size, address);
+		}
+	}
 	if (jitWaits(address)) {
 		jitBail = 1;
 		return 0;
@@ -289,12 +326,60 @@ static u32 jitRead32(struct SH2* S, u32 address) {
 	return jitRead(S, address, SH2_LONG);
 }
 
+// Half a bus write to SDRAM or the framebuffer, as writeInternal does it, without the log.
+static void jitWriteHalf(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address, u16 data) {
+	if (!quietWrite) {
+		c->touches++;
+		wakeAt(c == &m32x.shm ? &m32x.shs : &m32x.shm, c->thread.clock, address, false);
+	}
+	if (address >= 0x06000000) {
+		writeSdram(upper, lower, address, data);
+		return;
+	}
+	address &= 0x0403ffff;
+	bool overwrite = address >= 0x04020000;
+	if (!m32x.vdp.framebufferAccess || framebufferEngaged()) {
+		return;
+	}
+	if (!overwrite && !data && (!upper || !lower)) {
+		return;  // a zero byte doesn't go through
+	}
+	// (its wait counted with the run's clocks, which are added up after it, not the timers moved on now:
+	// nothing looks at them before the run ends)
+	jitClocks += 4;
+	jitBudget -= 4;
+	writeFramebuffer(upper, lower, address, data, overwrite);
+}
+
 static void jitWrite(struct SH2* S, u32 address, u32 data, unsigned size) {
+	CPU(S)->at = CPU(S)->done = 0;
+	// SDRAM and the framebuffer straight away, as shWrite and the bus do them, without the log the
+	// interpreter's units keep.
+	u32 a = address & 0x1fffffff;
+	if (address >> 29 <= SH2_AREA_UNCACHED && ((a >= 0x06000000 && a <= 0x0603ffff) || (a >= 0x04000000 && a <= 0x05ffffff))) {
+		struct M32xCpu* c = CPU(S);
+		S->accesses++;
+		if (address >> 29 == SH2_AREA_CACHED) {
+			shCacheWrite(S, size, address, data);
+		}
+		if (size == SH2_BYTE) {
+			sdramSame(c, a, data, 1);
+			jitWriteHalf(c, !(a & 1), a & 1, a & ~1u, (u16) (data << 8 | (u8) data));
+		} else if (size == SH2_WORD) {
+			sdramSame(c, a & ~1u, data, 2);
+			jitWriteHalf(c, 1, 1, a & ~1u, (u16) data);
+		} else {
+			sdramSame(c, a & ~3u, data, 4);
+			jitWriteHalf(c, 1, 1, (a & ~3u) | 0, (u16) (data >> 16));
+			jitWriteHalf(c, 1, 1, (a & ~3u) | 2, (u16) data);
+		}
+		quietWrite = false;
+		return;
+	}
 	if (jitWaits(address)) {
 		jitBail = 1;
 		return;
 	}
-	CPU(S)->at = CPU(S)->done = 0;
 	if (jitRegisters(address)) {
 		jitBudget = 0;
 	}
@@ -442,6 +527,49 @@ static void jitCall(struct JitCtx* x, const void* function) {
 	a64_mov_x(&x->e, 0, 19);
 	a64_mov_x_imm(&x->e, 9, (uintptr_t) function);
 	a64_call_c(&x->e, 9);
+}
+
+// Leaves for the instruction in PPC (a jump known only as it runs) with count clocks: on into the block it
+// jumped to last, linked, if it jumps there again and the budget lasts; else back to the run loop.
+static void jitLeaveGuessed(struct JitCtx* x, u32 count) {
+	struct A64* e = &x->e;
+	if (jitGuessCount >= JIT_GUESSES) {
+		a64_ldr_w(e, 9, 19, OFF(regs.PPC));
+		a64_str_w(e, 9, 19, OFF(regs.PC));
+		a64_mov_w_imm(e, 0, count);
+		x->exits[x->exitCount++] = a64_b(e);
+		return;
+	}
+	u32 guess = jitGuessCount++;
+	jitGuess[guess] = 0;
+	jitGuessLinks[guess] = 0;
+	a64_ldr_w(e, 9, 19, OFF(regs.PPC));
+	a64_str_w(e, 9, 19, OFF(regs.PC));
+	a64_mov_x_imm(e, 10, (uintptr_t) &jitClocks);
+	a64_ldr_w(e, 9, 10, 0);
+	a64_add_w_imm(e, 9, 9, count);
+	a64_str_w(e, 9, 10, 0);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jitBudget);
+	a64_ldr_w(e, 9, 10, 0);
+	a64_subs_w_imm(e, 9, 9, count);
+	a64_str_w(e, 9, 10, 0);
+	a64ins* more = a64_bcond(e, A64_GT);
+	a64_patch(a64_b(e), jitLeaveCode);
+	a64_patch(more, e->p);
+	a64_ldr_w(e, 9, 19, OFF(regs.PC));
+	a64_mov_x_imm(e, 10, (uintptr_t) &jitGuess[guess]);
+	a64_ldr_w(e, 10, 10, 0);
+	a64_cmp_w(e, 9, 10);
+	a64ins* other = a64_bcond(e, A64_NE);
+	a64ins* site = a64_link_site(e);
+	a64_patch(other, e->p);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jitLinkSite);
+	a64_mov_x_imm(e, 9, (uintptr_t) site);
+	a64_str_x(e, 9, 10, 0);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jitGuessSite);
+	a64_mov_w_imm(e, 9, guess);
+	a64_str_w(e, 9, 10, 0);
+	a64_patch(a64_b(e), jitLeaveCode);
 }
 
 // After a memory helper: the block left before the instruction if the access wasn't made.
@@ -905,10 +1033,7 @@ static void jitBranchNative(struct JitCtx* x, u16 op, u32 address, u16 slot, u32
 		u32 target = kind == 0x8 ? address + 8 + (u32) (i32) (s8) op * 2 : address + 8 + (u32) ((i32) ((u32) op << 20) >> 20) * 2;
 		jitLeaveLinked(x, target - 4, done + 2);
 	} else {
-		a64_ldr_w(e, 9, 19, OFF(regs.PPC));
-		a64_str_w(e, 9, 19, OFF(regs.PC));
-		a64_mov_w_imm(e, 0, done + 2);
-		x->exits[x->exitCount++] = a64_b(e);
+		jitLeaveGuessed(x, done + 2);
 	}
 	if (notTaken) {
 		a64_patch(notTaken, e->p);
@@ -1139,6 +1264,7 @@ static bool fastUnits(struct M32xCpu* c) {
 	bool ran = false;
 	u32 budget = 0, pending = 0, seen = ~0u;
 	a64ins* linkFrom = NULL;  // a jump to link to the block at linkTo, once it is compiled (before any reset since)
+	u32 linkGuess = ~0u;  // (its guess, if it is a jump known only as it runs)
 	u32 linkResets = 0;
 	u32 linkTo = 0;
 	u64 gap = 0, room = 0;  // to the 68000's clock (pending counted in the thread's units against it: no division)
@@ -1243,15 +1369,21 @@ static bool fastUnits(struct M32xCpu* c) {
 				break;
 			}
 		}
-		if (linkFrom && linkResets == jitResets && linkTo == address && jitLinkable(b) && b->incomingCount < JIT_INCOMING && jitPageNote(b) &&
-		    jitDataNote(c == &m32x.shs, b)) {
+		if (linkFrom && linkResets == jitResets && linkTo == address && jitLinkable(b) && b->incomingCount < JIT_INCOMING
+		    && (linkGuess == ~0u || jitGuessLinks[linkGuess] < JIT_RELINKS) && jitPageNote(b) && jitDataNote(c == &m32x.shs, b)) {
+			if (linkGuess != ~0u) {
+				jitGuess[linkGuess] = address + 4;
+				jitGuessLinks[linkGuess]++;
+			}
 			a64_link(linkFrom, b->code);
 			b->incoming[b->incomingCount++] = linkFrom;
 		}
 		linkFrom = NULL;
+		linkGuess = ~0u;
 		jitBail = 0;
 		jitClocks = 0;
 		jitLinkSite = NULL;
+		jitGuessSite = ~0u;
 		jitQuietPC = 0;
 		// (as long as the run loop's own checks would let blocks run)
 		u32 left = budget - pending, ahead = room > pending ? (u32) (room - pending) : 1;
@@ -1265,7 +1397,7 @@ static bool fastUnits(struct M32xCpu* c) {
 		pending += jitClocks;
 		ran = true;
 		if (jitLinkSite && !jitBail) {
-			linkFrom = jitLinkSite, linkTo = S->regs.PC - 4, linkResets = jitResets;
+			linkFrom = jitLinkSite, linkTo = S->regs.PC - 4, linkResets = jitResets, linkGuess = jitGuessSite;
 		}
 	}
 	if (pending) {

@@ -684,17 +684,9 @@ static void writeSdram(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 }
 
-static u16 readInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address) {
-	struct SH2* S = &c->sh;
-	// (The VDP's status changes only at the 68000's line events, which wake a parked poll, and in Balanced and
-	// Fast when a fill counting down ends, which a parked poll of it is held short of: see park. The H count
-	// changes only by an SH-2's write, which wakes it: Chaotix's slave waits on a command byte there.)
-	bool polled = arq_genMode != MODE_EXACT && (address == 0x410a || address == 0x4004);
-	if (address > 0x3fff && (address < 0x4020 || address > 0x402f) && (address < 0x06000000 || address > 0x0603ffff)
-	    && (address != 0x410a || m32x.vdp.framebufferWait) && !polled) {
-		c->touches++;
-	} else if (arq_genMode != MODE_EXACT && address > 0x3fff && c->pollReadCount < 9) {
-		// (what a poll reads, so that only the other CPU's writes to it end its wait: see wake)
+// Balanced and Fast: a word a poll reads, so that only the other CPU's writes to it end its wait (see wake).
+static inline void pollRead(struct M32xCpu* c, u32 address) {
+	if (c->pollReadCount < 9) {
 		u32 word = address >> 1;
 		u32 k = 0;
 		while (k < c->pollReadCount && c->pollReads[k] != word) {
@@ -706,6 +698,20 @@ static u16 readInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 a
 			}
 			c->pollReadCount++;
 		}
+	}
+}
+
+static u16 readInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address) {
+	struct SH2* S = &c->sh;
+	// (The VDP's status changes only at the 68000's line events, which wake a parked poll, and in Balanced and
+	// Fast when a fill counting down ends, which a parked poll of it is held short of: see park. The H count
+	// changes only by an SH-2's write, which wakes it: Chaotix's slave waits on a command byte there.)
+	bool polled = arq_genMode != MODE_EXACT && (address == 0x410a || address == 0x4004);
+	if (address > 0x3fff && (address < 0x4020 || address > 0x402f) && (address < 0x06000000 || address > 0x0603ffff)
+	    && (address != 0x410a || m32x.vdp.framebufferWait) && !polled) {
+		c->touches++;
+	} else if (arq_genMode != MODE_EXACT && address > 0x3fff) {
+		pollRead(c, address);
 	}
 	if (address <= 0x00003fff) {
 		step(c, 1);
@@ -988,8 +994,9 @@ static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg, bool poll) {
 	c->parkPer = per;
 	c->parkTurns = clocks / per;
 	c->parkReg = reg;
-	// (a poll's reads, from its last turn; a countdown or a wait in place reads nothing that matters)
-	c->parkReadCount = poll ? c->pollReadCount : 9;
+	// (a poll's reads, from its last turn; a countdown or a wait for an interrupt reads nothing, so no write
+	// ends it: only an interrupt, whose wake is always)
+	c->parkReadCount = poll ? c->pollReadCount : 0;
 	memcpy(c->parkReads, c->pollReads, sizeof(c->parkReads));
 	if (reg < 16) {
 		c->parkCount = S->regs.R[reg];
