@@ -6,131 +6,189 @@
 #include <pthread.h>
 #include <sched.h>
 #include <string.h>
+#include <unistd.h>
 
 // Fast's lines drawn on a thread of their own, as arqSNES's renderer is: fed in order through a ring of
 // the writes to the VDP's memories and the lines (and CRAM dots) to draw, each line drawn with the
 // memories as they were when it started. Without the thread, a line is drawn at once from the VDP's own.
+// Its FM sound made on another (the YM2612's writes and the samples to make, through a ring of its own),
+// or on the drawing thread where the device has fewer than three cores.
 
 enum { RING = 1 << 16, POOL = 1024 };
-enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER };
+enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER, CMD_JOB };
+
+// A thread fed through a ring of commands, which it does in order.
+struct Worker {
+	u64 ring[RING];
+	// The thread's and the main thread's counters on cache lines of their own.
+	_Alignas(64) u32 head;  // written by the main thread
+	_Alignas(64) u32 tail;  // by the worker
+	_Alignas(64) u32 headLocal, tailSeen;
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t wake;
+	bool running, sleeping, stopping;
+};
+
+static struct Worker draw = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
+static struct Worker sound = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
+static struct Worker* fmWorker = &draw;  // the one the FM commands go to (sound, or draw)
 
 static u16 vram[32768], vsram[40], cram[64];
-static u64 ring[RING];
 static struct MdLine pool[POOL], scratch;
-// The thread's and the main thread's counters on cache lines of their own.
-static _Alignas(64) u32 ringHead;  // written by the main thread
-static _Alignas(64) u32 ringTail;  // by the render thread
-static _Alignas(64) u32 headLocal, tailSeen, linesGiven;
+static _Alignas(64) u32 linesGiven;
 static _Alignas(64) u32 linesDone;
 
-// The thread's YM2612 (a copy of md.opn2.chip from the first FM command after a fence), and the samples the
+// The worker's YM2612 (a copy of md.opn2.chip from the first FM command after a fence), and the samples the
 // main thread has run its timers for but not yet given.
 static struct Ym2612 fm;
 static bool fmLive;
 static u32 fmOwed;
 
-static pthread_t thread;
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
-static bool wanted = true, sleeping, stopping;
+// A job given to the drawing thread (mdRenderJob): run after the lines given before it.
+static void (*jobRun)(void*);
+static void* jobArg;
+
+static bool wanted = true;
 bool mdRenderThreaded;
 
-static void* renderThread(void* unused) {
-	(void) unused;
-	for (;;) {
-		u32 tail = ringTail;
-		while (tail != __atomic_load_n(&ringHead, __ATOMIC_ACQUIRE)) {
-			u64 c = ring[tail & (RING - 1)];
-			u32 kind = (u32) (c >> 56);
-			if (kind == CMD_VRAM) {
-				vram[(c >> 16) & 0x7fff] = (u16) c;
-			} else if (kind == CMD_VSRAM) {
-				vsram[((c >> 16) & 63) % 40] = (u16) c;
-			} else if (kind == CMD_CRAM) {
-				cram[(c >> 16) & 63] = (u16) c;
-			} else if (kind == CMD_FM_RUN) {
-				for (u32 n = (u32) c; n; n--) {
-					i16 out[2];
-					ym2612Clock(&fm, out);
-					if (md.opn2Sample) {
-						md.opn2Sample(out[0] / 32768.0, out[1] / 32768.0);
-					}
-				}
-			} else if (kind == CMD_FM_POWER) {
-				ym2612Power(&fm);
-			} else if (kind == CMD_FM_WRITE) {
-				u8 data = (u8) c;
-				switch (c >> 8 & 3) {
-				case 0:
-					ym2612WriteAddress(&fm, data);
-					break;
-				case 2:
-					ym2612WriteAddress(&fm, (u16) (1 << 8 | data));
-					break;
-				default:
-					ym2612WriteData(&fm, data);
-					break;
-				}
-			} else {
-				mdDrawLine(&pool[(u32) c & (POOL - 1)], vram, vsram, cram);
-				__atomic_store_n(&linesDone, linesDone + 1, __ATOMIC_RELEASE);
+static void command(u64 c) {
+	u32 kind = (u32) (c >> 56);
+	if (kind == CMD_VRAM) {
+		vram[(c >> 16) & 0x7fff] = (u16) c;
+	} else if (kind == CMD_VSRAM) {
+		vsram[((c >> 16) & 63) % 40] = (u16) c;
+	} else if (kind == CMD_CRAM) {
+		cram[(c >> 16) & 63] = (u16) c;
+	} else if (kind == CMD_FM_RUN) {
+		for (u32 n = (u32) c; n; n--) {
+			i16 out[2];
+			ym2612Clock(&fm, out);
+			if (md.opn2Sample) {
+				md.opn2Sample(out[0] / 32768.0, out[1] / 32768.0);
 			}
-			tail++;
-			__atomic_store_n(&ringTail, tail, __ATOMIC_RELEASE);
 		}
-		for (int spin = 0; spin < 20 && tail == __atomic_load_n(&ringHead, __ATOMIC_ACQUIRE); spin++) {
+	} else if (kind == CMD_JOB) {
+		jobRun(jobArg);
+	} else if (kind == CMD_FM_POWER) {
+		ym2612Power(&fm);
+	} else if (kind == CMD_FM_WRITE) {
+		u8 data = (u8) c;
+		switch (c >> 8 & 3) {
+		case 0:
+			ym2612WriteAddress(&fm, data);
+			break;
+		case 2:
+			ym2612WriteAddress(&fm, (u16) (1 << 8 | data));
+			break;
+		default:
+			ym2612WriteData(&fm, data);
+			break;
+		}
+	} else {
+		mdDrawLine(&pool[(u32) c & (POOL - 1)], vram, vsram, cram);
+		__atomic_store_n(&linesDone, linesDone + 1, __ATOMIC_RELEASE);
+	}
+}
+
+static void* workerThread(void* arg) {
+	struct Worker* w = arg;
+	for (;;) {
+		u32 tail = w->tail;
+		while (tail != __atomic_load_n(&w->head, __ATOMIC_ACQUIRE)) {
+			command(w->ring[tail & (RING - 1)]);
+			tail++;
+			__atomic_store_n(&w->tail, tail, __ATOMIC_RELEASE);
+		}
+		for (int spin = 0; spin < 20 && tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE); spin++) {
 			sched_yield();
 		}
 		// Sleeping is set before the ring is looked at again, and publish looks at it after adding to the
 		// ring, both in one order: one of the two sees the other.
-		pthread_mutex_lock(&lock);
-		__atomic_store_n(&sleeping, true, __ATOMIC_SEQ_CST);
-		while (tail == __atomic_load_n(&ringHead, __ATOMIC_SEQ_CST) && !stopping) {
-			pthread_cond_wait(&wake, &lock);
+		pthread_mutex_lock(&w->lock);
+		__atomic_store_n(&w->sleeping, true, __ATOMIC_SEQ_CST);
+		while (tail == __atomic_load_n(&w->head, __ATOMIC_SEQ_CST) && !w->stopping) {
+			pthread_cond_wait(&w->wake, &w->lock);
 		}
-		__atomic_store_n(&sleeping, false, __ATOMIC_SEQ_CST);
-		bool stop = stopping && tail == __atomic_load_n(&ringHead, __ATOMIC_SEQ_CST);
-		pthread_mutex_unlock(&lock);
+		__atomic_store_n(&w->sleeping, false, __ATOMIC_SEQ_CST);
+		bool stop = w->stopping && tail == __atomic_load_n(&w->head, __ATOMIC_SEQ_CST);
+		pthread_mutex_unlock(&w->lock);
 		if (stop) {
 			return NULL;
 		}
 	}
 }
 
-static void wakeIfSleeping(void) {
-	if (__atomic_load_n(&sleeping, __ATOMIC_SEQ_CST)) {
-		pthread_mutex_lock(&lock);
-		pthread_cond_broadcast(&wake);
-		pthread_mutex_unlock(&lock);
+static void wakeIfSleeping(struct Worker* w) {
+	if (__atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST)) {
+		pthread_mutex_lock(&w->lock);
+		pthread_cond_broadcast(&w->wake);
+		pthread_mutex_unlock(&w->lock);
 	}
 }
 
-static void publish(void) {
-	__atomic_store_n(&ringHead, headLocal, __ATOMIC_SEQ_CST);
-	wakeIfSleeping();
+static void publish(struct Worker* w) {
+	__atomic_store_n(&w->head, w->headLocal, __ATOMIC_SEQ_CST);
+	wakeIfSleeping(w);
 }
 
-static void push(u64 c) {
-	if (headLocal - tailSeen >= RING) {
-		tailSeen = __atomic_load_n(&ringTail, __ATOMIC_ACQUIRE);
-		if (headLocal - tailSeen >= RING) {
-			publish();
+static void push(struct Worker* w, u64 c) {
+	if (w->headLocal - w->tailSeen >= RING) {
+		w->tailSeen = __atomic_load_n(&w->tail, __ATOMIC_ACQUIRE);
+		if (w->headLocal - w->tailSeen >= RING) {
+			publish(w);
 		}
-		while (headLocal - tailSeen >= RING) {
+		while (w->headLocal - w->tailSeen >= RING) {
 			sched_yield();
-			wakeIfSleeping();
-			tailSeen = __atomic_load_n(&ringTail, __ATOMIC_ACQUIRE);
+			wakeIfSleeping(w);
+			w->tailSeen = __atomic_load_n(&w->tail, __ATOMIC_ACQUIRE);
 		}
 	}
-	ring[headLocal++ & (RING - 1)] = c;
+	w->ring[w->headLocal++ & (RING - 1)] = c;
+}
+
+// Everything given to the worker done.
+static void drain(struct Worker* w) {
+	if (!w->running) {
+		return;
+	}
+	publish(w);
+	while (__atomic_load_n(&w->tail, __ATOMIC_ACQUIRE) != w->headLocal) {
+		wakeIfSleeping(w);
+		sched_yield();
+	}
+	w->tailSeen = w->headLocal;
+}
+
+static bool workerStart(struct Worker* w) {
+	w->stopping = false;
+	w->head = w->tail = w->headLocal = w->tailSeen = 0;
+	w->running = pthread_create(&w->thread, NULL, workerThread, w) == 0;
+	return w->running;
+}
+
+static void workerStop(struct Worker* w) {
+	if (!w->running) {
+		return;
+	}
+	drain(w);
+	pthread_mutex_lock(&w->lock);
+	w->stopping = true;
+	pthread_cond_broadcast(&w->wake);
+	pthread_mutex_unlock(&w->lock);
+	pthread_join(w->thread, NULL);
+	w->running = false;
 }
 
 static void start(void) {
 	memcpy(vram, md.vdp.vram.memory, sizeof(vram));
 	memcpy(vsram, md.vdp.vsram.memory, sizeof(vsram));
 	memcpy(cram, md.vdp.cram.memory, sizeof(cram));
-	stopping = false;
-	mdRenderThreaded = pthread_create(&thread, NULL, renderThread, NULL) == 0;
+	mdRenderThreaded = workerStart(&draw);
+	if (!mdRenderThreaded) {
+		return;
+	}
+	fmWorker = sysconf(_SC_NPROCESSORS_ONLN) >= 3 && workerStart(&sound) ? &sound : &draw;
 }
 
 // The line to fill in for the next: one in the pool for the thread (started when first wanted), or one
@@ -143,7 +201,7 @@ struct MdLine* mdLineNext(bool threaded) {
 		return &scratch;
 	}
 	while (linesGiven - __atomic_load_n(&linesDone, __ATOMIC_ACQUIRE) >= POOL) {
-		publish();
+		publish(&draw);
 		sched_yield();
 	}
 	return &pool[linesGiven & (POOL - 1)];
@@ -154,23 +212,23 @@ void mdLineSubmit(struct MdLine* l) {
 		mdDrawLineLive(l);
 		return;
 	}
-	push((u64) CMD_LINE << 56 | (linesGiven++ & (POOL - 1)));
+	push(&draw, (u64) CMD_LINE << 56 | (linesGiven++ & (POOL - 1)));
 	// (Given sixteen lines at a time, so the thread isn't woken for each; a fence gives the rest.)
 	if (!(linesGiven & 15)) {
-		publish();
+		publish(&draw);
 	}
 }
 
 void mdRenderVram(u32 address, u16 data) {
-	push((u64) CMD_VRAM << 56 | (u64) (address & 0x7fff) << 16 | data);
+	push(&draw, (u64) CMD_VRAM << 56 | (u64) (address & 0x7fff) << 16 | data);
 }
 
 void mdRenderVsram(u32 address, u16 data) {
-	push((u64) CMD_VSRAM << 56 | (u64) (address & 63) << 16 | data);
+	push(&draw, (u64) CMD_VSRAM << 56 | (u64) (address & 63) << 16 | data);
 }
 
 void mdRenderCram(u32 address, u16 data) {
-	push((u64) CMD_CRAM << 56 | (u64) (address & 63) << 16 | data);
+	push(&draw, (u64) CMD_CRAM << 56 | (u64) (address & 63) << 16 | data);
 }
 
 static void fmStart(void) {
@@ -182,8 +240,11 @@ static void fmStart(void) {
 
 static void fmGive(void) {
 	if (fmOwed) {
-		push((u64) CMD_FM_RUN << 56 | fmOwed);
+		push(fmWorker, (u64) CMD_FM_RUN << 56 | fmOwed);
 		fmOwed = 0;
+		if (fmWorker == &sound) {
+			publish(&sound);  // (a thread of its own: given each batch of samples as it comes)
+		}
 	}
 }
 
@@ -197,13 +258,13 @@ void mdRenderFmSample(void) {
 void mdRenderFmWrite(u16 address, u8 data) {
 	fmStart();
 	fmGive();
-	push((u64) CMD_FM_WRITE << 56 | (u64) (address & 3) << 8 | data);
+	push(fmWorker, (u64) CMD_FM_WRITE << 56 | (u64) (address & 3) << 8 | data);
 }
 
 void mdRenderFmPower(void) {
 	fmStart();
 	fmGive();
-	push((u64) CMD_FM_POWER << 56);
+	push(fmWorker, (u64) CMD_FM_POWER << 56);
 }
 
 // Every line given to the thread drawn, and its FM samples made: the chip's state back in md.opn2.chip
@@ -215,12 +276,9 @@ void mdRenderFence(void) {
 	if (fmLive) {
 		fmGive();
 	}
-	publish();
-	while (__atomic_load_n(&ringTail, __ATOMIC_ACQUIRE) != headLocal) {
-		wakeIfSleeping();
-		sched_yield();
-	}
-	tailSeen = headLocal;
+	publish(&sound);
+	drain(&draw);
+	drain(&sound);
 	if (fmLive) {
 		struct Ym2612* y = &md.opn2.chip;
 		struct Ym2612 kept = *y;
@@ -229,6 +287,22 @@ void mdRenderFence(void) {
 		memcpy(y->gain, kept.gain, sizeof(y->gain));
 		fmLive = false;
 	}
+}
+
+// A job run on the drawing thread, after every line given to it: false (and not run) with no thread.
+bool mdRenderJob(void (*run)(void*), void* arg) {
+	if (!mdRenderThreaded) {
+		return false;
+	}
+	jobRun = run, jobArg = arg;
+	push(&draw, (u64) CMD_JOB << 56);
+	publish(&draw);
+	return true;
+}
+
+// The job given done.
+void mdRenderJobDone(void) {
+	drain(&draw);
 }
 
 // The thread's memories made the VDP's again (a state loaded, the console powered on).
@@ -247,11 +321,9 @@ void mdRenderStop(void) {
 		return;
 	}
 	mdRenderFence();
-	pthread_mutex_lock(&lock);
-	stopping = true;
-	pthread_cond_broadcast(&wake);
-	pthread_mutex_unlock(&lock);
-	pthread_join(thread, NULL);
+	workerStop(&sound);
+	workerStop(&draw);
+	fmWorker = &draw;
 	mdRenderThreaded = false;
 }
 

@@ -24,6 +24,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <time.h>
 
 // The libretro core: a game for any of the systems, its controllers, the picture as ares shows it and
@@ -596,6 +599,7 @@ static u16 filtered[FILTERED_WIDTH * OUTPUT_HEIGHT];
 static bool frameField;
 static u16* colors;      // every value a dot of the picture can have, as RGB565
 static u32 colorCount;
+static u8 mdRed[32], mdGreen[32], mdBlue[32];
 
 static u16 rgb565(u32 rgb) {
 	return (u16) ((rgb >> 8 & 0xf800) | (rgb >> 5 & 0x07e0) | (rgb >> 3 & 0x001f));
@@ -618,6 +622,56 @@ static void makeColors(void) {
 		}
 		colors[n] = rgb565(rgb);
 	}
+	if (colorCount == 65536) {
+		// A Mega Drive dot's red, green and blue fields, by its mode (shadow, normal, highlight) and level
+		for (u32 mode = 0; mode < 4; ++mode) {
+			for (u32 v = 0; v < 8; ++v) {
+				mdRed[mode * 8 + v] = (u8) (colors[mode << 9 | v] >> 11);
+				mdGreen[mode * 8 + v] = (u8) (colors[mode << 9 | v << 3] >> 5 & 63);
+				mdBlue[mode * 8 + v] = (u8) (colors[mode << 9 | v << 6] & 31);
+			}
+		}
+	}
+}
+
+// A row's dots (every stride'th) as RGB565: Mega Drive dots sixteen at a time from the fields' tables
+// where the device can, the rest from colors.
+static void convertRow(u16* to, const u32* from, u32 stride, u32 count) {
+	u32 c = 0;
+#if defined(__aarch64__)
+	uint8x16x2_t red = vld1q_u8_x2(mdRed), green = vld1q_u8_x2(mdGreen), blue = vld1q_u8_x2(mdBlue);
+	for (; c + 16 <= count; c += 16) {
+		uint16x8_t lo, hi;
+		if (stride == 1) {
+			uint32x4x4_t d = vld1q_u32_x4(from + c);
+			lo = vcombine_u16(vmovn_u32(d.val[0]), vmovn_u32(d.val[1]));
+			hi = vcombine_u16(vmovn_u32(d.val[2]), vmovn_u32(d.val[3]));
+		} else {
+			uint32x4x4_t a = vld4q_u32(from + (size_t) c * 4), b = vld4q_u32(from + (size_t) c * 4 + 16);
+			uint32x4x4_t e = vld4q_u32(from + (size_t) c * 4 + 32), f = vld4q_u32(from + (size_t) c * 4 + 48);
+			lo = vcombine_u16(vmovn_u32(a.val[0]), vmovn_u32(b.val[0]));
+			hi = vcombine_u16(vmovn_u32(e.val[0]), vmovn_u32(f.val[0]));
+		}
+		if (vmaxvq_u16(vorrq_u16(lo, hi)) >= 0x800) {  // (a 32X dot among them)
+			for (u32 k = 0; k < 16; ++k) {
+				to[c + k] = colors[from[(size_t) (c + k) * stride] & 0xffff];
+			}
+			continue;
+		}
+		uint8x16_t level = vcombine_u8(vmovn_u16(lo), vmovn_u16(hi));
+		uint8x16_t mode = vandq_u8(vcombine_u8(vshrn_n_u16(lo, 6), vshrn_n_u16(hi, 6)), vdupq_n_u8(0x18));
+		uint8x16_t r = vqtbl2q_u8(red, vorrq_u8(vandq_u8(level, vdupq_n_u8(7)), mode));
+		uint8x16_t g = vqtbl2q_u8(green, vorrq_u8(vandq_u8(vshrq_n_u8(level, 3), vdupq_n_u8(7)), mode));
+		uint8x16_t b = vqtbl2q_u8(blue, vandq_u8(vcombine_u8(vshrn_n_u16(lo, 6), vshrn_n_u16(hi, 6)), vdupq_n_u8(31)));
+		uint16x8_t outLo = vorrq_u16(vorrq_u16(vshlq_n_u16(vmovl_u8(vget_low_u8(r)), 11), vshlq_n_u16(vmovl_u8(vget_low_u8(g)), 5)), vmovl_u8(vget_low_u8(b)));
+		uint16x8_t outHi = vorrq_u16(vorrq_u16(vshlq_n_u16(vmovl_high_u8(r), 11), vshlq_n_u16(vmovl_high_u8(g), 5)), vmovl_high_u8(b));
+		vst1q_u16(to + c, outLo);
+		vst1q_u16(to + c + 8, outHi);
+	}
+#endif
+	for (; c < count; ++c) {
+		to[c] = colors[from[(size_t) c * stride] & 0xffff];
+	}
 }
 
 struct Shown {
@@ -635,6 +689,47 @@ static unsigned wovenWidth;  // and this wide
 static unsigned shownWidth = 256, shownHeight = 192;
 
 // The part of the canvas shown: ares's active area, with as much of the border as chosen.
+// A Mega Drive picture's rows as RGB565 into output: run on the drawing thread where there is one.
+struct PictureRows {
+	const u32* canvas;
+	u32 rows, first, step, x, width;
+	bool weave;
+	u32 drawn;
+};
+
+static struct PictureRows picture;
+static bool pictureLater;  // being made on the drawing thread
+
+static void pictureRows(void* arg) {
+	const struct PictureRows* p = arg;
+	for (u32 r = 0; r < p->rows && r < OUTPUT_HEIGHT; ++r) {
+		if (p->weave && (r & 1) != p->drawn) {
+			continue;
+		}
+		const u32* row = p->canvas + (size_t) (p->first + r * p->step) * MD_SCREEN_WIDTH;
+		u16* to = output + (size_t) r * OUTPUT_WIDTH;
+		u32 compact = row[MD_SCREEN_WIDTH - 1];
+		if (compact == MD_COMPACT + 320 && p->width == 320) {
+			convertRow(to, row, 1, 320);
+		} else if (compact == MD_COMPACT + 256 && p->width == 320) {
+			// (as the canvas's dots would show it: 320 columns from 256 pixels)
+			for (u32 c = 0; c < 320; ++c) {
+				to[c] = colors[row[c * 4 / 5] & 0xffff];
+			}
+		} else {
+			convertRow(to, row + p->x, 4, p->width);
+		}
+	}
+}
+
+// The picture made, where the drawing thread was making it.
+static void pictureDone(void) {
+	if (pictureLater) {
+		mdRenderJobDone();
+		pictureLater = false;
+	}
+}
+
 static struct Shown drawPicture(void) {
 	struct Shown shown = {0, 0, 4.0 / 3.0, output, OUTPUT_WIDTH * sizeof(u16)};
 	bool tall = bordersMode == 1 || bordersMode == 3, wide = bordersMode >= 2;
@@ -665,28 +760,10 @@ static struct Shown drawPicture(void) {
 		bool weave = interlace && !singleField && wasInterlaced && shown.width == wovenWidth;
 		u32 drawn = md.vdp.state.field ^ 1;
 		wasInterlaced = interlace, wovenWidth = shown.width;
-		for (u32 r = 0; r < rows && r < OUTPUT_HEIGHT; ++r) {
-			if (weave && (r & 1) != drawn) {
-				continue;
-			}
-			const u32* row = md.shown + (size_t) (first + r * step) * MD_SCREEN_WIDTH;
-			u16* to = output + (size_t) r * OUTPUT_WIDTH;
-			u32 compact = row[MD_SCREEN_WIDTH - 1];
-			if (compact == MD_COMPACT + 320 && shown.width == 320) {
-				for (u32 c = 0; c < 320; ++c) {
-					to[c] = colors[row[c] & 0xffff];
-				}
-			} else if (compact == MD_COMPACT + 256 && shown.width == 320) {
-				// (as the canvas's dots would show it: 320 columns from 256 pixels)
-				for (u32 c = 0; c < 320; ++c) {
-					to[c] = colors[row[c * 4 / 5] & 0xffff];
-				}
-			} else {
-				const u32* from = row + x;
-				for (u32 c = 0; c < shown.width; ++c) {
-					to[c] = colors[from[c * 4] & 0xffff];
-				}
-			}
+		picture = (struct PictureRows) {md.shown, rows, first, step, x, shown.width, weave, drawn};
+		pictureLater = mdRenderJob(pictureRows, &picture);  // (on the drawing thread, whose own the rows are)
+		if (!pictureLater) {
+			pictureRows(&picture);
 		}
 		// 320 dots of H40 make a 4:3 picture 224 lines high; the borders keep that pixel shape
 		shown.aspect = (double) shown.width / (double) height * (4.0 / 3.0) / (320.0 / 224.0);
@@ -2110,6 +2187,12 @@ void retro_run(void) {
 		return;
 	}
 	struct Shown shown = drawPicture();
+	// (the frame's sound mixed while the drawing thread makes the picture)
+	bool soundDone = pictureLater;
+	if (soundDone) {
+		soundFrame();
+		pictureDone();
+	}
 	if (lcdGhosting) {
 		ghost(&shown);
 	}
@@ -2123,7 +2206,9 @@ void retro_run(void) {
 	giveGeometry(shown.width, shown.height, ratio);
 	videoRefresh(shown.pixels, shown.width, shown.height, shown.pitch);
 	lastShown = shown;
-	soundFrame();
+	if (!soundDone) {
+		soundFrame();
+	}
 }
 
 void retro_reset(void) {

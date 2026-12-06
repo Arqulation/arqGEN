@@ -1652,7 +1652,25 @@ static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8*
 	V useS = OR(sAbove, ANDNOT(ANDNOT(sSolid, bAbove), aAbove));
 	V shown = OR(AND(s, useS), ANDNOT(OR(AND(a, useA), AND(b, useB)), useS));
 	V none = ANDNOT(ANDNOT(ANDNOT(SET(-1), useS), useA), useB);
-	STORE(index, OR(ANDNOT(AND(shown, SET(0x3f)), none), AND(SET(background & 0x3f), none)));
+	V chosen = OR(ANDNOT(AND(shown, SET(0x3f)), none), AND(SET(background & 0x3f), none));
+#if defined(VDP_NEON)
+	if (single) {
+		// Each dot's CRAM colour by its two bytes, looked up sixteen at a time.
+		uint8x16x2_t c0 = vld2q_u8((const u8*) cram), c1 = vld2q_u8((const u8*) cram + 32);
+		uint8x16x2_t c2 = vld2q_u8((const u8*) cram + 64), c3 = vld2q_u8((const u8*) cram + 96);
+		uint8x16x4_t low = {{c0.val[0], c1.val[0], c2.val[0], c3.val[0]}};
+		uint8x16x4_t high = {{c0.val[1], c1.val[1], c2.val[1], c3.val[1]}};
+		uint8x16_t lo = vqtbl4q_u8(low, chosen);
+		uint8x16_t hi = vorrq_u8(vqtbl4q_u8(high, chosen), vorrq_u8(vandq_u8(none, vdupq_n_u8(1 << 3)), vdupq_n_u8(1 << 1)));
+		uint16x8_t first = vreinterpretq_u16_u8(vzip1q_u8(lo, hi)), second = vreinterpretq_u16_u8(vzip2q_u8(lo, hi));
+		vst1q_u32(out, vmovl_u16(vget_low_u16(first)));
+		vst1q_u32(out + 4, vmovl_high_u16(first));
+		vst1q_u32(out + 8, vmovl_u16(vget_low_u16(second)));
+		vst1q_u32(out + 12, vmovl_high_u16(second));
+		return;
+	}
+#endif
+	STORE(index, chosen);
 	STORE(backdrop, AND(none, SET(1)));
 #undef LOAD
 #undef AND
