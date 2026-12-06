@@ -459,6 +459,11 @@ u8* mdBackupRam(size_t* size);
 // the same game, with the same parts plugged in, in this build. Load is false if the state isn't one.
 size_t mdStateSize(void);
 void mdStateSave(u8* state);
+// Whether play goes on from a save exactly as from loading it (run-ahead and netplay need it; true unless
+// the frontend says a save is an ordinary one). A load starts the recompiled code afresh, the 68000's and
+// the 32X's, and where their runs end depends on what code there is (which blocks are linked, for one), so
+// a save drops it too.
+extern bool mdSavesReplay;
 bool mdStateLoad(const u8* state, size_t size);
 // A copy of the TMSS boot ROM (2 KiB) for games loaded from now on. NULL: none (it reads as all ones).
 void mdSetTmssRom(const u8* rom);

@@ -1265,6 +1265,7 @@ void mdPagesLost(void) {
 }
 
 
+
 // Balanced and Fast: the 68000's writes, and its reads past its RAM and a plain cartridge, counted for the
 // idle loops (idleWatch).
 static u32 idleWrites, idleReads;
@@ -1433,6 +1434,14 @@ static void idleWatch(u32 from) {
 	if (rounds > 1) {
 		cpuStep((u32) ((rounds - 1) * round / md.cpuThread.scalar));  // (short of the event: the last rounds run)
 	}
+}
+
+// What isn't saved that the 68000's runs depend on, started afresh: its compiled code and the code memory
+// (where linked blocks run on, idleWatch sees nothing), the page table and the idle loop watched.
+static void replayPoint(void) {
+	mdPagesLost();
+	jit68Afresh();
+	idle.watching = false;
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -2129,8 +2138,16 @@ static u8 waitingIndex(const struct Thread* waiting) {
 	return !waiting ? 0 : waiting == &md.cpuThread ? 1 : waiting == &m32x.shm.thread ? 2 : 3;
 }
 
+bool mdSavesReplay = true;
+
 void mdStateSave(u8* state) {
 	mdRenderFence();  // the canvas drawn
+	if (mdSavesReplay) {
+		replayPoint();  // (what a load starts afresh, started afresh here too: see md.h)
+		if (md.mega32X) {
+			m32xJitFlush();
+		}
+	}
 	struct StateHeader h = {"armGEN", (u32) mdStateSize(), md.mega32X, md.megaCD, cartRamBytes()};
 	memcpy(state, &h, sizeof(h));
 	u8* at = state + sizeof(h);
@@ -2169,7 +2186,7 @@ void mdStateSave(u8* state) {
 }
 
 bool mdStateLoad(const u8* state, size_t size) {
-	mdPagesLost();
+	replayPoint();
 	mdRenderFence();  // nothing left drawing on the canvas
 	struct StateHeader h;
 	if (size < sizeof(h)) {

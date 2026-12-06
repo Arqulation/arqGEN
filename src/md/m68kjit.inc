@@ -429,6 +429,15 @@ static void jit68Condition(struct Jit68Ctx* x, unsigned test) {
 	}
 }
 
+// Back to the run loop (the PC and the prefetch already left by jit68Exit).
+static void jit68Return(struct Jit68Ctx* x) {
+	a64_ldr_x(&x->e, 28, SP, 48);
+	a64_ldp_x(&x->e, 24, 25, SP, 32);
+	a64_ldp_x(&x->e, 19, 22, SP, 16);
+	a64_ldp_x_post(&x->e, 29, 30, SP, 64);
+	a64_ret(&x->e);
+}
+
 // Leaves for the instruction at the address in w0.
 static void jit68LeaveTo(struct Jit68Ctx* x) {
 	jit68Call(x, (const void*) jit68Exit);
@@ -446,13 +455,17 @@ static void jit68Leave(struct Jit68Ctx* x, u32 next) {
 
 // Leaves for a known address: on into its block, linked, while there is time before the next event and
 // nothing asked to stop; else back to the run loop (noting the link to be made). A short loop back to the
-// block's own start isn't linked: the run loop looks at it for an idle loop.
+// block's own start isn't linked: the run loop looks at it for an idle loop. The prefetch is made either
+// way (its reads can meet a refresh), so a link changes nothing but the way there: the same clocks whether
+// the target was compiled yet or not, which a state loaded (all links gone) relies on.
 static void jit68LeaveLinked(struct Jit68Ctx* x, u32 next) {
 	struct A64* e = &x->e;
 	if (next <= x->start && x->start - next <= 16) {
 		jit68Leave(x, next);
 		return;
 	}
+	a64_mov_w_imm(e, 0, next);
+	jit68Call(x, (const void*) jit68Exit);
 	a64_mov_x_imm(e, 10, (uintptr_t) &jit68Stop);
 	a64_ldrb_w(e, 9, 10, 0);
 	a64ins* stop = a64_cbnz_w(e, 9);
@@ -471,7 +484,7 @@ static void jit68LeaveLinked(struct Jit68Ctx* x, u32 next) {
 	a64_str_w(e, 9, 10, 0);
 	a64_patch(stop, e->p);
 	a64_patch(late, e->p);
-	jit68Leave(x, next);
+	jit68Return(x);
 }
 
 // After an instruction that reached memory: if that reached past it (an event or an interrupt may be
@@ -839,6 +852,16 @@ static void jit68Flush(void) {
 	memset(jit68Table, 0, sizeof(jit68Table));
 }
 
+// Every block gone and the code memory empty, as at power on: where the memory next fills (and every
+// block goes) is then the same however the code before came to be.
+static void jit68Afresh(void) {
+	if (jit68Code) {
+		jit68Flush();
+	} else {
+		jit68Lost();
+	}
+}
+
 static void jit68Compile(struct Jit68Block* b, u32 start) {
 	if (b->code) {
 		jit68Unlink(jit68Is, (u32) (b - jit68Table));  // (what jumped to the code here before)
@@ -943,6 +966,9 @@ static void jit68RamWritten(u32 page) {
 }
 
 static void jit68Lost(void) {
+}
+
+static void jit68Afresh(void) {
 }
 
 #endif

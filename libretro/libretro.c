@@ -2180,6 +2180,9 @@ bool retro_serialize(void* data, size_t size) {
 	u64 length = need;
 	memcpy(at, &length, 8);
 	mixerSave(at + 8 + need);
+	// (an ordinary save, as for rewind, needn't replay exactly: the compiled code kept, for speed)
+	int context = RETRO_SAVESTATE_CONTEXT_UNKNOWN;
+	mdSavesReplay = !environment(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &context) || context != RETRO_SAVESTATE_CONTEXT_NORMAL;
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 		msStateSave(at + 8);
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
