@@ -1107,9 +1107,25 @@ u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
-	if (address <= 0x3fffff || (address >= 0xa13000 && address <= 0xa130ff) || (address >= 0xa14000 && address <= 0xa14fff) ||
-	    (address >= 0xa15100 && address <= 0xa15107)) {
-		mdPagesLost();  // (a bank, the save RAM, the boot ROM or the 32X's mapping may be switched)
+	if (address <= 0x3fffff || (address >= 0xa13000 && address <= 0xa130ff) || (address >= 0xa14000 && address <= 0xa14fff)) {
+		mdPagesLost();  // (a bank, the save RAM or the boot ROM may be switched)
+	} else if (md.mega32X && address >= 0xa15100 && address <= 0xa15107) {
+		// The 32X's mapping (the adapter, RV, the bank) changed: games write these registers often for the
+		// frame buffer's owner and the SH-2s' interrupts, which change nothing the 68000 reads from.
+		bool adapter = m32x.io.adapterEnable, rv = m32x.dreq.vram;
+		u32 bank = m32x.io.romBank;
+		catchUpFor(address);
+		sync32x(address);
+		int clocks = mdBusRefreshBegin(address);
+		if (clocks) {
+			mdCpuWait((u32) clocks);
+			mdBusRefreshEnd(address);
+		}
+		mdBusAccessWrite(upper, lower, address, data);
+		if (adapter != m32x.io.adapterEnable || rv != m32x.dreq.vram || bank != m32x.io.romBank) {
+			mdPagesLost();
+		}
+		return;
 	}
 	catchUpFor(address);
 	sync32x(address);
