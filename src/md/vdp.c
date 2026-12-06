@@ -1653,7 +1653,7 @@ static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8*
 	V shown = OR(AND(s, useS), ANDNOT(OR(AND(a, useA), AND(b, useB)), useS));
 	V none = ANDNOT(ANDNOT(ANDNOT(SET(-1), useS), useA), useB);
 	V chosen = OR(ANDNOT(AND(shown, SET(0x3f)), none), AND(SET(background & 0x3f), none));
-#if defined(VDP_NEON)
+#if defined(VDP_NEON) && defined(__aarch64__)
 	if (single) {
 		// Each dot's CRAM colour by its two bytes, looked up sixteen at a time.
 		uint8x16x2_t c0 = vld2q_u8((const u8*) cram), c1 = vld2q_u8((const u8*) cram + 32);
