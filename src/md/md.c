@@ -1414,10 +1414,19 @@ static void idleWatch(u32 from) {
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
+// Whether an interrupt waits that the 68000 takes now, as cpuMain takes them. (One its mask holds off
+// doesn't keep blocks from running: nothing compiled changes the mask, so the run loop looks again after
+// the instruction that does.)
+static inline bool interruptDue(void) {
+	u32 p = md.cpu.state.interruptPending;
+	return (p >> MD_IRQ_RESET & 1) || (p >> MD_IRQ_VBLANK & 1 && m68k.r.i < 6) || (p >> MD_IRQ_HBLANK & 1 && m68k.r.i < 4)
+	       || (p >> MD_IRQ_EXTERNAL & 1 && m68k.r.i < 2);
+}
+
 // Balanced and Fast: the recompiler's block at the 68000's next instruction, compiled if it isn't yet; NULL
 // for the interpreter (an interrupt to take first, or nothing there the recompiler knows).
 static const a64ins* jit68Block(u32 from) {
-	if (!m68kJitOn || md.cpu.state.interruptPending || m68k.r.stop || m68k.r.t || md.trace || !pagesMade) {
+	if (!m68kJitOn || interruptDue() || m68k.r.stop || m68k.r.t || md.trace || !pagesMade) {
 		return NULL;
 	}
 	struct Jit68Block* b = &jit68Table[(from & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];  // (the PC's 32 bits kept)
