@@ -142,6 +142,10 @@ extern u32 m32xSdramWrites[1024];
 extern u8 m32xSdramCode[1024];
 void m32xSdramCodeWritten(u32 address);
 void m32xScanline(u32* pixels, u32 y, int dots);  // dots: a pixel's on the canvas (1: a compact row)
+// The same in two halves: the line's pixels as they are now (false if it has none), then put over the
+// Mega Drive's line, where and when it is drawn.
+bool m32xLineDecode(u16* line, u32 y, u16* flip);
+void m32xLineCompose(u32* pixels, const u16* line, u32 flip, int dots);
 u16 m32xCartRead(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xCartWrite(unsigned upper, unsigned lower, u32 address, u16 data);
 u16 m32xReadExternal(unsigned upper, unsigned lower, u32 address, u16 data);

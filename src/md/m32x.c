@@ -150,48 +150,71 @@ static void fill(void) {
 	}
 }
 
-static inline void plot(u32* output, u16 color, int dots) {
-	unsigned throughbit = color >> 15;
-	for (int i = 0; i < dots; ++i) {
-		unsigned backdrop = output[i] >> 11 & 1;
-		if (m32x.vdp.latch.priority == 0) {
-			if (throughbit || backdrop) {
-				output[i] = color | 1u << 15;
+// A line of the picture, over the Mega Drive's: dots of its own to a pixel (4, or 1 on a compact line).
+// A pixel goes over the Mega Drive's backdrop always, and over the rest when its through bit says so
+// (set: it shows, unless priority turns that round). Marked (bit 15) as the 32X's.
+bool m32xLineDecode(u16* line, u32 y, u16* flip) {
+	if (y >= (m32x.vdp.latch.lines ? 240u : 224u) || m32x.vdp.latch.mode == 0) {
+		return false;
+	}
+	*flip = m32x.vdp.latch.priority ? 0x8000 : 0;
+	const u16* fbram = &m32x.vdp.dram[m32x.vdp.fbram];
+	const u16* cram = m32x.vdp.cram;
+	u16 address = fbram[y];
+	if (m32x.vdp.latch.mode == 1) {
+		u32 shift = m32x.vdp.latch.dotshift;
+		if (!shift && address <= 0x10000 - 160) {
+			const u16* words = &fbram[address];
+			for (u32 x = 0; x < 160; ++x) {
+				u16 word = words[x];
+				line[2 * x] = cram[word >> 8];
+				line[2 * x + 1] = cram[word & 0xff];
 			}
-		} else if (!throughbit || backdrop) {
-			output[i] = color | 1u << 15;
+		} else {
+			for (u32 x = 0; x < 320; ++x) {
+				u16 word = fbram[(address + ((x + shift) >> 1)) & 0xffff];
+				line[x] = cram[(x + shift) & 1 ? (u8) word : (u8) (word >> 8)];
+			}
+		}
+	} else if (m32x.vdp.latch.mode == 2) {
+		for (u32 x = 0; x < 320; ++x) {
+			line[x] = fbram[(u16) (address + x)];
+		}
+	} else {
+		for (u32 x = 0; x < 320;) {
+			u16 word = fbram[address++];
+			u32 length = word >> 8;
+			u16 pixel = cram[word & 0xff];
+			u32 count = length + 1 < 320 - x ? length + 1 : 320 - x;
+			for (u32 end = x + count; x < end; ++x) {
+				line[x] = pixel;
+			}
+		}
+	}
+	return true;
+}
+
+void m32xLineCompose(u32* pixels, const u16* line, u32 flip, int dots) {
+	if (dots == 1) {
+		for (u32 x = 0; x < 320; ++x) {
+			u32 color = line[x], under = pixels[x];
+			pixels[x] = ((color ^ flip) & 0x8000) | (under & 0x800) ? color | 0x8000 : under;
+		}
+	} else {
+		for (u32 x = 0; x < 320; ++x) {
+			u32 color = line[x], over = (color ^ flip) & 0x8000;
+			for (int d = 0; d < dots; ++d) {
+				u32 under = pixels[x * dots + d];
+				pixels[x * dots + d] = over | (under & 0x800) ? color | 0x8000 : under;
+			}
 		}
 	}
 }
 
-// A line of the picture, over the Mega Drive's: four of its dots to a pixel.
 void m32xScanline(u32* pixels, u32 y, int dots) {
-	if (y >= (m32x.vdp.latch.lines ? 240u : 224u)) {
-		return;
-	}
-	const u16* fbram = &m32x.vdp.dram[m32x.vdp.fbram];
-	u16 address = fbram[y];
-	if (m32x.vdp.latch.mode == 1) {
-		for (u32 x = 0; x < 320; ++x) {
-			u16 word = fbram[(address + ((x + m32x.vdp.latch.dotshift) >> 1)) & 0xffff];
-			u8 color = (x + m32x.vdp.latch.dotshift) & 1 ? (u8) word : (u8) (word >> 8);
-			plot(&pixels[x * dots], m32x.vdp.cram[color], dots);
-		}
-	} else if (m32x.vdp.latch.mode == 2) {
-		for (u32 x = 0; x < 320; ++x) {
-			plot(&pixels[x * dots], fbram[address++], dots);
-		}
-	} else if (m32x.vdp.latch.mode == 3) {
-		for (u32 x = 0; x < 320;) {
-			u16 word = fbram[address++];
-			u32 length = word >> 8;
-			u16 pixel = m32x.vdp.cram[word & 0xff];
-			u32 count = length + 1 < 320 - x ? length + 1 : 320 - x;
-			for (u32 repeat = 0; repeat < count; ++repeat) {
-				plot(&pixels[x * dots], pixel, dots);
-				x++;
-			}
-		}
+	u16 line[320], flip;
+	if (m32xLineDecode(line, y, &flip)) {
+		m32xLineCompose(pixels, line, flip, dots);
 	}
 }
 

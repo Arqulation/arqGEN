@@ -1731,7 +1731,7 @@ static inline u32 shadowPixel(u8 a8, u8 b8, u8 s8, u8 background, const u16* cra
 }
 
 // A line of the picture (or a CRAM dot), from the VDP's memories or a copy of them.
-void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const u16* cram) {
+static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const u16* cram) {
 	u32 const dots = l->wide ? 4 : 5;
 	if (l->dot) {
 		for (u32 n = 0; n < (l->h40 ? 4u : 5u); ++n) {
@@ -1774,6 +1774,13 @@ void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const
 		for (u32 n = 0; n < dots; ++n) {
 			out[n] = color;
 		}
+	}
+}
+
+void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const u16* cram) {
+	drawLine(l, vram, vsram, cram);
+	if (!l->dot && l->m32x) {
+		m32xLineCompose(l->out + l->m32xOffset, l->m32xLine, l->m32xFlip, l->m32xDots);
 	}
 }
 
@@ -1887,8 +1894,12 @@ static void fastLine(bool wide) {
 	if (v.dac.pixels < 0) {
 		return;
 	}
-	struct MdLine* l = mdLineNext(arq_genMode == MODE_FAST && !md.mega32X);  // (Balanced: drawn here)
+	struct MdLine* l = mdLineNext(arq_genMode == MODE_FAST);  // (Balanced: drawn here)
 	l->compact = lineCompact(wide);
+	// (the 32X's line over it, as its frame buffer is now: on a 256-wide line a little to the right)
+	l->m32x = md.mega32X && m32xLineDecode(l->m32xLine, vcounter(), &l->m32xFlip);
+	l->m32xDots = l->compact ? 1 : 4;
+	l->m32xOffset = l->compact || wide ? 0 : 13;
 	l->out = l->compact ? md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH : &md.canvas[v.dac.active];
 	l->dot = 0;
 	l->wide = wide, l->h40 = h40(), l->top = v.top, l->den = displayEnable();
@@ -2017,8 +2028,9 @@ static bool line(void) {
 			}
 		}
 		fillBorder(14, 0x118, 0x15a);
-		if (md.mega32X && v.dac.pixels >= 0) {
-			// The 32X's picture goes over the line; on a 256-wide line it sits a little to the right.
+		if (md.mega32X && v.dac.pixels >= 0 && !fast) {
+			// The 32X's picture goes over the line; on a 256-wide line it sits a little to the right. (Fast's
+			// line has it: fastLine.)
 			m32xScanline(&md.canvas[v.dac.pixels + (wide ? 13 * 4 : 13 * 5 + 13)], vcounter(), 4);
 		}
 
@@ -2271,17 +2283,11 @@ static void lineRun(void) {
 			v.top = vcounter() == v.state.topline;
 			if (!lineCompact(wide)) {
 				fillBorder(13, 0x00b, 0x00d);
-				fastLine(wide);
+				fastLine(wide);  // (with the 32X's line)
 				fillBorder(14, 0x118, 0x15a);
-				if (md.mega32X && v.dac.pixels >= 0) {
-					m32xScanline(&md.canvas[v.dac.pixels + (wide ? 13 * 4 : 13 * 5 + 13)], vcounter(), 4);
-				}
 			} else if (v.dac.pixels >= 0) {
 				u32* row = md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH;
 				fastLine(wide);
-				if (md.mega32X) {
-					m32xScanline(row, vcounter(), 1);
-				}
 				row[MD_SCREEN_WIDTH - 1] = MD_COMPACT + (wide ? 320 : 256);
 			}
 			linePoll();

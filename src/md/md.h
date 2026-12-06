@@ -87,6 +87,11 @@ struct MdLine {
 	u16 windowNametable, windowHoffset, windowVoffset;
 	u8 windowHdirection, windowVdirection;
 	u8 sprites[320];  // the line's sprite pixels, drawn as it starts
+	// The 32X's picture over it (Fast and Balanced): its pixels as the line starts, put over the line
+	// m32xOffset dots from out, m32xDots to a pixel (m32xLineCompose).
+	u8 m32x, m32xDots;
+	u16 m32xOffset, m32xFlip;
+	u16 m32xLine[320];
 };
 
 struct MdVdp {
