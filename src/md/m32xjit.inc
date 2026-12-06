@@ -238,6 +238,14 @@ static bool jitPageNote(struct JitBlock* b) {
 // Code memory emptied this many times: a link noted before it is no longer a place to patch.
 static u32 jitResets;
 
+// The block (its PC) that read one last in this run, and the clocks taken before it: a block back at such a
+// read in the same run is a loop on it, a poll perhaps, which the run loop looks at (pollSkip).
+static u32 jitQuietPC, jitQuietClocks;
+
+// A block's fetches are left out while its mark is the cache's changes mixed with a key the replay points
+// change (w9): a mark made before one never matches after it.
+static u32 jitReplayKey;
+
 static void jitReset(void) {
 	jitResets++;
 	jitGuessCount = 0;
@@ -255,6 +263,33 @@ static void jitReset(void) {
 
 void m32xJitFlush(void) {
 	jitFlush = true;
+}
+
+// A replay point (a state saved that may be loaded again, or loaded): the blocks kept, but put as they
+// were compiled afresh, since what the run loop does between blocks (polls looked for, the 68000 caught up
+// with) it doesn't do inside a linked run: every link goes, the guesses and the notes made for links start
+// again, and every block fetches its code once more. Loaded, SDRAM's code is compared again before it runs.
+void m32xJitReplay(bool loaded) {
+	for (unsigned w = 0; w < 2; w++) {
+		for (u32 n = 0; n < 1u << JIT_TABLE_BITS; n++) {
+			if (jitTable[w][n].incomingCount) {
+				jitUnlink(&jitTable[w][n]);
+			}
+		}
+	}
+	memset(jitGuess, 0, sizeof(jitGuess));
+	memset(jitGuessLinks, 0, sizeof(jitGuessLinks));
+	memset(jitDataCount, 0, sizeof(jitDataCount));
+	memset(m32xDataCode, 0, sizeof(m32xDataCode));
+	memset(jitPageCount, 0, sizeof(jitPageCount));
+	memset(m32xSdramCode, 0, sizeof(m32xSdramCode));
+	jitQuietPC = 0;
+	jitReplayKey = jitReplayKey * 1664525u + 1013904223u;
+	if (loaded) {
+		for (u32 page = 0; page < 1024; page++) {
+			m32xSdramWrites[page]++;
+		}
+	}
 }
 
 // Whether an access would wait on the 68000 (stall).
@@ -284,9 +319,6 @@ static inline bool jitQuietRead(u32 address) {
 	       || ((address == 0x410a || address == 0x410b) && m32x.vdp.framebufferWait <= 0);
 }
 
-// The block (its PC) that read one last in this run, and the clocks taken before it: a block back at such a
-// read in the same run is a loop on it, a poll perhaps, which the run loop looks at (pollSkip).
-static u32 jitQuietPC, jitQuietClocks;
 
 // (what isn't plain memory, apart: the quick ways in jitRead stay lean)
 static NOINLINE u32 jitReadSlow(struct SH2* S, u32 address, unsigned size) {
@@ -981,6 +1013,14 @@ static void jitFetch(struct SH2* S, u32 address, u32 count) {
 	}
 }
 
+
+static void jitFetchMark(struct A64* e) {
+	a64_ldr_w(e, 9, 19, OFF(cache.changes));
+	a64_mov_x_imm(e, 11, (uintptr_t) &jitReplayKey);
+	a64_ldr_w(e, 11, 11, 0);
+	a64_eor_w(e, 9, 9, 11);
+}
+
 static void jitFetchCall(struct JitCtx* x, u32 address, u32 count, u32 done) {
 	a64_mov_x(&x->e, 0, 19);
 	a64_mov_w_imm(&x->e, 1, address);
@@ -1241,7 +1281,7 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 		a64_ldrh_w(e, 9, 19, OFF(cache.enable));
 		a64_cmp_w_imm(e, 9, 1);
 		a64ins* off = a64_bcond(e, A64_NE);
-		a64_ldr_w(e, 9, 19, OFF(cache.changes));
+		jitFetchMark(e);
 		a64_mov_x_imm(e, 10, (uintptr_t) &b->fetched);
 		a64_ldr_w(e, 10, 10, 0);
 		a64_cmp_w(e, 9, 10);
@@ -1260,7 +1300,7 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 			a64ins* skip = a64_cbnz_w(e, 22);
 			jitFetchCall(&x, address, inLine, n);
 			if (n == lastFetch) {
-				a64_ldr_w(e, 9, 19, OFF(cache.changes));
+				jitFetchMark(e);
 				a64_mov_x_imm(e, 10, (uintptr_t) &b->fetched);
 				a64_str_w(e, 9, 10, 0);
 			}
@@ -1494,6 +1534,10 @@ static void m32xDataCodeWritten(struct SH2* S, u32 index) {
 bool m32xJitOn;
 
 void m32xJitFlush(void) {
+}
+
+void m32xJitReplay(bool loaded) {
+	(void) loaded;
 }
 
 static bool fastUnits(struct M32xCpu* c) {

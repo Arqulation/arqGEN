@@ -51,6 +51,7 @@ struct Jit68Block {
 	// it is current whenever that bank is switched in again).
 	bool banked;
 	u32 bank;
+	u32 entered;  // jit68Replays when the run loop last entered it (a link is made only to one entered since)
 };
 
 struct Jit68Link {
@@ -65,6 +66,7 @@ static a64ins *jit68Code, *jit68Next, *jit68End;
 static u32 jit68Rom = 1;
 static u32 jit68PageWrites[256];
 static a64ins* jit68LinkSite;  // an exit not linked yet, taken: the run loop links it to jit68LinkTo
+static u32 jit68Replays = 1;  // replay points since power on (jit68Replay)
 static u32 jit68LinkTo;
 bool m68kJitOn = true;
 
@@ -871,13 +873,20 @@ static void jit68Flush(void) {
 	memset(jit68Table, 0, sizeof(jit68Table));
 }
 
-// Every block gone and the code memory empty, as at power on: where the memory next fills (and every
-// block goes) is then the same however the code before came to be.
-static void jit68Afresh(void) {
-	if (jit68Code) {
-		jit68Flush();
-	} else {
-		jit68Lost();
+// A replay point (a state saved that may be loaded again, or loaded over the same mapping): the
+// cartridge's blocks kept, but where linked runs end put as they were compiled afresh. A run ends where
+// the run loop takes over, and that pays the 68000's clocks (the sound is made up to there), so it has
+// to be the same however much was compiled before: every link goes, a link is made only to a block the
+// run loop has entered since (as a block compiled afresh is), and the code from RAM goes with the marks
+// of its pages (a write to one ends a run).
+static void jit68Replay(void) {
+	jit68Replays++;
+	jit68Unlink(jit68Any, 0);
+	for (u32 page = 0; page < 256; page++) {
+		if (jit68RamCode[page]) {
+			jit68RamCode[page] = 0;
+			jit68PageWrites[page]++;
+		}
 	}
 }
 
@@ -972,7 +981,7 @@ static void jit68LinkMade(void) {
 		return;
 	}
 	struct Jit68Block* to = &jit68Table[(jit68LinkTo & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];
-	if (to->address != jit68LinkTo || !to->code || !jit68Current(to)) {
+	if (to->address != jit68LinkTo || !to->code || !jit68Current(to) || to->entered != jit68Replays) {
 		return;
 	}
 	a64_link(site, to->body);
@@ -990,7 +999,7 @@ static void jit68RamWritten(u32 page) {
 static void jit68Lost(void) {
 }
 
-static void jit68Afresh(void) {
+static void jit68Replay(void) {
 }
 
 static void jit68BankSwitched(void) {

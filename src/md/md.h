@@ -460,9 +460,9 @@ u8* mdBackupRam(size_t* size);
 size_t mdStateSize(void);
 void mdStateSave(u8* state);
 // Whether play goes on from a save exactly as from loading it (run-ahead and netplay need it; true unless
-// the frontend says a save is an ordinary one). A load starts the recompiled code afresh, the 68000's and
-// the 32X's, and where their runs end depends on what code there is (which blocks are linked, for one), so
-// a save drops it too.
+// the frontend says a save is an ordinary one). Where the recompilers' runs end depends on which blocks
+// are linked, so a load and such a save both put the links as for code compiled afresh (the code itself
+// stays: only the RAM's goes at a load, and all of it if the state maps the cartridge otherwise).
 extern bool mdSavesReplay;
 bool mdStateLoad(const u8* state, size_t size);
 // A copy of the TMSS boot ROM (2 KiB) for games loaded from now on. NULL: none (it reads as all ones).

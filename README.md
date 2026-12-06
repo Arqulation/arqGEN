@@ -11,12 +11,16 @@ checked against ares itself, frame by frame and sample by sample.
 |---|---|
 | Master System, Game Gear | Runs. Pictures and sound match ares on the games checked. |
 | SG-1000 | Runs. Pictures and sound match ares on the cartridge games checked. |
-| Mega Drive | Runs: 68000, Z80, VDP, YM2612, PSG, three- and six-button pads, save RAM, serial EEPROMs, the J-Cart and Realtec boards and the SVP chip. The chip's own 2 KiB ROM isn't included or needed: it only starts the chip, which here starts in the state that ROM is seen to leave. (A copy is used if one is given.) Pictures and sound match ares on the games checked. Not yet: the mouse. |
-| Mega CD | Runs, from CHD images and cue sheets, alone or with a cartridge that uses it (MSU-MD). Pictures and sound match ares on the discs checked. A data track stored as 2048-byte sectors gets its error detection and correction bytes back as the disc has them. MD+ cartridges play their tracks too. Not yet: backup RAM files. |
+| Mega Drive | Runs: 68000, Z80, VDP, YM2612, PSG, three- and six-button pads, the mouse, save RAM, serial EEPROMs, the J-Cart and Realtec boards and the SVP chip. The chip's own 2 KiB ROM isn't included or needed: it only starts the chip, which here starts in the state that ROM is seen to leave. (A copy is used if one is given.) Pictures and sound match ares on the games checked. |
+| Mega CD | Runs, from CHD images and cue sheets, alone or with a cartridge that uses it (MSU-MD). Pictures and sound match ares on the discs checked. A data track stored as 2048-byte sectors gets its error detection and correction bytes back as the disc has them. MD+ cartridges play their tracks too. Backup RAM is kept per game or per BIOS region, and the RAM cartridge can be in the slot. |
 | 32X | Runs: both SH-2s with their cache, timers, DMA and serial link, the frame buffer and the PWM sound. Pictures and sound match ares on the games checked. Not yet: 32X games on CD. |
 
-There is no frontend yet: `genrun` runs a game headless for the checks. A libretro core and the
-Arqulators app come later, with save files and save states.
+The libretro core (`arq_gen_libretro`) plays all of them, with save states (runahead and rewind
+included), cheats, soft patches, memory maps for achievements and disc changes. Its Mode option picks
+how: **Exact** runs as ares does, clock for clock; **Balanced** runs the Mega Drive a line at a time
+with recompilers for the 68000 and the SH-2s; **Fast** is Balanced with the picture and the FM sound
+made on a thread of their own. The Master System, Game Gear and SG-1000 run as Exact in every mode.
+`genrun` runs a game headless for the checks below. The Arqulators app comes later.
 
 ## Building
 

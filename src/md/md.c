@@ -1448,12 +1448,15 @@ static void idleWatch(u32 from) {
 	}
 }
 
-// What isn't saved that the 68000's runs depend on, started afresh: its compiled code and the code memory
-// (where linked blocks run on, idleWatch sees nothing), the page table and the idle loop watched.
-static void replayPoint(void) {
-	mdPagesLost();
-	jit68Afresh();
+// A point play may go on from twice (a state saved that may be loaded again, or loaded): what isn't saved
+// that runs depend on, put the same way at both: the idle loop watched, and the recompilers' links and
+// what decides them (jit68Replay, m32xJitReplay), so the code compiled before changes nothing.
+static void replayPoint(bool loaded) {
 	idle.watching = false;
+	jit68Replay();
+	if (md.mega32X) {
+		m32xJitReplay(loaded);
+	}
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -1476,6 +1479,7 @@ static const a64ins* jit68Block(u32 from) {
 	if (b->address != from || !jit68Current(b)) {
 		jit68Compile(b, from);
 	}
+	b->entered = jit68Replays;
 	return b->code;
 }
 
@@ -2155,10 +2159,7 @@ bool mdSavesReplay = true;
 void mdStateSave(u8* state) {
 	mdRenderFence();  // the canvas drawn
 	if (mdSavesReplay) {
-		replayPoint();  // (what a load starts afresh, started afresh here too: see md.h)
-		if (md.mega32X) {
-			m32xJitFlush();
-		}
+		replayPoint(false);  // (what a load puts afresh, put so here too: see md.h)
 	}
 	struct StateHeader h = {"armGEN", (u32) mdStateSize(), md.mega32X, md.megaCD, cartRamBytes()};
 	memcpy(state, &h, sizeof(h));
@@ -2198,7 +2199,6 @@ void mdStateSave(u8* state) {
 }
 
 bool mdStateLoad(const u8* state, size_t size) {
-	replayPoint();
 	mdRenderFence();  // nothing left drawing on the canvas
 	struct StateHeader h;
 	if (size < sizeof(h)) {
@@ -2258,7 +2258,6 @@ bool mdStateLoad(const u8* state, size_t size) {
 		memcpy(&m32x, at, sizeof(m32x));
 		at += sizeof(m32x);
 		m32x.trace = trace, m32x.pwmSample = pwmSample;
-		m32xJitFlush();
 		m32x.shm.sh.link = &m32x.shs.sh, m32x.shs.sh.link = &m32x.shm.sh;
 		struct Thread* const threads[] = {NULL, &md.cpuThread, &m32x.shm.thread, &m32x.shs.thread};
 		m32x.shm.waiting = threads[*at++ & 3];
@@ -2290,6 +2289,16 @@ bool mdStateLoad(const u8* state, size_t size) {
 	}
 	mdRenderSync();
 	waited = mdSoundDue = md.cpuThread.clock;
+	// The page table made for what the state maps: the cartridge's compiled code kept if that is what it
+	// was (the RAM's goes), else all of it.
+	const u16* before[256];
+	bool made = pagesMade;
+	memcpy(before, readPages, sizeof(before));
+	makePages();
+	if (!made || memcmp(before, readPages, sizeof(before))) {
+		jit68Lost();
+	}
+	replayPoint(true);
 	return true;
 }
 
