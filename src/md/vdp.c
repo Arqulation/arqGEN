@@ -1420,7 +1420,10 @@ static inline void tickEnd(bool wide, bool refresh) {
 
 static void frame(void) {
 	mdRenderFence();
-	if (md.pending) {
+	// (No more than four frames wait to be returned: past that, one that never would be, as when something
+	// keeps the 68000 from finishing a frame, is drawn over instead of kept.)
+	bool keep = md.pending < 4;
+	if (md.pending && keep) {
 		// The frame before hasn't been returned yet: kept aside, since its buffer is drawn on next.
 		if (md.heldAt == md.heldCount) {
 			md.heldAt = md.heldCount = 0;
@@ -1434,7 +1437,7 @@ static void frame(void) {
 	u32* swapped = md.canvas;
 	md.canvas = md.picture;
 	md.picture = swapped;
-	md.pending++;
+	md.pending += keep;
 	// ares's screen clears a picture once it has been shown, so a frame is drawn on a blank one. (Fast
 	// draws over the last picture but one: each row shown is drawn again unless the screen's size changes.)
 	if (arq_genMode == MODE_EXACT) {
@@ -2362,6 +2365,12 @@ void mdVdpReadDataBegin(void) {
 
 bool mdVdpPrefetchFull(void) {
 	mdVdpSync();
+	if (lineEngine()) {
+		// (Balanced and Fast: fetched at once, for the Z80 as for the 68000: mdVdpRead)
+		while (!slotFull(&v.prefetch.slot)) {
+			prefetchRun();
+		}
+	}
 	return slotFull(&v.prefetch.slot);
 }
 
@@ -2386,6 +2395,18 @@ bool mdVdpFifoFull(void) {
 
 void mdVdpWriteDataEnd(u16 data) {
 	mdVdpSync();
+	if (lineEngine()) {
+		// (Balanced and Fast: written at once, for the Z80 as for the 68000: mdVdpWrite)
+		lineWrite(v.command.target, v.command.address, data);
+		v.command.address = (v.command.address + v.command.increment) & 0x1ffff;
+		if (v.command.pending && v.dma.mode == 2) {
+			v.dma.data = data;
+			v.dma.read = 1;
+			v.dma.wait = 0;
+			lineDma();
+		}
+		return;
+	}
 	fifoWrite(v.command.target, v.command.address, data);
 	v.command.address = (v.command.address + v.command.increment) & 0x1ffff;
 }
