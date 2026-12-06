@@ -566,7 +566,17 @@ void mdRenderSync(void);
 void mdRenderStop(void);
 void mdRenderThreads(bool on);
 extern bool mdRenderThreaded;  // a thread is drawing
+// Fast's FM sound made on the drawing thread too, in order with the lines: the main thread runs only the
+// YM2612's timers (all its status shows) and gives the thread its writes and its samples to make. A
+// fence makes md.opn2.chip whole again. (Not while a log is taking the chips' writes: soundWrite.)
+static inline bool mdRenderFm(void) {
+	return mdRenderThreaded && arq_genMode == MODE_FAST && !soundWrite;
+}
+void mdRenderFmSample(void);
+void mdRenderFmWrite(u16 address, u8 data);
+void mdRenderFmPower(void);
 void mdOpn2RunTo(u64 until);
+void mdOpn2Write(u16 address, u8 data);  // a write to the YM2612 at 0-3 (after mdOpn2RunTo)
 void mdApuRunFast(void);
 extern u64 mdSoundDue;
 void mdCatchNow(void);

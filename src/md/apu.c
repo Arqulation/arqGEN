@@ -195,17 +195,7 @@ static u8 eventRead(u16 address) {
 
 static void opn2Write(u16 address, u8 data) {
 	opn2Sync();
-	switch (address & 3) {
-	case 0:
-		ym2612WriteAddress(&md.opn2.chip, data);
-		break;
-	case 2:
-		ym2612WriteAddress(&md.opn2.chip, (u16) (1 << 8 | data));
-		break;
-	default:
-		ym2612WriteData(&md.opn2.chip, data);
-		break;
-	}
+	mdOpn2Write(address, data);
 }
 
 static void eventWrite(u16 address, u8 data) {
@@ -248,6 +238,9 @@ void mdApuWrite(u16 address, u8 data) {
 }
 
 static void opn2Power(void) {
+	if (mdRenderFm()) {
+		mdRenderFmPower();  // (the thread's chip too, in its turn)
+	}
 	ym2612Power(&md.opn2.chip);
 	md.opn2.stepped = false;
 }

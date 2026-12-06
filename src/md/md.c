@@ -48,11 +48,33 @@ void mdOpn2RunTo(u64 until) {
 			}
 		}
 		md.opn2.stepped = false;
+		if (mdRenderFm()) {
+			mdRenderFmSample();  // (first: the thread's chip may start as a copy of this one)
+			ym2612Timers(&md.opn2.chip);
+			continue;
+		}
 		i16 out[2];
 		ym2612Clock(&md.opn2.chip, out);
 		if (md.opn2Sample) {
 			md.opn2Sample(out[0] / 32768.0, out[1] / 32768.0);
 		}
+	}
+}
+
+void mdOpn2Write(u16 address, u8 data) {
+	if (mdRenderFm()) {
+		mdRenderFmWrite(address, data);  // (first, as for a sample)
+	}
+	switch (address & 3) {
+	case 0:
+		ym2612WriteAddress(&md.opn2.chip, data);
+		break;
+	case 2:
+		ym2612WriteAddress(&md.opn2.chip, (u16) (1 << 8 | data));
+		break;
+	default:
+		ym2612WriteData(&md.opn2.chip, data);
+		break;
 	}
 }
 
@@ -1529,6 +1551,9 @@ void mdRunFrame(void) {
 		if (md.psgThread.clock < waited) {
 			mdPsgRunTo(waited);
 		}
+	}
+	if (mdRenderFm()) {
+		mdRenderFence();  // (the FM samples made on the thread in the frame's sound before it's mixed)
 	}
 	// The oldest frame not yet returned.
 	md.shown = md.heldAt < md.heldCount ? md.held[md.heldAt++] : md.picture;

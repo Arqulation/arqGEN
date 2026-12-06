@@ -12,7 +12,7 @@
 // memories as they were when it started. Without the thread, a line is drawn at once from the VDP's own.
 
 enum { RING = 1 << 16, POOL = 1024 };
-enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE };
+enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER };
 
 static u16 vram[32768], vsram[40], cram[64];
 static u64 ring[RING];
@@ -22,6 +22,12 @@ static _Alignas(64) u32 ringHead;  // written by the main thread
 static _Alignas(64) u32 ringTail;  // by the render thread
 static _Alignas(64) u32 headLocal, tailSeen, linesGiven;
 static _Alignas(64) u32 linesDone;
+
+// The thread's YM2612 (a copy of md.opn2.chip from the first FM command after a fence), and the samples the
+// main thread has run its timers for but not yet given.
+static struct Ym2612 fm;
+static bool fmLive;
+static u32 fmOwed;
 
 static pthread_t thread;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -42,6 +48,29 @@ static void* renderThread(void* unused) {
 				vsram[((c >> 16) & 63) % 40] = (u16) c;
 			} else if (kind == CMD_CRAM) {
 				cram[(c >> 16) & 63] = (u16) c;
+			} else if (kind == CMD_FM_RUN) {
+				for (u32 n = (u32) c; n; n--) {
+					i16 out[2];
+					ym2612Clock(&fm, out);
+					if (md.opn2Sample) {
+						md.opn2Sample(out[0] / 32768.0, out[1] / 32768.0);
+					}
+				}
+			} else if (kind == CMD_FM_POWER) {
+				ym2612Power(&fm);
+			} else if (kind == CMD_FM_WRITE) {
+				u8 data = (u8) c;
+				switch (c >> 8 & 3) {
+				case 0:
+					ym2612WriteAddress(&fm, data);
+					break;
+				case 2:
+					ym2612WriteAddress(&fm, (u16) (1 << 8 | data));
+					break;
+				default:
+					ym2612WriteData(&fm, data);
+					break;
+				}
 			} else {
 				mdDrawLine(&pool[(u32) c & (POOL - 1)], vram, vsram, cram);
 				__atomic_store_n(&linesDone, linesDone + 1, __ATOMIC_RELEASE);
@@ -144,10 +173,47 @@ void mdRenderCram(u32 address, u16 data) {
 	push((u64) CMD_CRAM << 56 | (u64) (address & 63) << 16 | data);
 }
 
-// Every line given to the thread drawn.
+static void fmStart(void) {
+	if (!fmLive) {
+		fm = md.opn2.chip;
+		fmLive = true;
+	}
+}
+
+static void fmGive(void) {
+	if (fmOwed) {
+		push((u64) CMD_FM_RUN << 56 | fmOwed);
+		fmOwed = 0;
+	}
+}
+
+void mdRenderFmSample(void) {
+	fmStart();
+	if (++fmOwed == 64) {
+		fmGive();
+	}
+}
+
+void mdRenderFmWrite(u16 address, u8 data) {
+	fmStart();
+	fmGive();
+	push((u64) CMD_FM_WRITE << 56 | (u64) (address & 3) << 8 | data);
+}
+
+void mdRenderFmPower(void) {
+	fmStart();
+	fmGive();
+	push((u64) CMD_FM_POWER << 56);
+}
+
+// Every line given to the thread drawn, and its FM samples made: the chip's state back in md.opn2.chip
+// (whose own timers and volumes stay).
 void mdRenderFence(void) {
 	if (!mdRenderThreaded) {
 		return;
+	}
+	if (fmLive) {
+		fmGive();
 	}
 	publish();
 	while (__atomic_load_n(&ringTail, __ATOMIC_ACQUIRE) != headLocal) {
@@ -155,6 +221,14 @@ void mdRenderFence(void) {
 		sched_yield();
 	}
 	tailSeen = headLocal;
+	if (fmLive) {
+		struct Ym2612* y = &md.opn2.chip;
+		struct Ym2612 kept = *y;
+		*y = fm;
+		y->timerA = kept.timerA, y->timerB = kept.timerB;
+		memcpy(y->gain, kept.gain, sizeof(y->gain));
+		fmLive = false;
+	}
 }
 
 // The thread's memories made the VDP's again (a state loaded, the console powered on).

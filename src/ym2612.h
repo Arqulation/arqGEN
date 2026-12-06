@@ -70,6 +70,8 @@ void ym2612Power(struct Ym2612* y);
 u8 ym2612ReadStatus(const struct Ym2612* y);
 void ym2612WriteAddress(struct Ym2612* y, u16 data);
 void ym2612WriteData(struct Ym2612* y, u8 data);
+// A sample's worth of the timers alone (all the status needs).
+void ym2612Timers(struct Ym2612* y);
 // One sample, left and right.
 void ym2612Clock(struct Ym2612* y, i16 out[2]);
 

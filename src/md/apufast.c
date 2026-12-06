@@ -122,17 +122,7 @@ static void write(u16 address, u8 data) {
 		md.apu.ram[address & 0x1fff] = data;
 	} else if (address <= 0x5fff) {
 		opn2Sync();
-		switch (address & 3) {
-		case 0:
-			ym2612WriteAddress(&md.opn2.chip, data);
-			break;
-		case 2:
-			ym2612WriteAddress(&md.opn2.chip, (u16) (1 << 8 | data));
-			break;
-		default:
-			ym2612WriteData(&md.opn2.chip, data);
-			break;
-		}
+		mdOpn2Write(address, data);
 	} else if (address <= 0x60ff) {
 		md.apu.bank = (u16) ((data & 1) << 8 | md.apu.bank >> 1);
 	}

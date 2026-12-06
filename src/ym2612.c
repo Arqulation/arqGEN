@@ -392,9 +392,7 @@ static inline bool quiet(const struct Ym2612Operator* op) {
 	return !op[0].priorBuffer;
 }
 
-void ym2612Clock(Y, i16 out[2]) {
-	i32 left = 0, right = 0;
-
+static inline void timers(Y) {
 	y->timerA.counter = (y->timerA.counter + 1) & 0x3ff;
 	if (!y->timerA.counter) {
 		y->timerA.line |= y->timerA.irq & y->timerA.enableLatch;
@@ -412,6 +410,15 @@ void ym2612Clock(Y, i16 out[2]) {
 		y->timerB.counter = y->timerB.period;  // the divider isn't reset
 	}
 	y->timerB.enableLatch = y->timerB.enable;
+}
+
+void ym2612Timers(Y) {
+	timers(y);
+}
+
+void ym2612Clock(Y, i16 out[2]) {
+	i32 left = 0, right = 0;
+	timers(y);
 
 	if (++y->envelope.divider == 3) {
 		y->envelope.divider = 0;
