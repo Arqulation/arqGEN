@@ -42,12 +42,14 @@ struct M32xCpu {
 	u32 touches;  // bus accesses a poll can't skip: writes, reads but of comm registers, SDRAM, a still VDP status
 	u32 pollHead, pollLeft, pollTouches;
 	u64 pollClock;
+	u32 pollReads[8], pollReadCount;  // the words a poll read over the bus in its last turn (9: more)
 	struct SH2Registers pollRegs;
 	// Parked: run on ahead in whole turns of a wait, put back to its first turn after anything that could
 	// end it (see park).
 	bool parked;
 	u32 parkPer, parkTurns;
 	u32 parkReg, parkCount;  // the register a countdown counts down by one a turn (16: none), from
+	u32 parkReads[8], parkReadCount;  // what the wait reads over the bus (pollReads), when it is a poll
 	u64 parkClock;
 	i32 parkSh2Sync;
 	struct FRT parkFrt;

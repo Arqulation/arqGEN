@@ -43,6 +43,8 @@ static void busWriteByte(struct M32xCpu* c, u32 address, u32 data);
 static void busWriteWord(struct M32xCpu* c, u32 address, u32 data);
 static void busWriteLong(struct M32xCpu* c, u32 address, u32 data);
 static void wake(struct M32xCpu* c, u64 t);
+static void wakeAt(struct M32xCpu* c, u64 t, u32 address, bool always);
+static unsigned irqPending(const struct M32xCpu* c);
 static bool jitFlush;  // all compiled code dropped before the next block (m32xjit.inc)
 static void wakeBoth(u64 t);
 
@@ -203,7 +205,6 @@ void m32xVblank(bool line) {
 }
 
 void m32xHblank(bool line) {
-	wakeBoth(md.cpuThread.clock);
 	if (m32x.vdp.hblank > line) {
 		m32x.vdp.latch.mode = m32x.vdp.mode;
 		m32x.vdp.latch.lines = m32x.vdp.lines;
@@ -220,6 +221,9 @@ void m32xHblank(bool line) {
 			m32x.shs.hint.active = 1;
 		}
 	}
+	// (a wait ends if it reads the VDP's status, with the blank bit, or the interrupt is taken)
+	wakeAt(&m32x.shm, md.cpuThread.clock, 0x410a, irqPending(&m32x.shm));
+	wakeAt(&m32x.shs, md.cpuThread.clock, 0x410a, irqPending(&m32x.shs));
 }
 
 // The sound: a sample from each queue every "cycle" clocks.
@@ -302,8 +306,10 @@ static int stepTry(struct M32xCpu* c, u32 clocks) {
 		}
 	}
 	if (c->stage == 1) {
+		// (A parked one is done up to its clock, unless a wake puts it back: it waits for the 68000, as in
+		// fastHandover, and handing over to it would come straight back here.)
 		struct M32xCpu* other = c == &m32x.shm ? &m32x.shs : &m32x.shm;
-		if (other->thread.clock < c->thread.clock) {
+		if (other->thread.clock < c->thread.clock && !other->parked) {
 			if (c->nested) {
 				c->waiting = &other->thread;
 				return STEP_TO_OTHER;
@@ -359,7 +365,18 @@ static void stall(struct M32xCpu* c, bool palette) {
 		return;
 	}
 	while (c->stage != 0 || (palette ? paletteEngaged() : m32x.dreq.vram)) {
-		stepNow(c, 1);
+		u32 clocks = 1;
+		if (arq_genMode != MODE_EXACT && c->stage == 0) {
+			// (Balanced and Fast: only the 68000's side ends it, its write or the VDP's line, so on to the
+			// 68000's clock at once, then over to it)
+			if (md.cpuThread.clock > c->thread.clock) {
+				u64 ahead = (md.cpuThread.clock - c->thread.clock) / c->thread.scalar;
+				clocks = ahead > 1 ? (ahead < 0x10000 ? (u32) ahead : 0x10000) : 1;
+			} else {
+				c->cyclesUntilM68kSync = 0;
+			}
+		}
+		stepNow(c, clocks);
 	}
 	c->done = ++c->at;
 }
@@ -674,6 +691,19 @@ static u16 readInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 a
 	if (address > 0x3fff && (address < 0x4020 || address > 0x402f) && (address < 0x06000000 || address > 0x0603ffff)
 	    && (address != 0x410a || m32x.vdp.framebufferWait)) {
 		c->touches++;
+	} else if (arq_genMode != MODE_EXACT && address > 0x3fff && c->pollReadCount < 9) {
+		// (what a poll reads, so that only the other CPU's writes to it end its wait: see wake)
+		u32 word = address >> 1;
+		u32 k = 0;
+		while (k < c->pollReadCount && c->pollReads[k] != word) {
+			k++;
+		}
+		if (k == c->pollReadCount) {
+			if (k < 8) {
+				c->pollReads[k] = word;
+			}
+			c->pollReadCount++;
+		}
 	}
 	if (address <= 0x00003fff) {
 		step(c, 1);
@@ -706,7 +736,7 @@ static void writeInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32
 	struct SH2* S = &c->sh;
 	if (!quietWrite) {
 		c->touches++;
-		wake(c == &m32x.shm ? &m32x.shs : &m32x.shm, c->thread.clock);
+		wakeAt(c == &m32x.shm ? &m32x.shs : &m32x.shm, c->thread.clock, address, false);
 	}
 	if (address >= 0x00004000 && address <= 0x000043ff) {
 		writeInternalIO(c, upper, lower, address, data);
@@ -915,7 +945,7 @@ static inline u32 leanBudget(const struct M32xCpu* c) {
 // turn after. False if no turn fits.
 static u64 pwmNextInterrupt(void);
 
-static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg) {
+static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg, bool poll) {
 	struct SH2* S = &c->sh;
 	// (Only the timers' interrupts end the wait: their counts and flags aren't looked at in it.)
 	u32 limit = timerBudget(c, 1 << 19, S->frt.tier.ovie | S->frt.tier.ociae | S->frt.tier.ocibe);
@@ -944,6 +974,9 @@ static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg) {
 	c->parkPer = per;
 	c->parkTurns = clocks / per;
 	c->parkReg = reg;
+	// (a poll's reads, from its last turn; a countdown or a wait in place reads nothing that matters)
+	c->parkReadCount = poll ? c->pollReadCount : 9;
+	memcpy(c->parkReads, c->pollReads, sizeof(c->parkReads));
 	if (reg < 16) {
 		c->parkCount = S->regs.R[reg];
 		S->regs.R[reg] -= clocks / per;
@@ -979,6 +1012,23 @@ static void wake(struct M32xCpu* c, u64 t) {
 		c->sh.regs.R[c->parkReg] = c->parkCount - (u32) turns;
 	}
 	advance(c, (u32) turns * c->parkPer);
+}
+
+// A change at clock t to a word of the bus (the other CPU's write, the VDP's status): it ends a parked poll
+// only if the poll reads it, or always. (A poll sees SDRAM it has cached as its cache holds it, which the
+// other's write doesn't change.)
+static void wakeAt(struct M32xCpu* c, u64 t, u32 address, bool always) {
+	if (c->parked && !always && c->parkReadCount <= 8) {
+		u32 word = address >> 1;
+		bool read = false;
+		for (u32 k = 0; k < c->parkReadCount; k++) {
+			read |= c->parkReads[k] == word;
+		}
+		if (!read) {
+			return;
+		}
+	}
+	wake(c, t);
 }
 
 static void wakeBoth(u64 t) {
@@ -1145,7 +1195,7 @@ static int leanRun(struct M32xCpu* c) {
 						// (Fast: parked instead, on past the others)
 						advance(c, used);
 						used = 0;
-						if (park(c, per, turns, n)) {
+						if (park(c, per, turns, n, false)) {
 							return STEP_DONE;
 						}
 						budget = leanBudget(c);
@@ -1253,6 +1303,15 @@ static void fastHandover(struct M32xCpu* c) {
 	c->parked = false;  // (it runs on: what it parked over is done)
 }
 
+// Fast: whether nothing between units has work for the CPU, so a block can run or a poll be parked.
+// (As leanResumable, but a DMA channel armed for a request that hasn't come, which moves nothing, doesn't
+// count: the request comes between runs, from the PWM, whose next one ends a run or a wait, or the 68000,
+// which wakes a wait.)
+static bool fastResumable(const struct SH2* S) {
+	return !S->exceptions && shDmacReady(S, 0) != 1 && shDmacReady(S, 1) != 1
+	       && !(S->frt.pendingOutputIRQ | S->dmac.pendingIRQ | S->wdt.pendingIRQ | S->sci.pendingTransmitEmptyIRQ | S->sci.pendingReceiveFullIRQ);
+}
+
 // Fast: a poll of what only another part can change (the comm registers, SDRAM, the cache) reads the same
 // until another part runs. A CPU back at a unit within 16 of it with the same registers, no other bus
 // access or handover in between and nothing to take is in such a loop: it is parked, or hands over now to
@@ -1264,9 +1323,9 @@ static void pollSkip(struct M32xCpu* c) {
 			return;
 		}
 	} else if (c->pollLeft && c->touches + S->accesses == c->pollTouches && !m32x.trace && !memcmp(&S->regs, &c->pollRegs, sizeof(S->regs))
-	           && leanResumable(S) && !irqPending(c)) {
+	           && fastResumable(S) && !irqPending(c)) {
 		u64 per = (c->thread.clock - c->pollClock) / c->thread.scalar;
-		if (!per || per > 256 || !park(c, (u32) per, ~0u, 16)) {
+		if (!per || per > 256 || !park(c, (u32) per, ~0u, 16, true)) {
 			c->cyclesUntilSh2Sync = 0;  // over to the one behind after this unit
 		}
 	}
@@ -1275,6 +1334,7 @@ static void pollSkip(struct M32xCpu* c) {
 	c->pollTouches = c->touches + S->accesses;
 	c->pollClock = c->thread.clock;
 	c->pollRegs = S->regs;
+	c->pollReadCount = 0;
 }
 
 #include "m32xjit.inc"

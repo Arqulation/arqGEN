@@ -145,7 +145,8 @@ static void m32xDataCodeWritten(struct SH2* S, u32 index) {
 		struct JitBlock* b = jitDataBlocks[w][n];
 		u32 first, last;
 		jitDataLines(b, &first, &last);
-		if (index >= first && index <= last) {
+		// (its code changed: data beside it in its lines is written far more often)
+		if (index >= first && index <= last && memcmp(b->source, jitCopy[w][b - jitTable[w]], b->bytes)) {
 			jitUnlink(b);
 			continue;
 		}
@@ -1057,17 +1058,9 @@ static bool jitLinkable(const struct JitBlock* b) {
 	return b->kind == JIT_NATIVE && !b->wait && (!b->bytes || b->address >> 29 == SH2_AREA_DATA);
 }
 
-// Whether nothing between units has work for the CPU, so a block can run.
-// (As leanResumable, but a DMA channel armed for a request that hasn't come, which moves nothing, doesn't
-// stop blocks: the request comes between runs, from the PWM or the 68000, and is seen then.)
-static bool jitResumable(const struct SH2* S) {
-	return !S->exceptions && shDmacReady(S, 0) != 1 && shDmacReady(S, 1) != 1
-	       && !(S->frt.pendingOutputIRQ | S->dmac.pendingIRQ | S->wdt.pendingIRQ | S->sci.pendingTransmitEmptyIRQ | S->sci.pendingReceiveFullIRQ);
-}
-
 static bool jitReady(struct M32xCpu* c) {
 	struct SH2* S = &c->sh;
-	return !c->nested && !c->stage && m32x.io.adapterReset && S->regs.PPM == SH2_BRANCH_STEP && !S->exceptions && jitResumable(S)
+	return !c->nested && !c->stage && m32x.io.adapterReset && S->regs.PPM == SH2_BRANCH_STEP && !S->exceptions && fastResumable(S)
 	       && (S->regs.ID || !irqPending(c));
 }
 
@@ -1115,19 +1108,19 @@ static bool fastUnits(struct M32xCpu* c) {
 					break;
 				}
 			}
-			if (pwm != ~0ull && pwm > c->thread.clock) {
-				u64 until = (pwm - c->thread.clock) / c->thread.scalar + 1;
-				budget = until < budget ? (u32) until : budget;
-			}
-			budget += !budget;
-			gap = gap > c->thread.scalar ? gap : c->thread.scalar;  // (one block at least)
-			// (the gap in clocks: a multiply by the scalar's reciprocal, not a division each time; it may come
-			// out one short, which only ends a run a clock early)
+			// (clocks from the thread's units by a multiply by the scalar's reciprocal, not a division each
+			// time; it may come out one short, which only ends a run a clock early)
 			static u64 scalar, reciprocal;
 			if (scalar != c->thread.scalar) {
 				scalar = c->thread.scalar;
 				reciprocal = ~0ull / scalar;
 			}
+			if (pwm != ~0ull && pwm > c->thread.clock) {
+				u64 until = (u64) (((unsigned __int128) (pwm - c->thread.clock) * reciprocal) >> 64) + 1;
+				budget = until < budget ? (u32) until : budget;
+			}
+			budget += !budget;
+			gap = gap > c->thread.scalar ? gap : c->thread.scalar;  // (one block at least)
 			room = (u64) (((unsigned __int128) gap * reciprocal) >> 64);
 			seen = touched;
 		}
@@ -1167,7 +1160,7 @@ static bool fastUnits(struct M32xCpu* c) {
 				advance(c, pending);
 				pending = 0;
 			}
-			if (turns && turns <= (b->wait == 1 ? ~1u : ~0u) && park(c, b->waitPer, turns, b->wait == 16 ? 16 : b->waitReg)) {
+			if (turns && turns <= (b->wait == 1 ? ~1u : ~0u) && park(c, b->waitPer, turns, b->wait == 16 ? 16 : b->waitReg, false)) {
 				ran = true;
 				break;
 			}
