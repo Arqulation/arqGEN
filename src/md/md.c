@@ -1123,6 +1123,8 @@ static inline void sync32x(u32 address) {
 	}
 }
 
+static void mdBankSwitched(void);
+
 u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	catchUpFor(address);
 	sync32x(address);
@@ -1150,8 +1152,10 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 			mdBusRefreshEnd(address);
 		}
 		mdBusAccessWrite(upper, lower, address, data);
-		if (adapter != m32x.io.adapterEnable || rv != m32x.dreq.vram || bank != m32x.io.romBank) {
+		if (adapter != m32x.io.adapterEnable || rv != m32x.dreq.vram) {
 			mdPagesLost();
+		} else if (bank != m32x.io.romBank) {
+			mdBankSwitched();
 		}
 		return;
 	}
@@ -1257,6 +1261,7 @@ static void makePages(void) {
 
 // The table emptied, to be made again at the next read the long way.
 static void jit68Lost(void);
+static void jit68BankSwitched(void);
 
 void mdPagesLost(void) {
 	memset(readPages, 0, sizeof(readPages));
@@ -1264,6 +1269,13 @@ void mdPagesLost(void) {
 	jit68Lost();
 }
 
+// The 32X's ROM bank switched: only its pages made again, and only the code from them gone.
+static void mdBankSwitched(void) {
+	if (pagesMade) {
+		makePages();
+	}
+	jit68BankSwitched();
+}
 
 
 // Balanced and Fast: the 68000's writes, and its reads past its RAM and a plain cartridge, counted for the

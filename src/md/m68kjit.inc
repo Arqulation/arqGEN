@@ -47,6 +47,10 @@ struct Jit68Block {
 	bool ram;
 	u8 firstPage, lastPage;
 	u32 pageWrites;
+	// From the 32X's ROM bank ($900000-$9fffff): the bank it was compiled from (the ROM doesn't change, so
+	// it is current whenever that bank is switched in again).
+	bool banked;
+	u32 bank;
 };
 
 struct Jit68Link {
@@ -97,6 +101,11 @@ static bool jit68Any(const struct Jit68Block* b, u32 arg) {
 	return true;
 }
 
+static bool jit68Banked(const struct Jit68Block* b, u32 arg) {
+	(void) arg;
+	return b->banked;
+}
+
 static bool jit68OnPage(const struct Jit68Block* b, u32 page) {
 	return b->ram && page >= b->firstPage && page <= b->lastPage;
 }
@@ -126,10 +135,18 @@ static void jit68Lost(void) {
 	}
 }
 
+// The 32X's ROM bank switched (a 68000 write, the page table made again): the links into blocks from it
+// go, and the blocks wait for their bank; the rest stay. (Games switch it many times a frame, some running
+// code from it.) The block running leaves after the instruction, as for a write to code.
+static void jit68BankSwitched(void) {
+	jit68Stop = 1;
+	jit68Unlink(jit68Banked, 0);
+}
+
 // Whether a block is still the code where it was compiled from.
 static bool jit68Current(const struct Jit68Block* b) {
 	if (!b->ram) {
-		return b->generation == jit68Rom;
+		return b->generation == jit68Rom && (!b->banked || b->bank == m32x.io.romBank);
 	}
 	u32 sum = 0;
 	for (u32 page = b->firstPage; page <= b->lastPage; page++) {
@@ -187,6 +204,7 @@ struct Jit68Ctx {
 	u32 start;      // the block's first instruction
 	bool ram;       // code from RAM, on these pages
 	u8 firstPage, lastPage;
+	bool banked;    // code from the 32X's ROM bank
 	bool fail;      // a word of code that can't be read
 	bool accessed;  // the instruction reached memory (and may have reached past it)
 };
@@ -199,6 +217,7 @@ static u16 jit68Word(struct Jit68Ctx* x) {
 		x->fail = true;
 		return 0;
 	}
+	x->banked |= md.mega32X && address >= 0x900000 && address <= 0x9fffff;
 	if (address >= 0xe00000) {
 		u8 at = address >> 8 & 0xff;
 		x->firstPage = x->ram && x->firstPage < at ? x->firstPage : at;
@@ -871,6 +890,7 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 	b->code = NULL;
 	b->count = 0;
 	b->ram = false;
+	b->banked = false;
 	if (!jit68Code) {
 		jit68Code = a64_code_alloc(JIT68_CODE);
 		if (!jit68Code) {
@@ -936,6 +956,8 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 	b->count = (u8) count;
 	b->ram = x.ram;
 	b->firstPage = x.firstPage, b->lastPage = x.lastPage;
+	b->banked = x.banked;
+	b->bank = m32x.io.romBank;
 	b->pageWrites = 0;
 	for (u32 page = x.firstPage; x.ram && page <= x.lastPage; page++) {
 		b->pageWrites += jit68PageWrites[page];
@@ -969,6 +991,9 @@ static void jit68Lost(void) {
 }
 
 static void jit68Afresh(void) {
+}
+
+static void jit68BankSwitched(void) {
 }
 
 #endif
