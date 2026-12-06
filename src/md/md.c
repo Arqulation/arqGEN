@@ -82,6 +82,21 @@ void mdOpn2Write(u16 address, u8 data) {
 // on to the next nibble (10 us after the game's clock) and answers it (14 us).
 static void padRun(int n) {
 	struct MdPort* port = &md.ports[n];
+	if (port->device != MD_PAD_MOUSE) {
+		// (the pad's microseconds all at once: only its timer counts down)
+		struct Thread* t = &md.padThread[n];
+		u64 steps = (md.cpuThread.clock - t->clock) / t->scalar + 1;
+		if (port->timeout) {
+			if (steps >= port->timeout) {
+				port->timeout = 0;
+				port->counter = 0;
+			} else {
+				port->timeout -= (u32) steps;
+			}
+		}
+		t->clock += steps * t->scalar;
+		return;
+	}
 	do {
 		if (port->device == MD_PAD_MOUSE) {
 			if (port->timeout) {

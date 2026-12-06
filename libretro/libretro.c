@@ -355,6 +355,26 @@ static void psgMono(double sample) {
 	streamAdd(STREAM_PSG, sample, sample);
 }
 
+static void psgRepeat(double sample, u32 count) {
+	struct Stream* s = &streams[STREAM_PSG];
+	if (s->count + count > s->capacity) {
+		size_t capacity = s->capacity ? s->capacity : 8192;
+		while (capacity < s->count + count) {
+			capacity *= 2;
+		}
+		float* grown = realloc(s->samples, capacity * 2 * sizeof(float));
+		if (!grown) {
+			return;
+		}
+		s->samples = grown, s->capacity = capacity;
+	}
+	float* to = s->samples + s->count * 2;
+	for (u32 n = 0; n < count * 2; ++n) {
+		to[n] = (float) sample;
+	}
+	s->count += count;
+}
+
 static void psgStereo(double left, double right) {
 	streamAdd(STREAM_PSG, left, right);
 }
@@ -1792,6 +1812,7 @@ static bool loadMd(void) {
 	mdSetSvpRom(svp && size >= 2048 ? svp : NULL);
 	free(svp);
 	md.psgSample = psgMono;
+	mdPsgRepeat = psgRepeat;
 	md.opn2Sample = fmStereo;
 	md.megasdSample = mdplusStereo;
 	const char* name = strrchr(gamePath, '/') ? strrchr(gamePath, '/') + 1 : gamePath;

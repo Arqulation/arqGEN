@@ -2757,6 +2757,8 @@ static void psgSilentRun(struct Sn76489* chip, u32 run) {
 	}
 }
 
+void (*mdPsgRepeat)(double sample, u32 count);
+
 void mdPsgRunTo(u64 until) {
 	do {
 		u8 channels[4];
@@ -2776,7 +2778,9 @@ void mdPsgRunTo(u64 until) {
 			for (int n = 0; n < 4; ++n) {
 				output += sn76489Level(chip, v.psg.volume, channels, n);
 			}
-			if (md.psgSample) {
+			if (md.psgSample && mdPsgRepeat) {
+				mdPsgRepeat(output / 4.0 * 0.625, run);
+			} else if (md.psgSample) {
 				for (u32 n = 0; n < run; ++n) {
 					md.psgSample(output / 4.0 * 0.625);
 				}
