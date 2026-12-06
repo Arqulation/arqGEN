@@ -1,0 +1,4 @@
+#!/bin/bash
+# capped command...: runs a command in a systemd scope of its own, held to CAP (default 3G) of memory with no
+# swap, and to a little more address space, so one that runs away is killed alone, not whatever started it.
+exec systemd-run --user --scope --quiet -p MemoryMax=${CAP:-3G} -p MemorySwapMax=0 bash -c 'ulimit -v 4000000; exec "$@"' capped "$@"

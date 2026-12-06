@@ -4,7 +4,7 @@
 # out/result.tsv: system, game, both cores' seconds, arqGEN's speed against the reference's, the picture's
 # match (framecmp) and the sound's pitch, loudness and likeness (pitch). JOBS games at once, FRAMES frames.
 # RETRORUN, ARQ, GPGX, PICO and BIOS name the runner, the cores and the BIOS folder; build framecmp and
-# pitch first (cc -O2 -o framecmp framecmp.c -lm, and the same for pitch).
+# pitch first (cc -O2 -o framecmp framecmp.c -lm, and the same for pitch). Each run is capped (capped).
 here=$(cd "$(dirname "$0")" && pwd); export here out=$2 frames=${FRAMES:-1800}; mkdir -p "$out"
 export retrorun=${RETRORUN:?} arq=${ARQ:?} gpgx=${GPGX:?} pico=${PICO:?} bios=${BIOS:?}
 one() {
@@ -18,9 +18,9 @@ one() {
 	ref=$gpgx; [ "$system" = 32x ] && ref=$pico
 	if [ -z "$game" ]; then printf '%s\t%s\tNO GAME\n' "$system" "$(basename "$path")"; rm -r "$w"; return; fi
 	t0=$(date +%s.%N)
-	timeout 600 "$retrorun" "$ref" "$game" $frames --system "$bios" --input "$here/input.txt" --ppm-every 30 "$w/r" --wav "$w/r.wav" > "$w/r.out" 2>/dev/null
+	"$here/capped" timeout 600 "$retrorun" "$ref" "$game" $frames --system "$bios" --input "$here/input.txt" --ppm-every 30 "$w/r" --wav "$w/r.wav" > "$w/r.out" 2>/dev/null
 	t1=$(date +%s.%N)
-	timeout 600 "$retrorun" "$arq" "$game" $frames --system "$bios" --input "$here/input.txt" --ppm-every 30 "$w/a" --wav "$w/a.wav" > "$w/a.out" 2>/dev/null
+	"$here/capped" timeout 600 "$retrorun" "$arq" "$game" $frames --system "$bios" --input "$here/input.txt" --ppm-every 30 "$w/a" --wav "$w/a.wav" > "$w/a.out" 2>/dev/null
 	t2=$(date +%s.%N)
 	local ra rr fa fr notes= video audio
 	read -r _ fr _ rr _ < <(grep -o '[0-9x]* [0-9.]* fps [0-9]* Hz' "$w/r.out")

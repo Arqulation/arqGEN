@@ -195,8 +195,15 @@ static void catchUp(void) {
 u64 mdSoundDue;
 static u64 waited;  // the 68000's clock at its last wait
 
+// Set by an access past RAM and a plain cartridge, and when the rest of the console catches up: compiled
+// code leaves after the instruction (an event or an interrupt may be due). And the clocks the recompiler's
+// linked blocks may still run on for before the next event (m68kjit.inc), less what is paid meanwhile.
+static u8 jit68Stop;
+static u32 jit68Limit;
+
 static NOINLINE void cpuCatchUp(u64 before) {
 	mdSoundDue = before;
+	jit68Stop = 1;
 	catchUp();
 }
 
@@ -225,6 +232,7 @@ static inline void cpuPay(void) {
 	if (owed) {
 		u32 clocks = owed;
 		owed = 0;
+		jit68Limit = jit68Limit > clocks ? jit68Limit - clocks : 0;  // (owed counts from 0 again)
 		cpuWait(clocks);
 	}
 }
@@ -1216,9 +1224,6 @@ void mdPagesLost(void) {
 // Balanced and Fast: the 68000's writes, and its reads past its RAM and a plain cartridge, counted for the
 // idle loops (idleWatch).
 static u32 idleWrites, idleReads;
-// Set by an access past RAM and a plain cartridge: compiled code leaves after the instruction (an event or
-// an interrupt may be due).
-static u8 jit68Stop;
 
 static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
 	cpuPay();

@@ -60,7 +60,6 @@ static u32 jit68LinkCount;
 static a64ins *jit68Code, *jit68Next, *jit68End;
 static u32 jit68Rom = 1;
 static u32 jit68PageWrites[256];
-static u32 jit68Limit;         // linked blocks run on while owed is below it (the clocks to the next event)
 static a64ins* jit68LinkSite;  // an exit not linked yet, taken: the run loop links it to jit68LinkTo
 static u32 jit68LinkTo;
 bool m68kJitOn = true;
