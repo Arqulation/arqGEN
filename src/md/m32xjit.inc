@@ -118,22 +118,39 @@ enum { JIT_PAGE_BLOCKS = 64 };  // (a 256-byte page holds about twenty blocks of
 static struct JitBlock* jitPageBlocks[1024][JIT_PAGE_BLOCKS];
 static u8 jitPageCount[1024];
 
+// The 16-byte parts of an SDRAM page a block's code is in (m32xSdramCode).
+static u16 jitPageParts(const struct JitBlock* b, u32 page) {
+	u32 from = (u32) ((const u8*) b->source - (const u8*) m32x.sdram), to = from + b->sdramBytes;
+	u32 base = page << 8;
+	if (page < (from >> 8)) {
+		base += 0x40000;  // (a block over SDRAM's end goes round to its start)
+	}
+	u16 parts = 0;
+	for (u32 n = 0; n < 16; n++) {
+		u32 at = base + 16 * n;
+		parts |= (u16) ((at + 16 > from && at < to) << n);
+	}
+	return parts;
+}
+
 // A write to SDRAM where blocks linked to have code: those its word falls in are unlinked; the others on
 // the page (data is often kept beside code) stay linked.
 void m32xSdramCodeWritten(u32 address) {
 	u32 page = address >> 8 & 1023, at = address & 0x3fffe;
 	u8 kept = 0;
+	u16 parts = 0;
 	for (u8 n = 0; n < jitPageCount[page]; n++) {
 		struct JitBlock* b = jitPageBlocks[page][n];
 		u32 from = (u32) ((const u8*) b->source - (const u8*) m32x.sdram);
-		if (b->sdramPage == 0xffff || (at >= from && at < from + b->sdramBytes)) {
+		if (b->sdramPage == 0xffff || (at >= from && at < from + b->sdramBytes) || (at + 0x40000 >= from && at + 0x40000 < from + b->sdramBytes)) {
 			jitUnlink(b);
 		} else {
 			jitPageBlocks[page][kept++] = b;
+			parts |= jitPageParts(b, page);
 		}
 	}
 	jitPageCount[page] = kept;
-	m32xSdramCode[page] = kept != 0;
+	m32xSdramCode[page] = parts;
 }
 
 // The blocks in the cache's data array (code a CPU keeps there as RAM) linked to, by CPU: unlinked when a
@@ -213,7 +230,7 @@ static bool jitPageNote(struct JitBlock* b) {
 		if (!listed) {
 			jitPageBlocks[pages[k]][jitPageCount[pages[k]]++] = b;
 		}
-		m32xSdramCode[pages[k]] = 1;
+		m32xSdramCode[pages[k]] |= jitPageParts(b, pages[k]);
 	}
 	return true;
 }

@@ -702,12 +702,12 @@ static inline __attribute__((always_inline)) void writeFramebuffer(unsigned uppe
 }
 
 u32 m32xSdramWrites[1024];
-u8 m32xSdramCode[1024];
+u16 m32xSdramCode[1024];
 
 static inline __attribute__((always_inline)) void writeSdram(unsigned upper, unsigned lower, u32 address, u16 data) {
 	u16* word = &m32x.sdram[address >> 1 & 0x1ffff];
 	m32xSdramWrites[address >> 8 & 1023]++;
-	if (m32xSdramCode[address >> 8 & 1023]) {
+	if (m32xSdramCode[address >> 8 & 1023] >> (address >> 4 & 15) & 1) {
 		m32xSdramCodeWritten(address);
 	}
 	if (upper) {

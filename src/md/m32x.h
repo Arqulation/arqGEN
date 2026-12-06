@@ -139,7 +139,7 @@ void m32xHblank(bool line);
 // The writes to each 256 bytes of SDRAM so far (wrapping): compiled code from there is checked by them.
 extern u32 m32xSdramWrites[1024];
 // The pages with blocks linked to (m32xjit.inc), and the call that unlinks them when one is written.
-extern u8 m32xSdramCode[1024];
+extern u16 m32xSdramCode[1024];  // by SDRAM page: its 16-byte parts with code linked to (bit n: part n)
 void m32xSdramCodeWritten(u32 address);
 void m32xScanline(u32* pixels, u32 y, int dots);  // dots: a pixel's on the canvas (1: a compact row)
 // The same in two halves: the line's pixels as they are now (false if it has none), then put over the
