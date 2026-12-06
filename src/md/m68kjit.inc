@@ -106,8 +106,10 @@ static bool jit68Is(const struct Jit68Block* b, u32 index) {
 	return b == &jit68Table[index];
 }
 
-// A RAM page with compiled code written (md.c's cpuWrite): its blocks go, and the links into them.
+// A RAM page with compiled code written (md.c's cpuWrite): its blocks go, and the links into them. The
+// block running leaves after the instruction too: it may be the code it wrote over.
 static void jit68RamWritten(u32 page) {
+	jit68Stop = 1;
 	jit68RamCode[page] = 0;
 	jit68PageWrites[page]++;
 	jit68Unlink(jit68OnPage, page);
