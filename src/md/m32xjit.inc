@@ -126,6 +126,59 @@ void m32xSdramCodeWritten(u32 address) {
 	m32xSdramCode[page] = kept != 0;
 }
 
+// The blocks in the cache's data array (code a CPU keeps there as RAM) linked to, by CPU: unlinked when a
+// line of theirs changes (SH2_LINE_CHANGED: a fill or a write).
+enum { JIT_DATA_BLOCKS = 64 };
+static struct JitBlock* jitDataBlocks[2][JIT_DATA_BLOCKS];
+static u8 jitDataCount[2];
+
+static void jitDataLines(const struct JitBlock* b, u32* first, u32* last) {
+	*first = b->address >> 4 & 255;
+	*last = (b->address + b->bytes - 1) >> 4 & 255;
+}
+
+static void m32xDataCodeWritten(struct SH2* S, u32 index) {
+	unsigned w = CPU(S) == &m32x.shs;
+	u8 kept = 0;
+	memset(m32xDataCode[w], 0, sizeof(m32xDataCode[w]));
+	for (u8 n = 0; n < jitDataCount[w]; n++) {
+		struct JitBlock* b = jitDataBlocks[w][n];
+		u32 first, last;
+		jitDataLines(b, &first, &last);
+		if (index >= first && index <= last) {
+			jitUnlink(b);
+			continue;
+		}
+		jitDataBlocks[w][kept++] = b;
+		for (u32 line = first; line <= last; line++) {
+			m32xDataCode[w][line] = 1;
+		}
+	}
+	jitDataCount[w] = kept;
+}
+
+// A link to a data-array block noted; false if there is no room.
+static bool jitDataNote(unsigned w, struct JitBlock* b) {
+	if (!b->bytes) {
+		return true;
+	}
+	for (u8 n = 0; n < jitDataCount[w]; n++) {
+		if (jitDataBlocks[w][n] == b) {
+			return true;
+		}
+	}
+	if (jitDataCount[w] >= JIT_DATA_BLOCKS) {
+		return false;
+	}
+	jitDataBlocks[w][jitDataCount[w]++] = b;
+	u32 first, last;
+	jitDataLines(b, &first, &last);
+	for (u32 line = first; line <= last; line++) {
+		m32xDataCode[w][line] = 1;
+	}
+	return true;
+}
+
 // A link to an SDRAM block noted on its pages; false if a page has no room.
 static bool jitPageNote(struct JitBlock* b) {
 	if (b->sdramPage == 0xffff) {
@@ -159,6 +212,8 @@ static u32 jitResets;
 
 static void jitReset(void) {
 	jitResets++;
+	memset(jitDataCount, 0, sizeof(jitDataCount));
+	memset(m32xDataCode, 0, sizeof(m32xDataCode));
 	memset(jitTable, 0, sizeof(jitTable));
 	memset(jitPageCount, 0, sizeof(jitPageCount));
 	memset(m32xSdramCode, 0, sizeof(m32xSdramCode));
@@ -959,7 +1014,7 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 // SDRAM, its pages note it: jitPageNote), and not a wait the run loop parks. (A loop goes round in compiled
 // code while the budget lasts; the run loop looks for a poll in it when it enters it.)
 static bool jitLinkable(const struct JitBlock* b) {
-	return b->kind == JIT_NATIVE && !b->wait && !b->bytes;
+	return b->kind == JIT_NATIVE && !b->wait && (!b->bytes || b->address >> 29 == SH2_AREA_DATA);
 }
 
 // Whether nothing between units has work for the CPU, so a block can run.
@@ -1003,6 +1058,20 @@ static bool fastUnits(struct M32xCpu* c) {
 			gap = md.cpuThread.clock > c->thread.clock ? md.cpuThread.clock - c->thread.clock : 0;
 			u32 sync = c->cyclesUntilSh2Sync > 1 ? (u32) c->cyclesUntilSh2Sync - 1 : 0;
 			budget = timerBudget(c, sync, S->frt.tier.ovie | S->frt.tier.ociae | S->frt.tier.ocibe);
+			// (and short of the PWM's next interrupt, which asks the SH-2s for samples: the PWM is brought up
+			// to this CPU once it is there, and the interrupt is taken between units, not a sync later)
+			u64 pwm = pwmNextInterrupt();
+			if (pwm != ~0ull && pwm <= c->thread.clock && m32x.pwm.thread.clock <= c->thread.clock) {
+				pwmRunTo(c->thread.clock);
+				pwm = pwmNextInterrupt();
+				if (!jitReady(c)) {
+					break;
+				}
+			}
+			if (pwm != ~0ull && pwm > c->thread.clock) {
+				u64 until = (pwm - c->thread.clock) / c->thread.scalar + 1;
+				budget = until < budget ? (u32) until : budget;
+			}
 			budget += !budget;
 			gap = gap > c->thread.scalar ? gap : c->thread.scalar;  // (one block at least)
 			// (the gap in clocks: a multiply by the scalar's reciprocal, not a division each time; it may come
@@ -1068,7 +1137,8 @@ static bool fastUnits(struct M32xCpu* c) {
 				break;
 			}
 		}
-		if (linkFrom && linkResets == jitResets && linkTo == address && jitLinkable(b) && b->incomingCount < JIT_INCOMING && jitPageNote(b)) {
+		if (linkFrom && linkResets == jitResets && linkTo == address && jitLinkable(b) && b->incomingCount < JIT_INCOMING && jitPageNote(b) &&
+		    jitDataNote(c == &m32x.shs, b)) {
 			a64_link(linkFrom, b->code);
 			b->incoming[b->incomingCount++] = linkFrom;
 		}
@@ -1101,6 +1171,10 @@ static bool fastUnits(struct M32xCpu* c) {
 
 void m32xSdramCodeWritten(u32 address) {
 	m32xSdramCode[address >> 8 & 1023] = 0;
+}
+
+static void m32xDataCodeWritten(struct SH2* S, u32 index) {
+	(void) S, (void) index;
 }
 
 bool m32xJitOn;

@@ -146,6 +146,9 @@ static bool pagesMade;
 static u32 owed;
 
 // The parts behind the 68000 catch up with it, in ares's order.
+#ifndef SYNC32X
+#define SYNC32X 1024
+#endif
 static void catchUp(void) {
 	if (md.apuThread.clock < md.cpuThread.clock) {
 		if (arq_genMode != MODE_EXACT && !md.apu.running && !md.bus.acquired) {
@@ -162,12 +165,15 @@ static void catchUp(void) {
 	}
 	md.vdpDue = md.cpuThread.clock;
 	if (md.vdpThread.clock < md.cpuThread.clock && md.cpuThread.clock > md.vdpHorizon) {
+		if (md.mega32X && arq_genMode != MODE_EXACT) {
+			m32xSync();  // (Balanced and Fast: the SH-2s up to the VDP's event, before its interrupts reach them)
+		}
 		md.vdpUntil = md.cpuThread.clock;
 		mdVdpRun();
 	}
 	if (md.cpu.cyclesUntilFullSync <= 0) {
 		// (Fast syncs the 32X's SH-2s more coarsely, and before the 68000 reaches the 32X: mdBusRead.)
-		md.cpu.cyclesUntilFullSync = arq_genMode != MODE_EXACT && md.mega32X ? 128 : md.cpu.minCyclesBetweenSyncs;
+		md.cpu.cyclesUntilFullSync = arq_genMode != MODE_EXACT && md.mega32X ? SYNC32X : md.cpu.minCyclesBetweenSyncs;
 		for (int n = 0; n < 2; ++n) {
 			if ((md.ports[n].device == MD_PAD_FIGHTING || md.ports[n].device == MD_PAD_MOUSE) && md.padThread[n].clock < md.cpuThread.clock) {
 				padRun(n);
@@ -185,7 +191,7 @@ static void catchUp(void) {
 	}
 	// Balanced: nothing else is seen by the 68000 before the VDP's next line event but through the bus, and
 // the Z80 (cpuWait).
-	catchAt = arq_genMode != MODE_EXACT && !md.mega32X && md.cart.board != MD_BOARD_SVP ? md.vdpHorizon : 0;
+	catchAt = arq_genMode != MODE_EXACT && md.cart.board != MD_BOARD_SVP ? md.vdpHorizon : 0;
 }
 
 // The 68000's clock moved on, and the parts behind it catch up.

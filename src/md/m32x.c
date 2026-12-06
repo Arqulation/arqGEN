@@ -63,6 +63,15 @@ static void wakeBoth(u64 t);
 #define SH2_BUS_WRITE_BYTE(S, address, data) busWriteByte(CPU(S), address, data)
 #define SH2_BUS_WRITE_WORD(S, address, data) busWriteWord(CPU(S), address, data)
 #define SH2_BUS_WRITE_LONG(S, address, data) busWriteLong(CPU(S), address, data)
+// A cache line changed that holds code blocks are linked to (m32xjit.inc): they are unlinked.
+static u8 m32xDataCode[2][256];
+static void m32xDataCodeWritten(struct SH2* S, u32 index);
+#define SH2_LINE_CHANGED(S, index) \
+	do { \
+		if (m32xDataCode[CPU(S) == &m32x.shs][(index)]) { \
+			m32xDataCodeWritten((S), (index)); \
+		} \
+	} while (0)
 #include "../sh2.inc"
 
 #define SET(data, lo, hi, value) ((data) = (u16) (((data) & ~(((1u << ((hi) - (lo) + 1)) - 1) << (lo))) | ((u32) (value) & ((1u << ((hi) - (lo) + 1)) - 1)) << (lo)))
@@ -221,7 +230,14 @@ static double dcRemoval(double* filter, double in) {
 	return filter[0];
 }
 
+static void pwmRunTo(u64 until);
+
 static void pwmRun(void) {
+	pwmRunTo(md.cpuThread.clock);
+}
+
+// The PWM up to a clock (past it by part of a cycle at most).
+static void pwmRunTo(u64 until) {
 	do {
 		u32 clocks = (m32x.pwm.cycle - 1u) & 0xfff;
 		if (clocks == 0) {
@@ -256,7 +272,7 @@ static void pwmRun(void) {
 			m32x.pwmSample(left, right);
 		}
 		m32x.pwm.thread.clock += m32x.pwm.thread.scalar * clocks;
-	} while (!(md.cpuThread.clock < m32x.pwm.thread.clock));
+	} while (!(until < m32x.pwm.thread.clock));
 }
 
 // An SH-2's clock moves on, and it hands over to the other one or to the 68000 if they are behind and it
@@ -281,7 +297,7 @@ static int stepTry(struct M32xCpu* c, u32 clocks) {
 		advance(c, clocks);
 		c->stage = 2;
 		if (c->cyclesUntilSh2Sync <= 0) {
-			c->cyclesUntilSh2Sync = arq_genMode != MODE_EXACT ? 64 : 10;  // (Fast: coarser, as in md.c)
+			c->cyclesUntilSh2Sync = arq_genMode != MODE_EXACT ? 1024 : 10;  // (Balanced and Fast: coarser, as in md.c)
 			c->stage = 1;
 		}
 	}
@@ -868,10 +884,29 @@ static inline u32 leanBudget(const struct M32xCpu* c) {
 // timers' events and about a frame at most, then over to the part behind. Anything that could end the wait
 // (wake: the other one's writes, the 68000's to the 32X, an interrupt asked for) puts it back to its first
 // turn after. False if no turn fits.
+static u64 pwmNextInterrupt(void);
+
 static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg) {
 	struct SH2* S = &c->sh;
 	// (Only the timers' interrupts end the wait: their counts and flags aren't looked at in it.)
-	u32 fit = timerBudget(c, 1 << 19, S->frt.tier.ovie | S->frt.tier.ociae | S->frt.tier.ocibe) / per;
+	u32 limit = timerBudget(c, 1 << 19, S->frt.tier.ovie | S->frt.tier.ociae | S->frt.tier.ocibe);
+	if (arq_genMode != MODE_EXACT) {
+		// (Balanced and Fast bring the PWM up only now and then: it is brought up to this CPU when its next
+		// interrupt is due, which then ends the wait, and else the wait goes no further than that interrupt)
+		u64 pwm = pwmNextInterrupt();
+		if (pwm != ~0ull && pwm <= c->thread.clock && m32x.pwm.thread.clock <= c->thread.clock) {
+			pwmRunTo(c->thread.clock);
+			if (irqPending(c)) {
+				return false;
+			}
+			pwm = pwmNextInterrupt();
+		}
+		if (pwm != ~0ull && pwm > c->thread.clock) {
+			u64 until = (pwm - c->thread.clock) / c->thread.scalar + 1;
+			limit = until < limit ? (u32) until : limit;
+		}
+	}
+	u32 fit = limit / per;
 	u32 clocks = (turns < fit ? turns : fit) * per;
 	if (!clocks) {
 		return false;
@@ -1177,7 +1212,7 @@ static void fastHandover(struct M32xCpu* c) {
 		YIELD_JUMP(c->yield);
 	}
 	if (c->cyclesUntilSh2Sync <= 0) {
-		c->cyclesUntilSh2Sync = 64;
+		c->cyclesUntilSh2Sync = 1024;
 		struct M32xCpu* other = c == &m32x.shm ? &m32x.shs : &m32x.shm;
 		if (other->thread.clock < c->thread.clock && !other->parked) {  // (a parked one waits for the 68000)
 			c->waiting = &other->thread;
@@ -1284,7 +1319,18 @@ static void resume(struct M32xCpu* volatile c) {
 	}
 }
 
-void m32xSync(void) {
+// When the PWM next asks the SH-2s for samples (its timer's interrupt), or ~0 if it won't.
+static u64 pwmNextInterrupt(void) {
+	if (m32x.pwm.cycle == 1 || !(((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
+		return ~0ull;
+	}
+	u32 clocks = (m32x.pwm.cycle - 1u) & 0xfff;
+	clocks += !clocks;
+	u32 steps = (((m32x.pwm.timer - 1u) & 15) - m32x.pwm.periods) & 15;
+	return m32x.pwm.thread.clock + m32x.pwm.thread.scalar * clocks * steps;
+}
+
+static void sync(void) {
 	while (m32x.shm.thread.clock < md.cpuThread.clock) {
 		resume(&m32x.shm);
 	}
@@ -1294,6 +1340,10 @@ void m32xSync(void) {
 	if (m32x.pwm.thread.clock < md.cpuThread.clock) {
 		pwmRun();
 	}
+}
+
+void m32xSync(void) {
+	sync();
 }
 
 static void cpuReset(struct M32xCpu* c, bool reset) {

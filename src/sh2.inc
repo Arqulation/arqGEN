@@ -21,6 +21,12 @@
 
 #include "sh2.h"
 
+// Optional: a line of the cache (0-255) changed, by a fill or a write (the 32X's recompiler unlinks the
+// code it holds).
+#ifndef SH2_LINE_CHANGED
+#define SH2_LINE_CHANGED(S, index) ((void) 0)
+#endif
+
 #define R (S->regs.R)
 #define SP (R[15])
 #define PC (S->regs.PC)
@@ -239,6 +245,7 @@ static void shCacheWrite(struct SH2* S, unsigned size, u32 address, u32 data) {
 		if (c->tags[way << 6 | entry] == tag) {
 			c->lrus[entry] = c->lruUpdate[way][lru];
 			shLineWrite(&c->lines[way << 6 | entry], size, address, data);
+			SH2_LINE_CHANGED(S, way << 6 | entry);
 			return;
 		}
 	}
@@ -314,6 +321,7 @@ static inline __attribute__((always_inline)) u32 shCachedRead(struct SH2* S, uns
 	line.longs[2] = __builtin_bswap32(SH2_BUS_READ_LONG(S, (address & 0x1ffffff0) | 0x8));
 	line.longs[3] = __builtin_bswap32(SH2_BUS_READ_LONG(S, (address & 0x1ffffff0) | 0xc));
 	SH2_ONCE(S, S->cache.lines[found & 0xff] = line);
+	SH2_LINE_CHANGED(S, found & 0xff);
 	SH2_STEP(S, 12);
 	return shLineRead(&line, size, address);
 }
@@ -401,6 +409,7 @@ static inline __attribute__((always_inline)) void shWrite(struct SH2* S, unsigne
 	case SH2_AREA_DATA:
 		if (from == SH2_FROM_CPU) {
 			SH2_ONCE(S, shLineWrite(&S->cache.lines[address >> 4 & 255], size, address, data));
+			SH2_LINE_CHANGED(S, address >> 4 & 255);
 		}
 		return;
 	case SH2_AREA_IO:
