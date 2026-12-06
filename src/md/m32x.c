@@ -315,6 +315,21 @@ static void pwmRunTo(u64 until) {
 
 // An SH-2's clock moves on, and it hands over to the other one or to the 68000 if they are behind and it
 // is time to look. The stages are where it can stop.
+// An SH-2's whole clocks in a span of the threads' time: a multiply by the scalar's reciprocal and a
+// correction, not a division (several each unit of Fast's).
+static inline u64 shClocks(const struct M32xCpu* c, u64 span) {
+	static u64 scalar, reciprocal;
+	if (scalar != c->thread.scalar) {
+		scalar = c->thread.scalar;
+		reciprocal = ~0ull / scalar;
+	}
+	u64 q = (u64) (((unsigned __int128) span * reciprocal) >> 64);
+	while (span - q * scalar >= scalar) {
+		q++;  // (it may come out up to two short)
+	}
+	return q;
+}
+
 static inline void advance(struct M32xCpu* c, u32 clocks) {
 	shFrtRun(&c->sh, clocks);
 	shWdtRun(&c->sh, clocks);
@@ -404,7 +419,7 @@ static void stall(struct M32xCpu* c, bool palette) {
 			// (Balanced and Fast: only the 68000's side ends it, its write or the VDP's line, so on to the
 			// 68000's clock at once, then over to it)
 			if (md.cpuThread.clock > c->thread.clock) {
-				u64 ahead = (md.cpuThread.clock - c->thread.clock) / c->thread.scalar;
+				u64 ahead = shClocks(c, md.cpuThread.clock - c->thread.clock);
 				clocks = ahead > 1 ? (ahead < 0x10000 ? (u32) ahead : 0x10000) : 1;
 			} else {
 				c->cyclesUntilM68kSync = 0;
@@ -976,7 +991,7 @@ wdt:
 static inline u32 leanBudget(const struct M32xCpu* c) {
 	if (arq_genMode != MODE_EXACT) {
 		// (Fast: up to the 68000's clock, at which it hands back: see fastHandover)
-		u64 m68k = md.cpuThread.clock > c->thread.clock ? (md.cpuThread.clock - c->thread.clock) / c->thread.scalar : 0;
+		u64 m68k = md.cpuThread.clock > c->thread.clock ? shClocks(c, md.cpuThread.clock - c->thread.clock) : 0;
 		u32 sync = c->cyclesUntilSh2Sync > 1 ? (u32) c->cyclesUntilSh2Sync - 1 : 0;
 		return timerBudget(c, m68k < sync ? (u32) m68k : sync, true);
 	}
@@ -1006,7 +1021,7 @@ static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg, bool poll) {
 			pwm = pwmNextInterrupt();
 		}
 		if (pwm != ~0ull && pwm > c->thread.clock) {
-			u64 until = (pwm - c->thread.clock) / c->thread.scalar + 1;
+			u64 until = shClocks(c, pwm - c->thread.clock) + 1;
 			limit = until < limit ? (u32) until : limit;
 		}
 	}
@@ -1401,6 +1416,19 @@ static bool fastResumable(const struct SH2* S) {
 	       && !(S->frt.pendingOutputIRQ | S->dmac.pendingIRQ | S->wdt.pendingIRQ | S->sci.pendingTransmitEmptyIRQ | S->sci.pendingReceiveFullIRQ);
 }
 
+// Whether two register files are alike (inline: a call of memcmp costs more than the compare).
+static inline bool sameRegisters(const struct SH2Registers* a, const struct SH2Registers* b) {
+	_Static_assert(sizeof(*a) % 8 == 0, "registers in words of 8 bytes");
+	u64 differ = 0;
+	for (size_t n = 0; n < sizeof(*a); n += 8) {
+		u64 x, y;
+		memcpy(&x, (const u8*) a + n, 8);
+		memcpy(&y, (const u8*) b + n, 8);
+		differ |= x ^ y;
+	}
+	return !differ;
+}
+
 // Fast: a poll of what only another part can change (the comm registers, SDRAM, the cache) reads the same
 // until another part runs. A CPU back at a unit within 16 of it with the same registers, no other bus
 // access or handover in between and nothing to take is in such a loop: it is parked, or hands over now to
@@ -1411,7 +1439,7 @@ static void pollSkip(struct M32xCpu* c) {
 		if (c->pollLeft && --c->pollLeft) {
 			return;
 		}
-	} else if (c->pollLeft && !m32x.trace && !memcmp(&S->regs, &c->pollRegs, sizeof(S->regs)) && fastResumable(S) && !irqPending(c)) {
+	} else if (c->pollLeft && !m32x.trace && sameRegisters(&S->regs, &c->pollRegs) && fastResumable(S) && !irqPending(c)) {
 		// (nothing touched in its turn, or only the word it counts its turns in: writes to one word of SDRAM,
 		// the last of what it wrote the turn before by the same step as then, which no poll of the other CPU
 		// reads)
@@ -1430,7 +1458,7 @@ static void pollSkip(struct M32xCpu* c) {
 				c->pollCountData = c->pollWriteData;
 			}
 		}
-		u64 per = (c->thread.clock - c->pollClock) / c->thread.scalar;
+		u64 per = shClocks(c, c->thread.clock - c->pollClock);
 		if ((moved && !counts) || !per || per > 256 || !park(c, (u32) per, ~0u, 16, true)) {
 			if (!moved || counts) {
 				c->cyclesUntilSh2Sync = 0;  // over to the one behind after this unit

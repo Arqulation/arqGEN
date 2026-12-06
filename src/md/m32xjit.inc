@@ -961,7 +961,8 @@ static bool jitIsBranch(u16 op) {
 static bool jitDelayed(u16 op) {
 	unsigned top = op >> 12;
 	return top == 0xa || top == 0xb || (op & 0xff00) == 0x8d00 || (op & 0xff00) == 0x8f00
-	       || (op & 0xf0ff) == 0x0023 || (op & 0xf0ff) == 0x0003 || (op & 0xf0ff) == 0x402b || (op & 0xf0ff) == 0x400b || op == 0x000b;
+	       || (op & 0xf0ff) == 0x0023 || (op & 0xf0ff) == 0x0003 || (op & 0xf0ff) == 0x402b || (op & 0xf0ff) == 0x400b || op == 0x000b
+	       || op == 0x002b;
 }
 
 // The fetches of count instructions from address on (in one cache line), as the interpreter makes them:
@@ -1019,8 +1020,45 @@ static void jitBranchNative(struct JitCtx* x, u16 op, u32 address, u16 slot, u32
 		a64_mov_w_imm(e, 9, address + 8 + (u32) ((i32) ((u32) op << 20) >> 20) * 2);
 		a64_str_w(e, 9, 19, OFF(regs.PPC));
 		break;
-	case 0x0:  // rts, braf, bsrf
-		if (op == 0x000b) {
+	case 0x0:  // rts, braf, bsrf, rte
+		if (op == 0x002b) {
+			// rte: the PC, then SR, from the stack, as the interpreter reads them (an access not made leaves
+			// before it, to be made again there)
+			jitLoad(x, 1, 15);
+			jitCall(x, jitReads[2]);
+			a64_mov_w(e, 12, 0);
+			jitBailCheck(x, address, done);
+			a64_add_w_imm(e, 12, 12, 4);
+			a64_str_w(e, 12, 19, OFF(regs.PPC));
+			jitLoad(x, 1, 15);
+			a64_add_w_imm(e, 1, 1, 4);
+			jitCall(x, jitReads[2]);
+			a64_mov_w(e, 12, 0);
+			jitBailCheck(x, address, done);
+			a64_and_w_imm(e, 9, 12, 1);
+			a64_str_w(e, 9, 19, OFF(regs.SR.T));
+			a64_lsr_w_imm(e, 9, 12, 1);
+			a64_and_w_imm(e, 9, 9, 1);
+			a64_str_w(e, 9, 19, OFF(regs.SR.S));
+			a64_lsr_w_imm(e, 9, 12, 4);
+			a64_and_w_imm(e, 9, 9, 15);
+			a64_str_w(e, 9, 19, OFF(regs.SR.I));
+			a64_lsr_w_imm(e, 9, 12, 8);
+			a64_and_w_imm(e, 9, 9, 1);
+			a64_str_w(e, 9, 19, OFF(regs.SR.Q));
+			a64_lsr_w_imm(e, 9, 12, 9);
+			a64_and_w_imm(e, 9, 9, 1);
+			a64_str_w(e, 9, 19, OFF(regs.SR.M));
+			jitLoad(x, 9, 15);
+			a64_add_w_imm(e, 9, 9, 8);
+			jitStore(x, 9, 15);
+			// (counted as the interpreter's reads count them: the run loop then looks for an interrupt the
+			// mask now lets through, before the next block)
+			a64_ldr_w(e, 9, 19, OFF(accesses));
+			a64_add_w_imm(e, 9, 9, 2);
+			a64_str_w(e, 9, 19, OFF(accesses));
+			a64_ldr_w(e, 9, 19, OFF(regs.PPC));  // (stored again below)
+		} else if (op == 0x000b) {
 			a64_ldr_w(e, 9, 19, OFF(regs.PR));
 			a64_add_w_imm(e, 9, 9, 4);
 		} else {
@@ -1059,7 +1097,13 @@ static void jitBranchNative(struct JitCtx* x, u16 op, u32 address, u16 slot, u32
 		a64_call_c(e, 9);
 	}
 	u32 kind = op >> 12;
-	if (kind == 0xa || kind == 0xb || kind == 0x8) {
+	if (op == 0x002b) {
+		// (not linked on: the run loop takes what the mask now lets through)
+		a64_ldr_w(e, 9, 19, OFF(regs.PPC));
+		a64_str_w(e, 9, 19, OFF(regs.PC));
+		a64_mov_w_imm(e, 0, done + 2);
+		x->exits[x->exitCount++] = a64_b(e);
+	} else if (kind == 0xa || kind == 0xb || kind == 0x8) {
 		// (a target known as it is compiled)
 		u32 target = kind == 0x8 ? address + 8 + (u32) (i32) (s8) op * 2 : address + 8 + (u32) ((i32) ((u32) op << 20) >> 20) * 2;
 		jitLeaveLinked(x, target - 4, done + 2);
@@ -1119,7 +1163,7 @@ static void jitCompile(struct M32xCpu* c, u32 start, struct JitBlock* b) {
 			source = from;
 		}
 		u16 op = ops[count];
-		if (jitIsBranch(op)) {
+		if (jitIsBranch(op) || op == 0x002b) {
 			const void* slotFrom;
 			if (jitDelayed(op) && (!jitWord(c, address + 2, &ops[count + 1], &slotFrom) || (slotFrom != NULL) != (source != NULL)
 			                       || !jitCompilable(ops[count + 1], address + 2) || jitIsBranch(ops[count + 1]) || (ops[count + 1] & 0xff00) == 0xc700)) {
