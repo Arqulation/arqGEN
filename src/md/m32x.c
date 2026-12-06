@@ -323,7 +323,11 @@ static inline u64 shClocks(const struct M32xCpu* c, u64 span) {
 		scalar = c->thread.scalar;
 		reciprocal = ~0ull / scalar;
 	}
+	#if defined(__SIZEOF_INT128__)
 	u64 q = (u64) (((unsigned __int128) span * reciprocal) >> 64);
+	#else
+	u64 q = span / scalar;
+	#endif
 	while (span - q * scalar >= scalar) {
 		q++;  // (it may come out up to two short)
 	}
