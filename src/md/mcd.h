@@ -8,7 +8,7 @@
 
 #include "../common.h"
 #include "../compactdisc.h"
-#include "../m68k.h"
+#include "m68k.h"  // Arqulators' cpu/m68k
 
 // Sega Mega CD, ares's (ares/md/mcd): the second 68000 with what it carries along as its clock moves on
 // (the CD drive and its controller, the graphics chip, the timer and the PCM chip).

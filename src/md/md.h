@@ -9,7 +9,7 @@
 #include "../common.h"
 #include "../compactdisc.h"
 #include "../m24c.h"
-#include "../m68k.h"
+#include "m68k.h"  // Arqulators' cpu/m68k
 #include "../sn76489.h"
 #include "../ym2612.h"
 #include "../z80.h"

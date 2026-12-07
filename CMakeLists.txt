@@ -21,8 +21,9 @@ add_subdirectory(arqulators)
 # The emulator: the chips the consoles share, then each console.
 add_library(arq_gen STATIC src/memory.c src/sound.c src/sn76489.c src/m24c.c src/ym2413.c src/ym2612.c src/ms/ms.c src/ms/vdp.c src/ms/cart.c src/md/md.c src/md/vdp.c src/md/vdpthread.c src/md/apu.c src/md/apufast.c src/md/svp.c src/md/megasd.c src/md/mcd.c src/md/mcdcpu.c src/md/m32x.c src/compactdisc.c src/sg/sg.c src/sg/vdp.c)
 target_include_directories(arq_gen PUBLIC src)
-# The recompilers' code generators, and the disc reader (CHDs, cue sheets with their audio files, ISOs...).
-target_link_libraries(arq_gen arqulators-emit arqulators-common arqulators-disc m)
+# The recompilers' code generators, the 68000 (cpu/m68k: the Mega Drive's and the Mega CD's), and the disc
+# reader (CHDs, cue sheets with their audio files, ISOs...).
+target_link_libraries(arq_gen arqulators-emit arqulators-common arqulators-m68k arqulators-disc m)
 target_link_libraries(arq_gen m)
 find_package(Threads REQUIRED)
 target_link_libraries(arq_gen Threads::Threads)
@@ -31,9 +32,11 @@ target_link_libraries(arq_gen Threads::Threads)
 add_executable(genrun tools/genrun.c)
 target_link_libraries(genrun arq_gen)
 
-# Each chip alone on random input, to compare with ares's own (tools/ref).
+# Each chip alone on random input, to compare with ares's own (tools/ref). The 68000 and its test are
+# Arqulators'.
 add_executable(z80fuzz tests/z80fuzz.c)
-add_executable(m68kfuzz tests/m68kfuzz.c)
+add_executable(m68kfuzz arqulators/tests/m68kfuzz.c)
+target_link_libraries(m68kfuzz arqulators-m68k)
 add_executable(sh2fuzz tests/sh2fuzz.c)
 add_executable(ymfuzz tests/ymfuzz.c src/ym2413.c src/sound.c)
 target_link_libraries(ymfuzz m)

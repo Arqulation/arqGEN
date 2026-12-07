@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # m68kjitkinds.py <m68k-ops.inc> <out.inc>: makes src/m68k-jitkinds.inc, what the recompiler (md/m68kjit.inc)
-# knows of each of m68kExecute's handlers: the instruction it compiles (or none) and its size.
+# knows of each of m68kExecute's handlers: the instruction it compiles (or none) and its size. m68k-ops.inc
+# is Arqulators' (arqulators/cpu/m68k); run this again when that file changes.
 import re, sys
 
 KINDS = ['BCC_II', 'BRA_I', 'BSR_I', 'DBCC_ID', 'TST_E', 'CMP_ED', 'CMPI_E', 'CMPA_EA', 'MOVE_EE', 'MOVEA_EA', 'MOVEQ_ID',
