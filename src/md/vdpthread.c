@@ -112,7 +112,9 @@ static void* workerThread(void* arg) {
 			tail++;
 			__atomic_store_n(&w->tail, tail, __ATOMIC_RELEASE);
 		}
-		for (int spin = 0; spin < 20 && tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE); spin++) {
+		// (Long enough to span the gap to the next batch most of the time: waking a sleeping worker costs
+		// the main thread more than the yields cost this one.)
+		for (int spin = 0; spin < 500 && tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE); spin++) {
 			sched_yield();
 		}
 		// Sleeping is set before the ring is looked at again, and publish looks at it after adding to the
