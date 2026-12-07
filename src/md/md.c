@@ -208,6 +208,12 @@ static void catchUp(void) {
 		md.vdpUntil = md.cpuThread.clock;
 		mdVdpRun();
 	}
+	// The Mega CD's sub 68000 keeps step with this one whatever else is there: the two pass commands through
+	// flags each must see the other change within a few instructions (and a 32X's coarser sync, below, let
+	// a disc's first program take a stale answer for a new one).
+	if (md.megaCD && mcd.thread.clock < md.cpuThread.clock) {
+		mcdRun();
+	}
 	if (md.cpu.cyclesUntilFullSync <= 0) {
 		// (Fast syncs the 32X's SH-2s more coarsely, and before the 68000 reaches the 32X: mdBusRead.)
 		md.cpu.cyclesUntilFullSync = arq_genMode != MODE_EXACT && md.mega32X ? SYNC32X : md.cpu.minCyclesBetweenSyncs;
@@ -218,9 +224,6 @@ static void catchUp(void) {
 		}
 		if (md.mega32X) {
 			m32xSync();
-		}
-		if (md.megaCD && mcd.thread.clock < md.cpuThread.clock) {
-			mcdRun();
 		}
 		if (md.psgThread.clock < md.cpuThread.clock) {
 			mdPsgRunTo(md.cpuThread.clock);
@@ -1003,9 +1006,13 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 		return md.cpu.tmss[address >> 1 & 1023];  // the boot ROM in the cartridge's place
 	}
 	if (md.megaCD && address <= 0x9fffff && !md.cart.rom) {
-		// With no cartridge the Mega CD answers below $400000, and nothing above (but a RAM cartridge).
+		// With no cartridge the Mega CD answers below $400000, and nothing above (but a RAM cartridge,
+		// and a 32X's frame buffer: the 32X leaves the Mega CD's memory and the vectors as they are).
 		if (address <= 0x3fffff) {
 			return mcdReadExternal(upper, lower, address, data);
+		}
+		if (md.mega32X && address >= 0x800000) {
+			return m32xReadExternal(upper, lower, address, data);
 		}
 		if (mcd.cartRamId && address <= 0x7fffff) {
 			u8 value = address < 0x600000 ? mcd.cartRamId : address < 0x700000 ? mcd.cartRam[address >> 1 & 0x7ffff] : mcd.cartRamWritable;
@@ -1075,6 +1082,8 @@ void mdBusAccessWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (md.megaCD && address <= 0x9fffff && !md.cart.rom) {
 		if (address <= 0x3fffff) {
 			mcdWriteExternal(upper, lower, address, data);
+		} else if (md.mega32X && address >= 0x800000) {
+			m32xWriteExternal(upper, lower, address, data);
 		} else if (mcd.cartRamId && lower && address >= 0x600000 && address <= 0x7fffff) {
 			if (address >= 0x700000) {
 				mcd.cartRamWritable = data & 1;
@@ -2475,6 +2484,41 @@ bool mdLoad32x(const u8* rom, size_t size, const char* name, const u8* vectors, 
 	return loaded;
 }
 
+// Whether a disc is one for the Mega CD with a 32X: its header or its volume says 32X, or the 32X's
+// start-up code is in its first file (one disc has it only there). Its first 64 sectors are looked through.
+bool mdDiscWants32x(struct CompactDisc* disc) {
+	for (unsigned t = 1; disc && t <= 99; ++t) {
+		if (!discTrackValid(&disc->session.tracks[t]) || !discTrackIsData(&disc->session.tracks[t])) {
+			continue;
+		}
+		enum { SECTORS = 64, HEAD = 32 * 2048 };
+		static const char startup[] = "32X Initial Program";
+		u8* data = calloc(SECTORS, 2048);
+		u8 sector[2352] = {0};
+		for (int n = 0; data && n < SECTORS; ++n) {
+			discRead(disc, disc->session.tracks[t].indices[1].lba + n, sector);
+			memcpy(data + n * 2048, sector + 16, 2048);
+		}
+		bool wants = false;
+		for (u32 n = 0; data && !wants && n + sizeof(startup) - 1 <= SECTORS * 2048; ++n) {
+			wants = (n + 3 <= HEAD && !memcmp(data + n, "32X", 3)) || !memcmp(data + n, startup, sizeof(startup) - 1);
+		}
+		free(data);
+		return wants;
+	}
+	return false;
+}
+
+static bool loadingCd32x;
+
+bool mdLoadCd32x(const u8* bios, size_t size, struct CompactDisc* disc, int region, const u8* vectors, const u8* master, const u8* slave) {
+	m32xLoad(vectors, master, slave);
+	loadingCd32x = true;
+	bool loaded = mdLoadCd(bios, size, disc, region);
+	loadingCd32x = false;
+	return loaded;
+}
+
 bool mdLoadCd(const u8* bios, size_t size, struct CompactDisc* disc, int region) {
 	void (*psgSample)(double) = md.psgSample;
 	void (*opn2Sample)(double, double) = md.opn2Sample;
@@ -2504,8 +2548,9 @@ bool mdLoadCd(const u8* bios, size_t size, struct CompactDisc* disc, int region)
 	}
 	md.region = (u8) region;
 	md.megaCD = true;
+	md.mega32X = loadingCd32x;  // (a 32X on the console too, with no cartridge in it)
 	md.frequency = md.region == MD_PAL ? 4433618.75 * 12.0 : 315.0 / 88.0 * 1000000.0 * 15.0;
-	md.cpu.minCyclesBetweenSyncs = 0;
+	md.cpu.minCyclesBetweenSyncs = md.mega32X ? 14 : 0;
 	mcdLoad(bios, size, disc);
 	if (ramCart) {
 		// blank, and formatted as the BIOS formats one: the directory's last 64 bytes, with the blocks free

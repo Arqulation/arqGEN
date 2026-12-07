@@ -443,7 +443,7 @@ static u16 readInternalRegister(struct M32xCpu* c, u32 address, u16 data) {
 		SET(data, 2, 2, c->hint.enable);
 		SET(data, 3, 3, c->vint.enable);
 		SET(data, 7, 7, m32x.io.hintVblank);
-		SET(data, 8, 8, 0);  // a cartridge is in
+		SET(data, 8, 8, !md.cart.rom);  // 0: a cartridge is in (1 with a Mega CD's disc in its place)
 		SET(data, 9, 9, m32x.io.adapterEnable);
 		SET(data, 15, 15, m32x.vdp.framebufferAccess);
 	}

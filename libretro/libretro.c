@@ -114,6 +114,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Whether a game is a Pico one: as its header says, or always (for a prototype that doesn't say so), "
 		"or never. Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "Always", NULL }, { "Never", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_gen_cd_32x", "Mega CD 32X", NULL,
+		"A 32X on the console with the Mega CD: for the discs made for both, or for every disc, or for none. "
+		"It needs the 32X's boot ROMs in the system folder (32X_G_BIOS.BIN, 32X_M_BIOS.BIN and "
+		"32X_S_BIOS.BIN). Changing it restarts the game.",
+		NULL, "system", { { "Auto", NULL }, { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "Auto" },
 	{ "arq_gen_threads", "Fast Mode Threads", NULL,
 		"Fast mode's picture drawn on a thread of its own, as the device's cores allow. Off keeps it on the "
 		"main thread, for devices whose cores are busy.",
@@ -499,7 +504,7 @@ static void soundFrame(void) {
 	active[STREAM_FM] = systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
 	active[STREAM_PCM] = active[STREAM_CDDA] = systemKind == SYSTEM_MCD;
 	active[STREAM_PCM] |= systemKind == SYSTEM_MD && mdPico;  // (the Pico's speech)
-	active[STREAM_PWM] = systemKind == SYSTEM_32X;
+	active[STREAM_PWM] = systemKind == SYSTEM_32X || (systemKind == SYSTEM_MCD && md.mega32X);
 	active[STREAM_MDPLUS] = systemKind == SYSTEM_MD && md.megasd.disc;
 	const double volumes[STREAMS] = {psgVolume, fmVolume, cdVolume, cdVolume, pwmVolume, cdVolume, fmVolume};
 	for (int n = 0; n < STREAMS; ++n) {
@@ -1932,6 +1937,39 @@ static bool loadMd(void) {
 		disc = compactDiscOpen(discPaths[discIndex]);  // the core has the first one now, and closes it on loading again
 		mcd.pcmSample = pcmStereo;
 		mcd.cddSample = cddaStereo;
+		// A disc made for the Mega CD with a 32X gets the 32X too, if its boot ROMs are there (without
+		// them it starts as any Mega CD disc, and says what it needs). So does a game with such a disc
+		// among its others: one starts from a disc any Mega CD plays.
+		bool always = optionIs(environment, "arq_gen_cd_32x", "On"), never = optionIs(environment, "arq_gen_cd_32x", "Off");
+		bool wanted = always;
+		for (unsigned n = 0; disc && !wanted && !never && n < discCount; ++n) {
+			struct CompactDisc* one = n == discIndex ? disc : compactDiscOpen(discPaths[n]);
+			wanted = one && mdDiscWants32x(one);
+			if (one && one != disc) {
+				compactDiscClose(one);
+			}
+		}
+		if (disc && wanted) {
+			size_t vectorsSize = 0, masterSize = 0, slaveSize = 0;
+			u8* vectors = systemFile("32X_G_BIOS.BIN", &vectorsSize);
+			u8* master = systemFile("32X_M_BIOS.BIN", &masterSize);
+			u8* slave = systemFile("32X_S_BIOS.BIN", &slaveSize);
+			bool have = vectors && master && slave && vectorsSize >= 256 && masterSize >= 2048 && slaveSize >= 1024;
+			bool ok = false;
+			if (have) {
+				m32x.pwmSample = pwmStereo;
+				ok = mdLoadCd32x(bios, size, disc, region, vectors, master, slave);
+			} else if (always) {
+				loadError("The 32X needs 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN in the system folder.");
+				compactDiscClose(disc);
+				disc = NULL;
+			}
+			free(vectors), free(master), free(slave);
+			if (have || always) {
+				free(bios);
+				return ok;
+			}
+		}
 		bool ok = disc && mdLoadCd(bios, size, disc, region);
 		free(bios);
 		return ok;
@@ -2119,11 +2157,12 @@ static void biosBram(bool load) {
 static void giveMemoryMaps(void) {
 	const u64 flags = RETRO_MEMDESC_SYSTEM_RAM;
 	if (systemKind == SYSTEM_MCD) {
-		static struct retro_memory_descriptor descriptors[3];
+		static struct retro_memory_descriptor descriptors[4];
 		descriptors[0] = (struct retro_memory_descriptor) {flags, md.cpu.ram, 0, 0xff0000, 0, 0, sizeof(md.cpu.ram), "68KRAM"};
 		descriptors[1] = (struct retro_memory_descriptor) {flags, mcd.pram, 0, 0x80020000, 0, 0, sizeof(mcd.pram), "PRGRAM"};
 		descriptors[2] = (struct retro_memory_descriptor) {flags, mcd.wram, 0, 0x200000, 0, 0, sizeof(mcd.wram), "WORDRAM"};
-		struct retro_memory_map map = {descriptors, 3};
+		descriptors[3] = (struct retro_memory_descriptor) {flags, m32x.sdram, 0, 0x06000000, 0, 0, sizeof(m32x.sdram), "SDRAM"};
+		struct retro_memory_map map = {descriptors, md.mega32X ? 4 : 3};
 		environment(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
 	} else if (systemKind == SYSTEM_32X) {
 		static struct retro_memory_descriptor descriptors[2];
