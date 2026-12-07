@@ -15,8 +15,9 @@
 // there is time before the next event (owed below jit68Limit). Events inside a block: an access past RAM
 // and the cartridge (md.c's jit68Stop: what can raise an interrupt or bring an event) makes the block
 // leave after that instruction. Code that changes: code is read through the page table as it is compiled;
-// a block from RAM is checked by its 256-byte pages' write counts, and a write to a page holding compiled
+// a block from RAM is checked by its 16-byte pieces' write counts, and a write to a piece holding compiled
 // code takes back the links into its blocks; the page table made again (a bank switched) drops them all.
+// (Pieces that small let code that patches itself drop only the block it wrote to.)
 // A short loop back to a block's own start isn't linked: the run loop looks at it for an idle loop
 // (md.c's idleWatch).
 //
@@ -43,10 +44,10 @@ struct Jit68Block {
 	a64ins* code;    // NULL: the interpreter's (nothing it knows there)
 	a64ins* body;    // past the entry's saving of registers: where links jump to
 	u8 count;        // instructions
-	// From RAM: its pages, and their writes (jit68PageWrites) summed when it was compiled.
+	// From RAM: its pieces, and their writes (jit68PieceWrites) summed when it was compiled.
 	bool ram;
-	u8 firstPage, lastPage;
-	u32 pageWrites;
+	u16 firstPiece, lastPiece;
+	u32 pieceWrites;
 	// From the 32X's ROM bank ($900000-$9fffff): the bank it was compiled from (the ROM doesn't change, so
 	// it is current whenever that bank is switched in again).
 	bool banked;
@@ -60,15 +61,19 @@ struct Jit68Link {
 };
 
 static struct Jit68Block jit68Table[1 << JIT68_TABLE_BITS];
-static struct Jit68Link jit68Links[JIT68_LINKS];
-static u32 jit68LinkCount;
+// Kept by what they go to (the cartridge, RAM, the 32X's bank): a write to code in RAM, or a bank switched,
+// looks only through the links that can go.
+enum { JIT68_TO_ROM, JIT68_TO_RAM, JIT68_TO_BANK, JIT68_LISTS, JIT68_ALL = 7 };
+static struct Jit68Link jit68Links[JIT68_LISTS][JIT68_LINKS];
+static u32 jit68LinkCount[JIT68_LISTS];
 static a64ins *jit68Code, *jit68Next, *jit68End;
 static u32 jit68Rom = 1;
-static u32 jit68PageWrites[256];
+static u32 jit68PieceWrites[JIT68_PIECES];
 static a64ins* jit68LinkSite;  // an exit not linked yet, taken: the run loop links it to jit68LinkTo
 static u32 jit68Replays = 1;  // replay points since power on (jit68Replay)
 static u32 jit68LinkTo;
 bool m68kJitOn = true;
+
 
 #define R68(field) ((u32) offsetof(struct M68000, r.field))
 #define D68(n) (R68(d) + 4 * (n))
@@ -86,16 +91,27 @@ static void jit68UnlinkSite(a64ins* site) {
 #endif
 }
 
-static void jit68Unlink(bool (*gone)(const struct Jit68Block*, u32), u32 arg) {
-	u32 kept = 0;
-	for (u32 n = 0; n < jit68LinkCount; n++) {
-		if (gone(jit68Links[n].to, arg)) {
-			jit68UnlinkSite(jit68Links[n].site);
-		} else {
-			jit68Links[kept++] = jit68Links[n];
+static unsigned jit68ListOf(const struct Jit68Block* b) {
+	return b->ram ? JIT68_TO_RAM : b->banked ? JIT68_TO_BANK : JIT68_TO_ROM;
+}
+
+// The links in the lists (a bit each) to blocks gone takes back.
+static void jit68Unlink(unsigned lists, bool (*gone)(const struct Jit68Block*, u32), u32 arg) {
+	for (unsigned list = 0; list < JIT68_LISTS; list++) {
+		if (!(lists >> list & 1)) {
+			continue;
 		}
+		struct Jit68Link* links = jit68Links[list];
+		u32 kept = 0;
+		for (u32 n = 0; n < jit68LinkCount[list]; n++) {
+			if (gone(links[n].to, arg)) {
+				jit68UnlinkSite(links[n].site);
+			} else {
+				links[kept++] = links[n];
+			}
+		}
+		jit68LinkCount[list] = kept;
 	}
-	jit68LinkCount = kept;
 }
 
 static bool jit68Any(const struct Jit68Block* b, u32 arg) {
@@ -103,36 +119,31 @@ static bool jit68Any(const struct Jit68Block* b, u32 arg) {
 	return true;
 }
 
-static bool jit68Banked(const struct Jit68Block* b, u32 arg) {
-	(void) arg;
-	return b->banked;
-}
-
-static bool jit68OnPage(const struct Jit68Block* b, u32 page) {
-	return b->ram && page >= b->firstPage && page <= b->lastPage;
+static bool jit68OnPiece(const struct Jit68Block* b, u32 piece) {
+	return b->ram && piece >= b->firstPiece && piece <= b->lastPiece;
 }
 
 static bool jit68Is(const struct Jit68Block* b, u32 index) {
 	return b == &jit68Table[index];
 }
 
-// A RAM page with compiled code written (md.c's cpuWrite): its blocks go, and the links into them. The
+// A RAM piece with compiled code written (md.c's cpuWrite): its blocks go, and the links into them. The
 // block running leaves after the instruction too: it may be the code it wrote over.
-static void jit68RamWritten(u32 page) {
+static void jit68RamWritten(u32 piece) {
 	jit68Stop = 1;
-	jit68RamCode[page] = 0;
-	jit68PageWrites[page]++;
-	jit68Unlink(jit68OnPage, page);
+	jit68RamCode[piece] = 0;
+	jit68PieceWrites[piece]++;
+	jit68Unlink(1 << JIT68_TO_RAM, jit68OnPiece, piece);
 }
 
 // The page table made again (a bank switched, a state loaded): every block goes.
 static void jit68Lost(void) {
 	jit68Rom++;
-	jit68Unlink(jit68Any, 0);
-	for (u32 page = 0; page < 256; page++) {
-		if (jit68RamCode[page]) {
-			jit68RamCode[page] = 0;
-			jit68PageWrites[page]++;
+	jit68Unlink(JIT68_ALL, jit68Any, 0);
+	for (u32 piece = 0; piece < JIT68_PIECES; piece++) {
+		if (jit68RamCode[piece]) {
+			jit68RamCode[piece] = 0;
+			jit68PieceWrites[piece]++;
 		}
 	}
 }
@@ -142,7 +153,7 @@ static void jit68Lost(void) {
 // code from it.) The block running leaves after the instruction, as for a write to code.
 static void jit68BankSwitched(void) {
 	jit68Stop = 1;
-	jit68Unlink(jit68Banked, 0);
+	jit68Unlink(1 << JIT68_TO_BANK, jit68Any, 0);
 }
 
 // Whether a block is still the code where it was compiled from.
@@ -151,10 +162,10 @@ static bool jit68Current(const struct Jit68Block* b) {
 		return b->generation == jit68Rom && (!b->banked || b->bank == m32x.io.romBank);
 	}
 	u32 sum = 0;
-	for (u32 page = b->firstPage; page <= b->lastPage; page++) {
-		sum += jit68PageWrites[page];
+	for (u32 piece = b->firstPiece; piece <= b->lastPiece; piece++) {
+		sum += jit68PieceWrites[piece];
 	}
-	return sum == b->pageWrites;
+	return sum == b->pieceWrites;
 }
 
 // The helpers compiled code calls.
@@ -204,13 +215,24 @@ struct Jit68Ctx {
 	struct A64 e;
 	u32 pc;         // the next word of code
 	u32 start;      // the block's first instruction
-	bool ram;       // code from RAM, on these pages
-	u8 firstPage, lastPage;
+	bool ram;       // code from RAM, on these pieces
+	u16 firstPiece, lastPiece;
 	bool banked;    // code from the 32X's ROM bank
 	bool fail;      // a word of code that can't be read
 	bool accessed;  // the instruction reached memory (and may have reached past it)
 	u32 owing;      // clocks not yet added to owed: added before anything reads it or the code branches
 };
+
+// A word of code read at address: from RAM, its piece marked (a write there takes the block back).
+static void jit68NoteRam(struct Jit68Ctx* x, u32 address) {
+	if (address >= 0xe00000) {
+		u16 at = address >> 4 & (JIT68_PIECES - 1);
+		x->firstPiece = x->ram && x->firstPiece < at ? x->firstPiece : at;
+		x->lastPiece = x->ram && x->lastPiece > at ? x->lastPiece : at;
+		x->ram = true;
+		jit68RamCode[at] = 1;
+	}
+}
 
 static u16 jit68Word(struct Jit68Ctx* x) {
 	u32 address = x->pc & 0xffffff;  // (the bus's 24 bits; the PC keeps all 32)
@@ -221,13 +243,7 @@ static u16 jit68Word(struct Jit68Ctx* x) {
 		return 0;
 	}
 	x->banked |= md.mega32X && address >= 0x900000 && address <= 0x9fffff;
-	if (address >= 0xe00000) {
-		u8 at = address >> 8 & 0xff;
-		x->firstPage = x->ram && x->firstPage < at ? x->firstPage : at;
-		x->lastPage = x->ram && x->lastPage > at ? x->lastPage : at;
-		x->ram = true;
-		jit68RamCode[at] = 1;
-	}
+	jit68NoteRam(x, address);
 	return page[address >> 1 & 0x7fff];
 }
 
@@ -240,13 +256,7 @@ static void jit68Prefetch(struct Jit68Ctx* x) {
 	if (!page || (address & 1)) {
 		return;
 	}
-	if (address >= 0xe00000) {
-		u8 at = address >> 8 & 0xff;
-		x->firstPage = x->ram && x->firstPage < at ? x->firstPage : at;
-		x->lastPage = x->ram && x->lastPage > at ? x->lastPage : at;
-		x->ram = true;
-		jit68RamCode[at] = 1;
-	}
+	jit68NoteRam(x, address);
 	a64_mov_w_imm(&x->e, 9, page[address >> 1 & 0x7fff]);
 	a64_strh_w(&x->e, 9, 19, R68(irc));
 }
@@ -972,7 +982,7 @@ static bool jit68Knows(u16 opcode) {
 static void jit68Flush(void) {
 	jit68Next = jit68Code;
 	jit68Lost();
-	jit68LinkCount = 0;
+	memset(jit68LinkCount, 0, sizeof(jit68LinkCount));
 	memset(jit68Table, 0, sizeof(jit68Table));
 }
 
@@ -981,21 +991,21 @@ static void jit68Flush(void) {
 // the run loop takes over, and that pays the 68000's clocks (the sound is made up to there), so it has
 // to be the same however much was compiled before: every link goes, a link is made only to a block the
 // run loop has entered since (as a block compiled afresh is), and the code from RAM goes with the marks
-// of its pages (a write to one ends a run).
+// of its pieces (a write to one ends a run).
 static void jit68Replay(void) {
 	jit68Replays++;
-	jit68Unlink(jit68Any, 0);
-	for (u32 page = 0; page < 256; page++) {
-		if (jit68RamCode[page]) {
-			jit68RamCode[page] = 0;
-			jit68PageWrites[page]++;
+	jit68Unlink(JIT68_ALL, jit68Any, 0);
+	for (u32 piece = 0; piece < JIT68_PIECES; piece++) {
+		if (jit68RamCode[piece]) {
+			jit68RamCode[piece] = 0;
+			jit68PieceWrites[piece]++;
 		}
 	}
 }
 
 static void jit68Compile(struct Jit68Block* b, u32 start) {
 	if (b->code) {
-		jit68Unlink(jit68Is, (u32) (b - jit68Table));  // (what jumped to the code here before)
+		jit68Unlink(1u << jit68ListOf(b), jit68Is, (u32) (b - jit68Table));  // (what jumped to the code here before)
 	}
 	b->address = start;
 	b->generation = jit68Rom;
@@ -1067,12 +1077,12 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 	b->body = body;
 	b->count = (u8) count;
 	b->ram = x.ram;
-	b->firstPage = x.firstPage, b->lastPage = x.lastPage;
+	b->firstPiece = x.firstPiece, b->lastPiece = x.lastPiece;
 	b->banked = x.banked;
 	b->bank = m32x.io.romBank;
-	b->pageWrites = 0;
-	for (u32 page = x.firstPage; x.ram && page <= x.lastPage; page++) {
-		b->pageWrites += jit68PageWrites[page];
+	b->pieceWrites = 0;
+	for (u32 piece = x.firstPiece; x.ram && piece <= x.lastPiece; piece++) {
+		b->pieceWrites += jit68PieceWrites[piece];
 	}
 }
 
@@ -1080,23 +1090,27 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 static void jit68LinkMade(void) {
 	a64ins* site = jit68LinkSite;
 	jit68LinkSite = NULL;
-	if (!site || jit68LinkCount >= JIT68_LINKS) {
+	if (!site) {
 		return;
 	}
 	struct Jit68Block* to = &jit68Table[(jit68LinkTo & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];
 	if (to->address != jit68LinkTo || !to->code || !jit68Current(to) || to->entered != jit68Replays) {
 		return;
 	}
+	unsigned list = jit68ListOf(to);
+	if (jit68LinkCount[list] >= JIT68_LINKS) {
+		return;
+	}
 	a64_link(site, to->body);
-	jit68Links[jit68LinkCount++] = (struct Jit68Link) { site, to };
+	jit68Links[list][jit68LinkCount[list]++] = (struct Jit68Link) { site, to };
 }
 
 #else
 
 bool m68kJitOn;
 
-static void jit68RamWritten(u32 page) {
-	jit68RamCode[page] = 0;
+static void jit68RamWritten(u32 piece) {
+	jit68RamCode[piece] = 0;
 }
 
 static void jit68Lost(void) {
