@@ -755,9 +755,9 @@ static void pictureRow(const struct PictureRows* p, const u32* canvas, u32 r) {
 	}
 }
 
-// On the drawing thread, the rows are made as their lines are drawn, as the last picture was shown (ahead):
-// the picture's job then makes only those not made, or all of them if the picture isn't shown as the last
-// was or isn't the canvas its lines went to.
+// The rows are made as their lines are drawn (on the drawing thread, or by Balanced as it runs), as the last
+// picture was shown (ahead): the picture's job then makes only those not made, or all of them if the
+// picture isn't shown as the last was or isn't the canvas its lines went to.
 static struct PictureRows ahead;
 static bool aheadValid;
 static const u32* aheadCanvas;  // the canvas the lines since the last picture went to
@@ -802,7 +802,8 @@ static void pictureRows(void* arg) {
 		}
 	}
 	ahead = *p;
-	aheadValid = mdRenderThreaded, aheadCanvas = NULL;
+	// (Balanced draws its lines here, the 32X's dots straight on the canvas)
+	aheadValid = mdRenderThreaded || (arq_genMode != MODE_EXACT && !md.mega32X), aheadCanvas = NULL;
 	memset(aheadMade, 0, sizeof(aheadMade));
 }
 

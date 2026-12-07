@@ -1101,9 +1101,10 @@ static void dacDot(u32 hpos, u32 color) {
 	}
 	u32 px = 5 << 9 | (color & 0x1ff);
 	u32* out = &md.canvas[v.dac.pixels + index];
-	if (mdRenderThreaded && arq_genMode == MODE_FAST && !md.mega32X) {
-		// (After the line it is on, which the thread draws.)
-		struct MdLine* l = mdLineNext(true);
+	if (arq_genMode != MODE_EXACT && !md.mega32X) {
+		// (After the line it is on, which the thread draws; or here, as a line is, so that the picture's
+		// row made with the line is made again.)
+		struct MdLine* l = mdLineNext(arq_genMode == MODE_FAST);
 		l->dot = 1, l->out = out, l->color = (u16) color, l->h40 = h40();
 		mdLineSubmit(l);
 		return;
@@ -2454,12 +2455,12 @@ static void lineRun(void) {
 			v.top = vcounter() == v.state.topline;
 			if (!lineCompact(wide)) {
 				fillBorder(13, 0x00b, 0x00d);
+				fillBorder(14, 0x118, 0x15a);  // (first: the row is made as the line is drawn)
 				fastLine(wide);  // (with the 32X's line)
-				fillBorder(14, 0x118, 0x15a);
 			} else if (v.dac.pixels >= 0) {
 				u32* row = md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH;
+				row[MD_SCREEN_WIDTH - 1] = MD_COMPACT + (wide ? 320 : 256);  // (first: the row is made as the line is drawn)
 				fastLine(wide);
-				row[MD_SCREEN_WIDTH - 1] = MD_COMPACT + (wide ? 320 : 256);
 			}
 			linePoll();
 			v.pc = 1;
