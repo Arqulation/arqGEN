@@ -83,6 +83,16 @@ static inline u32 shiftOut(const struct MdU128* x, u32 shift) {
 
 // Memory.
 
+// Balanced and Fast's sprites (fastSprites): the sprites in the order of their links, as the cache has them
+// (made again after it changes), and the span of the sprite pixels drawn on since they were last cleared.
+static struct {
+	u8 id, height;
+	u16 y;
+} spriteOrder[80];
+static u32 spriteOrderCount, spriteOrderInterlace, spriteOrderLimit;
+static bool spriteOrderStale = true;
+static u32 spriteDrawnFirst = 0, spriteDrawnEnd = 512;
+
 static void spriteWrite(u32 address, u16 data) {
 	u32 baseAddress = v.sprite.nametableAddress;
 	if (h40()) {
@@ -95,8 +105,10 @@ static void spriteWrite(u32 address, u16 data) {
 	switch (address & 3) {
 	case 0:
 		v.sprite.cache[address >> 2].y = data & 0x3ff;
+		spriteOrderStale = true;
 		break;
 	case 1:
+		spriteOrderStale = true;
 		v.sprite.cache[address >> 2].link = data & 0x7f;
 		v.sprite.cache[address >> 2].height = data >> 8 & 3;
 		v.sprite.cache[address >> 2].width = data >> 10 & 3;
@@ -823,6 +835,7 @@ static void spritePatternFetch(void) {
 						// A transparent pixel is written too (its palette shows in shadow/highlight).
 						color |= (u32) object->palette << 4;
 						v.sprite.pixels[at] = (u8) (color | object->priority << 7);
+						spriteDrawnFirst = 0, spriteDrawnEnd = 512;
 					}
 				}
 				if (object->x) {
@@ -1871,9 +1884,11 @@ static inline bool blankLine(u32 y) {
 // The sprites for the line: those the line before found, fetched and drew in its slots (spriteScan,
 // spriteMappingFetch, spritePatternFetch), into the sprite pixels.
 static void fastSprites(bool wide) {
-	for (int n = 0; n < 512; ++n) {
+	// (only what was drawn on: the rest is as clearing would leave it)
+	for (u32 n = spriteDrawnFirst; n < spriteDrawnEnd; ++n) {
 		v.sprite.pixels[n] &= 0x80;
 	}
+	spriteDrawnFirst = 512, spriteDrawnEnd = 0;
 	u32 const before = vcounter() == v.state.topline ? v.state.bottomline : (vcounter() - 1) & 0x1ff;
 	if (blankLine(before) || blankLine(vcounter())) {
 		return;
@@ -1884,18 +1899,26 @@ static void fastSprites(bool wide) {
 		y = y << 1 | v.state.field;
 	}
 	u32 const lineLimit = wide ? 20 : 16, frameLimit = wide ? 80 : 64;
-	u8 visible[20];
-	u32 count = 0, link = 0;
-	for (u32 examined = 0; examined < frameLimit && count < lineLimit; ++examined) {
-		u32 id = link;
-		link = v.sprite.cache[id].link;
-		i32 objectY = v.sprite.cache[id].y & (interlace ? 1023 : 511);
-		i32 height = (1 + v.sprite.cache[id].height) << (3 + interlace);
-		if (y >= objectY && y < objectY + height) {
-			visible[count++] = (u8) id;
+	if (spriteOrderStale || spriteOrderInterlace != interlace || spriteOrderLimit != frameLimit) {
+		u32 n = 0, link = 0;
+		for (u32 examined = 0; examined < frameLimit; ++examined) {
+			u32 id = link;
+			link = v.sprite.cache[id].link;
+			spriteOrder[n].id = (u8) id;
+			spriteOrder[n].y = (u16) (v.sprite.cache[id].y & (interlace ? 1023 : 511));
+			spriteOrder[n++].height = (u8) ((1 + v.sprite.cache[id].height) << (3 + interlace));
+			if (!link || link >= frameLimit) {
+				break;
+			}
 		}
-		if (!link || link >= frameLimit) {
-			break;
+		spriteOrderCount = n, spriteOrderInterlace = interlace, spriteOrderLimit = frameLimit;
+		spriteOrderStale = false;
+	}
+	u8 visible[20];
+	u32 count = 0;
+	for (u32 n = 0; n < spriteOrderCount && count < lineLimit; ++n) {
+		if (y >= spriteOrder[n].y && y < spriteOrder[n].y + spriteOrder[n].height) {
+			visible[count++] = spriteOrder[n].id;
 		}
 	}
 	u32 baseAddress = v.sprite.nametableAddress;
@@ -1935,17 +1958,41 @@ static void fastSprites(bool wide) {
 					data = hflip(data);
 				}
 				u8 extra = (u8) (BITS(d2, 13, 14) << 4 | BIT(d2, 15) << 7);
-				for (u32 n = 0; n < 8; ++n) {
-					u32 at = (objectX + slice * 8u + n - 128) & 0x1ff;
-					u32 color = data >> 28;
-					data <<= 4;
-					if (v.sprite.pixels[at] & 0xf) {
-						if (color) {
-							v.sprite.collision = 1;
-						}
-					} else {
-						v.sprite.pixels[at] = (u8) (color | extra);
+				u32 first = (objectX + slice * 8u - 128) & 0x1ff;
+				if (first + 8 <= 512 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) {
+					// The eight at once: each pixel's colour in a byte (the first in the lowest), drawn where
+					// no sprite's solid pixel is yet, a collision where both are solid.
+					u8* at = &v.sprite.pixels[first];
+					u64 const low = 0x0f0f0f0f0f0f0f0full, nibbles = 0x000f000f000f000full, high = 0x1010101010101010ull;
+					u64 t = __builtin_bswap32(data);
+					t = (t | t << 16) & 0x0000ffff0000ffffull;
+					t = (t | t << 8) & 0x00ff00ff00ff00ffull;
+					u64 colors = (t >> 4 & nibbles) | (t & nibbles) << 8;
+					u64 old;
+					memcpy(&old, at, sizeof(old));
+					u64 oldSolid = ((old & low) + low) & high, newSolid = (colors + low) & high;
+					if (oldSolid & newSolid) {
+						v.sprite.collision = 1;
 					}
+					u64 keep = (oldSolid >> 4) * 0xff;
+					u64 drawn = (old & keep) | ((colors | extra * 0x0101010101010101ull) & ~keep);
+					memcpy(at, &drawn, sizeof(drawn));
+					spriteDrawnFirst = first < spriteDrawnFirst ? first : spriteDrawnFirst;
+					spriteDrawnEnd = first + 8 > spriteDrawnEnd ? first + 8 : spriteDrawnEnd;
+				} else {
+					for (u32 n = 0; n < 8; ++n) {
+						u32 at = (first + n) & 0x1ff;
+						u32 color = data >> 28;
+						data <<= 4;
+						if (v.sprite.pixels[at] & 0xf) {
+							if (color) {
+								v.sprite.collision = 1;
+							}
+						} else {
+							v.sprite.pixels[at] = (u8) (color | extra);
+						}
+					}
+					spriteDrawnFirst = 0, spriteDrawnEnd = 512;
 				}
 				if (objectX) {
 					v.sprite.maskCheck = 1;
@@ -2914,6 +2961,8 @@ void mdPsgRunTo(u64 until) {
 void mdVdpUnsettle(void) {
 	settled = false;
 	plain = 0;
+	spriteOrderStale = true;
+	spriteDrawnFirst = 0, spriteDrawnEnd = 512;
 }
 
 void mdVdpPower(bool reset) {
@@ -2968,6 +3017,7 @@ void mdVdpPower(bool reset) {
 	memset(&v.layerA, 0, sizeof(v.layerA));
 	memset(&v.layerB, 0, sizeof(v.layerB));
 	memset(&v.sprite, 0, sizeof(v.sprite));
+	spriteOrderStale = true;
 	memset(&v.dac.test, 0, sizeof(v.dac.test));
 	v.dac.pixels = -1;
 	v.dac.active = -1;
