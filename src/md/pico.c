@@ -6,20 +6,22 @@
 #include <string.h>
 
 // The Sega Pico's tablet and speech chip (pico.h). The speech chip is a uPD7759 in its slave mode: every
-// byte it asks for comes from a 64-byte FIFO (one place always kept empty) the 68000 fills, and it raises
-// the 68000's level 3 interrupt as the FIFO runs dry. Its clock is 1.28 MHz; its sound is given at 40 kHz.
-// Unlike MAME's model, once a sample is playing a dry FIFO holds the chip's request (it waits for its byte
-// rather than taking the last one again), and a byte written to a full FIFO is lost: games fill it with more
-// than it holds as they start a sample, and refill it only from the interrupt.
+// byte it takes comes from a 64-byte FIFO (one place always kept empty) the 68000 fills. Idle, it waits
+// for a byte that isn't 0, which starts it and is its first block's header; then come the chip's blocks
+// (silence, 256 nibbles, a count of nibbles) until a block header of 0 ends the stream. A 0 it waits on is
+// taken as a stream that ends as it starts, in a start's time: games keep an idle FIFO topped up with 0s
+// from the interrupt, which those would otherwise raise without end. As the chip takes a byte that
+// leaves fewer than 16 in the FIFO, the 68000's level 3 interrupt asks for more, if the control register's
+// bit 14 lets it: games refill the FIFO only from that interrupt, and one takes an interrupt that finds
+// fewer than 8 bytes left for a stream that ran dry, and starts it over. Its clock is 1.28 MHz; its sound
+// is given at 40 kHz. A dry FIFO holds the chip (it waits for its byte), and a byte written to a full FIFO
+// is lost: games fill it with more than it holds as they start a sample.
 
 struct Pico pico;
 bool mdPico;
 void (*mdPicoSample)(double sample);
 
-enum {
-	PCM_IDLE, PCM_DROP_DRQ, PCM_START, PCM_FIRST_REQ, PCM_LAST_SAMPLE, PCM_DUMMY1, PCM_ADDR_MSB, PCM_ADDR_LSB,
-	PCM_DUMMY2, PCM_BLOCK_HEADER, PCM_NIBBLE_COUNT, PCM_NIBBLE_MSN, PCM_NIBBLE_LSN,
-};
+enum { PCM_WAIT, PCM_HEADER, PCM_COUNT, PCM_HIGH, PCM_LOW };
 
 // The ADPCM's change of sample by step (row) and nibble, and the change of step by nibble.
 static const i16 stepTable[16][16] = {
@@ -42,8 +44,8 @@ static const i16 stepTable[16][16] = {
 };
 static const i8 stepChange[16] = {-1, -1, 0, 0, 1, 2, 2, 3, -1, -1, 0, 0, 1, 2, 2, 3};
 
-// A Pico game says so in its header: "SEGA PICO", "SEGATOYS PICO", "SAMSUNG PICO" (and one Japanese
-// edition of a game names its maker instead).
+// A Pico game says so in its header: "SEGA PICO", "SEGATOYS PICO", "SAMSUNG PICO" (and a few Japanese
+// ones name their series or maker instead: "IMA IKUNOUJYUKU", spelt "IMA IKUNOJYUKU" once, and "SEGA IAC").
 bool picoIdentify(const u8* rom, size_t size) {
 	if (size < 0x120) {
 		return false;
@@ -51,7 +53,7 @@ bool picoIdentify(const u8* rom, size_t size) {
 	char console[17];
 	memcpy(console, rom + 0x100, 16);
 	console[16] = 0;
-	return strstr(console, " PICO") || !memcmp(console, "IMA IKUNOUJYUKU", 15);
+	return strstr(console, " PICO") || !memcmp(console, "IMA IKUNO", 9) || !memcmp(console, "SEGA IAC ", 9);
 }
 
 static u8 fifoSpace(void) {
@@ -66,22 +68,32 @@ static void fifoPut(u8 data) {
 	}
 	p->fifo[p->fifoWrite] = data;
 	p->fifoWrite = (p->fifoWrite + 1) & 63;
-	p->fifoEmpty = 0;
 }
 
-static void fifoClear(void) {
+// The 68000 asked for more, while the FIFO is low and the control register lets it.
+static void interrupt(void) {
+	if (BIT(pico.pcm.control, 14) && 63 - fifoSpace() < 16) {
+		mdCpuRaise(MD_IRQ_PICO);
+	}
+}
+
+static bool fifoTake(u8* data) {
 	struct PicoPcm* p = &pico.pcm;
-	p->fifoRead = 63, p->fifoWrite = 0, p->fifoEmpty = 0;
+	if (fifoSpace() == 63) {
+		return false;
+	}
+	p->fifoRead = (p->fifoRead + 1) & 63;
+	*data = p->fifo[p->fifoRead];
+	interrupt();
+	return true;
 }
 
-// The chip reset: idle, in its stand-alone mode, silent.
+// The chip and its FIFO reset: idle, silent, nothing queued.
 static void pcmReset(void) {
 	struct PicoPcm* p = &pico.pcm;
-	p->state = PCM_IDLE, p->clocks = 4;
-	p->mdLine = 1;
-	p->requested = p->last = p->firstHeader = p->repeats = p->nibbles = p->data = 0;
-	p->rate = 1, p->sample = 0, p->step = 0, p->in = 0;
-	fifoClear();
+	p->state = PCM_WAIT, p->clocks = 4;
+	p->rate = 1, p->nibbles = 0, p->data = 0, p->sample = 0, p->step = 0;
+	p->fifoRead = 63, p->fifoWrite = 0;
 }
 
 void picoPower(void) {
@@ -91,7 +103,6 @@ void picoPower(void) {
 	pico.buttons = buttons, pico.page = page, pico.penX = x, pico.penY = y;
 	threadFrequency(&pico.thread, 1280000);
 	pico.thread.clock = md.cpuThread.clock;
-	pico.pcm.resetLine = 1;
 	pcmReset();
 }
 
@@ -105,115 +116,63 @@ static void adpcm(u8 nibble) {
 // What the chip does as its wait runs out, and the wait for the next.
 static void advance(void) {
 	struct PicoPcm* p = &pico.pcm;
-	bool request = false;
-	switch (p->state) {
-	case PCM_IDLE:
-		p->clocks = 4;
-		// (Playback on, in slave mode, with bytes given: started again, which games that play stream after
-		// stream with bit 14 kept up need.)
-		if (!p->mdLine && p->resetLine && p->startLine && ((p->fifoRead + 1) & 63) != p->fifoWrite) {
-			p->state = PCM_START;
-		}
-		return;
-	case PCM_DROP_DRQ:
-		if (!p->mdLine && ((p->fifoRead + 1) & 63) == p->fifoWrite && p->after > PCM_LAST_SAMPLE && p->resetLine) {
-			p->clocks = 4;  // (dry: the request stays up until the 68000 gives a byte)
-			return;
-		}
-		if (!p->mdLine && ((p->fifoRead + 1) & 63) != p->fifoWrite) {
-			p->fifoRead = (p->fifoRead + 1) & 63;
-			p->in = p->fifo[p->fifoRead];
-			if (fifoSpace() == 63) {
-				p->fifoEmpty = 1;
-				mdCpuRaise(MD_IRQ_PICO);  // (dry: the 68000 asked for more)
-			}
-		}
-		p->state = p->after;
-		p->clocks = p->afterClocks > 0 ? p->afterClocks : 1;
-		return;
-	case PCM_START:
-		p->requested = p->mdLine ? p->in : 0x10;
-		p->state = PCM_FIRST_REQ, p->clocks = 70;
-		break;
-	case PCM_FIRST_REQ:
-		request = true;
-		p->state = PCM_LAST_SAMPLE, p->clocks = 44;
-		break;
-	case PCM_LAST_SAMPLE:
-		p->last = p->in;
-		request = true;
-		p->state = p->requested > p->last ? PCM_IDLE : PCM_DUMMY1, p->clocks = 28;
-		break;
-	case PCM_DUMMY1:
-		request = true;
-		p->state = PCM_ADDR_MSB, p->clocks = 32;
-		break;
-	case PCM_ADDR_MSB:
-		request = true;
-		p->state = PCM_ADDR_LSB, p->clocks = 44;
-		break;
-	case PCM_ADDR_LSB:
-		request = true;
-		p->state = PCM_DUMMY2, p->clocks = 36;
-		break;
-	case PCM_DUMMY2:
-		p->firstHeader = 0;
-		request = true;
-		p->state = PCM_BLOCK_HEADER, p->clocks = 36;
-		break;
-	case PCM_BLOCK_HEADER: {
-		if (p->repeats) {
-			p->repeats--;
-		}
-		u8 header = p->in;
-		request = true;
-		switch (header >> 6) {
-		case 0:  // silence
-			p->clocks = 1024 * ((header & 63) + 1);
-			p->state = !header && p->firstHeader ? PCM_IDLE : PCM_BLOCK_HEADER;
-			p->sample = 0, p->step = 0;
-			break;
-		case 1:  // 256 nibbles
-			p->rate = (u8) ((header & 63) + 1);
-			p->nibbles = 256;
-			p->clocks = 36, p->state = PCM_NIBBLE_MSN;
-			break;
-		case 2:  // a count of nibbles next
-			p->rate = (u8) ((header & 63) + 1);
-			p->clocks = 36, p->state = PCM_NIBBLE_COUNT;
-			break;
-		default:  // a repeat (which the FIFO can't go back for)
-			p->repeats = (u8) ((header & 7) + 1);
-			p->clocks = 36;
-			break;
-		}
-		if (header) {
-			p->firstHeader = 1;
-		}
-		break;
-	}
-	case PCM_NIBBLE_COUNT:
-		p->nibbles = (u16) (p->in + 1);
-		request = true;
-		p->state = PCM_NIBBLE_MSN, p->clocks = 36;
-		break;
-	case PCM_NIBBLE_MSN:
-		p->data = p->in;
-		adpcm(p->data >> 4);
-		request = true;
-		p->clocks = p->rate * 4;
-		p->state = --p->nibbles ? PCM_NIBBLE_LSN : PCM_BLOCK_HEADER;
-		break;
-	case PCM_NIBBLE_LSN:
+	u8 byte;
+	if (p->state == PCM_LOW) {
 		adpcm(p->data & 15);
 		p->clocks = p->rate * 4;
-		p->state = --p->nibbles ? PCM_NIBBLE_MSN : PCM_BLOCK_HEADER;
-		break;
+		p->state = --p->nibbles ? PCM_HIGH : PCM_HEADER;
+		return;
 	}
-	if (request) {
-		// The chip asks for a byte, and the 315-5641 gives it the FIFO's next as it lets the request go.
-		p->after = p->state, p->afterClocks = p->clocks - 21;
-		p->state = PCM_DROP_DRQ, p->clocks = 21;
+	// (a start takes as long as the chip's own, from its start line to its first block's header)
+	if (p->state == PCM_WAIT && fifoSpace() != 63 && p->fifo[(p->fifoRead + 1) & 63]) {
+		p->clocks = 290, p->state = PCM_HEADER;  // (the byte stays: it is that header)
+		return;
+	}
+	if (!fifoTake(&byte)) {
+		p->clocks = 4;  // (dry: it waits for its byte)
+		return;
+	}
+	switch (p->state) {
+	case PCM_WAIT:  // a 0
+		p->clocks = 290;
+		break;
+	case PCM_HEADER:
+		p->clocks = 36;
+		switch (byte >> 6) {
+		case 0:
+			p->sample = 0, p->step = 0;
+			if (byte) {  // silence
+				p->clocks = 1024 * ((byte & 63) + 1);
+			} else {  // the stream's end (the other half of its last word, if that is all there is, isn't a start)
+				p->state = PCM_WAIT, p->clocks = 4;
+				if (fifoSpace() == 62) {
+					fifoTake(&byte);
+				}
+			}
+			break;
+		case 1:  // 256 nibbles
+			p->rate = (u8) ((byte & 63) + 1);
+			p->nibbles = 256;
+			p->state = PCM_HIGH;
+			break;
+		case 2:  // a count of nibbles next
+			p->rate = (u8) ((byte & 63) + 1);
+			p->state = PCM_COUNT;
+			break;
+		default:  // a repeat (which the FIFO can't go back for)
+			break;
+		}
+		break;
+	case PCM_COUNT:
+		p->nibbles = (u16) (byte + 1);
+		p->state = PCM_HIGH, p->clocks = 36;
+		break;
+	default:  // PCM_HIGH
+		p->data = byte;
+		adpcm(p->data >> 4);
+		p->clocks = p->rate * 4;
+		p->state = --p->nibbles ? PCM_LOW : PCM_HEADER;
+		break;
 	}
 }
 
@@ -233,7 +192,8 @@ static void pcmRun(u32 clocks) {
 		if (p->audioClock == 32) {
 			p->audioClock = 0;
 			if (mdPicoSample) {
-				mdPicoSample(p->state == PCM_IDLE ? 0.0 : p->sample / 512.0);
+				// (the control register's low three bits turn it down, in eighths)
+				mdPicoSample(p->state == PCM_WAIT ? 0.0 : p->sample / 512.0 * (8 - (p->control & 7)) / 8.0);
 			}
 		}
 		if (p->clocks <= 0) {
@@ -251,32 +211,15 @@ void picoRunTo(u64 clock) {
 	pcmRun((u32) steps);
 }
 
-// The control register: bit 15 empties the FIFO, bit 14 starts (four bytes queued: a last sample of $ff, a
-// dummy and an address of 0, as the 315-5641 does), bit 11 is the reset line (low: reset), whose inverse is
-// the chip's mode line (low: slave).
+// The control register: bit 15 resets the chip and empties the FIFO, bit 14 lets the FIFO interrupt the
+// 68000, bits 0-2 are the volume (0: loudest). It reads back as written but for bit 15.
 static void control(u16 data) {
-	struct PicoPcm* p = &pico.pcm;
-	u8 fifoReset = BIT(data, 15), reset = BIT(data, 11), mode = !reset, start = BIT(data, 14);
-	if (fifoReset && !p->fifoReset) {
-		if (p->fifoEmpty) {
-			mdCpuRaise(MD_IRQ_PICO);  // (as for a byte given)
-		}
-		fifoClear();
+	pico.pcm.control = data;
+	if (BIT(data, 15)) {
+		pcmReset();  // (and no interrupt for the FIFO it empties: games wait here for the chip to say it's idle)
+	} else {
+		interrupt();
 	}
-	p->fifoReset = fifoReset;
-	if (p->resetLine && !reset) {
-		pcmReset();
-	}
-	p->resetLine = reset;
-	if (p->state == PCM_IDLE && reset && p->mdLine && !mode) {
-		p->state = PCM_START, p->clocks = 4;  // into slave mode
-	}
-	p->mdLine = mode;
-	if (!p->mdLine && reset && start && !p->startLine) {
-		fifoPut(0xff), fifoPut(0x00), fifoPut(0x00), fifoPut(0x00);
-	}
-	p->startLine = start;
-	p->control = data;
 }
 
 u16 picoRead(unsigned upper, unsigned lower, u32 address, u16 data) {
@@ -286,7 +229,7 @@ u16 picoRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	switch (address >> 1 & 15) {
 	case 0: {  // the version: the region in bits 5-6
-		static const u8 regions[] = {[MD_NTSC_J] = 0x00, [MD_NTSC_U] = 0x40, [MD_PAL] = 0x20};
+		static const u8 regions[] = {[MD_NTSC_J] = 0x40, [MD_NTSC_U] = 0x60, [MD_PAL] = 0x20};
 		return regions[md.region];
 	}
 	case 1:  // the buttons (0: pressed)
@@ -306,7 +249,8 @@ u16 picoRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 		return fifoSpace();
 	case 9:
 		picoRunTo(md.cpuThread.clock);
-		return (u16) ((pico.pcm.state == PCM_IDLE) << 15);  // (/BUSY)
+		// bit 15: the chip is idle with nothing queued
+		return (u16) ((pico.pcm.state == PCM_WAIT && fifoSpace() == 63) << 15 | (pico.pcm.control & 0x7fff));
 	default:
 		return 0;
 	}
@@ -318,16 +262,11 @@ void picoWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if ((address >> 1 & 15) == 8) {
 		picoRunTo(md.cpuThread.clock);
-		// (A byte given while the FIFO is marked dry raises the interrupt again, as MAME's 315-5641 has it.)
-		bool dry = pico.pcm.fifoEmpty;
 		if (upper) {
 			fifoPut((u8) (data >> 8));
 		}
 		if (lower) {
 			fifoPut((u8) data);
-		}
-		if (dry) {
-			mdCpuRaise(MD_IRQ_PICO);
 		}
 	} else if ((address >> 1 & 15) == 9 && upper && lower) {
 		picoRunTo(md.cpuThread.clock);
