@@ -2058,20 +2058,25 @@ bool retro_load_game(const struct retro_game_info* info) {
 	snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
 	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
 	if (archiveIs(gamePath)) {
-		static const char* const cartridges[] = {"md", "gen", "smd", "bin", "32x", "sms", "gg", "sg", "sc", NULL};
+		// (a .bin last: a disc's tracks are .bin files beside its cue sheet)
+		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", NULL};
+		// (and a cartridge dumped chip by chip, as MAME's software lists have the Pico's)
+		static const char* const binary[] = {"bin", "ic1", "u1", "ic2", "rom", NULL};
 		char name[1024];
 		game = unpackFile(gamePath, cartridges, name, sizeof(name), &gameSize);
-		if (game) {
-			snprintf(kindPath, sizeof(kindPath), "%s", name);
-		} else {
+		if (!game) {
 			char text[512];
 			archive = archiveOpen(gamePath, ARCHIVE_IN_PLACE, NULL, text, sizeof(text));
-			if (!archive) {
+			if (archive) {
+				snprintf(gamePath, sizeof(gamePath), "%s", archiveImage(archive));
+				snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
+			} else if (!(game = unpackFile(gamePath, binary, name, sizeof(name), &gameSize))) {
 				loadError("%s", text);
 				return false;
 			}
-			snprintf(gamePath, sizeof(gamePath), "%s", archiveImage(archive));
-			snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
+		}
+		if (game) {
+			snprintf(kindPath, sizeof(kindPath), "%s", name);
 		}
 	}
 	bool cd = arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u");
