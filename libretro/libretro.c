@@ -1071,9 +1071,10 @@ static void readGun(unsigned player, unsigned gun) {
 // The frontend's players in turn: one for each port, or four for a Team Player or the 4-Way Play.
 // The Pico's tablet: its d-pad and red button (B); the pen moved by the left stick, the mouse or a touch,
 // pressed by A, the mouse's left button or the touch; the storyware's pages turned by L and R; the pen moved
-// between the page and the drawing pad by Select.
+// from the page to the drawing pad and off the tablet by Select. It starts off the tablet, as a game expects
+// it while it shows its title, and comes down on the page as it is first moved or pressed.
 static float penX = 160, penY = 112;
-static bool penOnPad, picoHeld[3];
+static bool penOnPad, penLifted, picoHeld[3];
 
 static void picoMessage(const char* text) {
 	struct retro_message message = {text, 120};
@@ -1091,14 +1092,18 @@ static void readPico(void) {
 	// The stick (a full push crosses the screen in about a second and a half)
 	int ax = inputState(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
 	int ay = inputState(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
-	penX += (abs(ax) > 4000 ? ax : 0) / 32768.0f * 4.0f;
-	penY += (abs(ay) > 4000 ? ay : 0) / 32768.0f * 4.0f;
-	penX += (float) inputState(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
-	penY += (float) inputState(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
+	int mx = inputState(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+	int my = inputState(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
+	bool moved = abs(ax) > 4000 || abs(ay) > 4000 || mx || my;
+	penX += (abs(ax) > 4000 ? ax : 0) / 32768.0f * 4.0f + (float) mx;
+	penY += (abs(ay) > 4000 ? ay : 0) / 32768.0f * 4.0f + (float) my;
 	if (inputState(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED)) {
 		penX = (inputState(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X) + 32768) * 320.0f / 65536.0f;
 		penY = (inputState(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y) + 32768) * 224.0f / 65536.0f;
 		press = true;
+	}
+	if (penLifted && (moved || press)) {
+		penLifted = false;
 	}
 	penX = penX < 0 ? 0 : penX > 319 ? 319 : penX;
 	penY = penY < 0 ? 0 : penY > 223 ? 223 : penY;
@@ -1118,12 +1123,15 @@ static void readPico(void) {
 		picoMessage(text);
 	}
 	if (now[2] && !picoHeld[2]) {
-		penOnPad = !penOnPad;
-		picoMessage(penOnPad ? "Pen on the drawing pad" : "Pen on the storyware");
+		// the storyware, the drawing pad, off the tablet, and round again
+		bool down = !penLifted;
+		penLifted = down && penOnPad;
+		penOnPad = down && !penOnPad;
+		picoMessage(penLifted ? "Pen off the tablet" : penOnPad ? "Pen on the drawing pad" : "Pen on the storyware");
 	}
 	memcpy(picoHeld, now, sizeof(now));
-	pico.penX = (u16) (PICO_PEN_LEFT + (int) penX);
-	pico.penY = (u16) ((penOnPad ? PICO_PAD_TOP : PICO_PAGE_TOP) + (int) (penY * 251.0f / 223.0f));
+	pico.penX = (u16) ((PICO_PEN_LEFT + (int) penX) | (penLifted ? PICO_PEN_LIFTED : 0));
+	pico.penY = (u16) (((penOnPad ? PICO_PAD_TOP : PICO_PAGE_TOP) + (int) (penY * 251.0f / 223.0f)) | (penLifted ? PICO_PEN_LIFTED : 0));
 }
 
 static void readMdPorts(void) {
@@ -2207,9 +2215,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) (megaDrive && mdPico ? picoDescriptors : megaDrive ? mdDescriptors : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors));
 	giveControllerInfo();
 	if (megaDrive && mdPico) {
-		pico.page = 1;  // (the book open at its first page)
-		penX = 160, penY = 112, penOnPad = false;
-		picoMessage("Pico: L and R turn the storyware's pages, Select moves the pen to the drawing pad");
+		pico.page = 0;  // (the book shut: games show their title for its cover)
+		penX = 160, penY = 112, penOnPad = false, penLifted = true;
+		picoMessage("Pico: L and R turn the storyware's pages, Select moves the pen to the drawing pad and off the tablet");
 	}
 	if (systemKind == SYSTEM_MCD && optionIs(environment, "arq_gen_cd_bram", "Per BIOS")) {
 		biosBram(true);
