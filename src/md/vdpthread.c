@@ -11,8 +11,9 @@
 // Fast's lines drawn on a thread of their own, as arqSNES's renderer is: fed in order through a ring of
 // the writes to the VDP's memories and the lines (and CRAM dots) to draw, each line drawn with the
 // memories as they were when it started. Without the thread, a line is drawn at once from the VDP's own.
-// Its FM sound made on another (the YM2612's writes and the samples to make, through a ring of its own),
-// or on the drawing thread where the device has fewer than three cores.
+// Its FM and PSG sound made on another (the chips' writes and the samples to make, through a ring of its
+// own), or on the drawing thread where the device has fewer than three cores. Balanced draws its lines
+// itself but makes its sound on that thread of its own too (on two cores or more).
 
 enum { RING = 1 << 16, POOL = 1024 };
 enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER, CMD_JOB, CMD_PSG_RUN, CMD_PSG_WRITE };
@@ -54,6 +55,7 @@ static void* jobArg;
 
 static bool wanted = true;
 bool mdRenderThreaded;
+bool mdSoundThreaded;
 void (*mdLineDrawn)(const struct MdLine* l);
 
 static void command(u64 c) {
@@ -202,7 +204,20 @@ static void start(void) {
 	if (!mdRenderThreaded) {
 		return;
 	}
-	fmWorker = sysconf(_SC_NPROCESSORS_ONLN) >= 3 && workerStart(&sound) ? &sound : &draw;
+	// (A sound thread Balanced started stays the one: the FM may be live on it.)
+	fmWorker = sound.running || (sysconf(_SC_NPROCESSORS_ONLN) >= 3 && workerStart(&sound)) ? &sound : &draw;
+	mdSoundThreaded = true;
+}
+
+// Balanced: the FM and the PSG made on a thread of their own, the lines still drawn here.
+void mdRenderSoundStart(void) {
+	if (mdSoundThreaded || !wanted || sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+		return;
+	}
+	if (workerStart(&sound)) {
+		fmWorker = &sound;
+		mdSoundThreaded = true;
+	}
 }
 
 // The line to fill in for the next: one in the pool for the thread (started when first wanted), or one
@@ -301,7 +316,7 @@ void mdRenderPsgWrite(u8 data) {
 // Every line given to the thread drawn, and its FM samples made: the chip's state back in md.opn2.chip
 // (whose own timers and volumes stay).
 void mdRenderFence(void) {
-	if (!mdRenderThreaded) {
+	if (!mdRenderThreaded && !mdSoundThreaded) {
 		return;
 	}
 	if (fmLive) {
@@ -346,7 +361,7 @@ void mdRenderJobDone(void) {
 
 // The thread's memories made the VDP's again (a state loaded, the console powered on).
 void mdRenderSync(void) {
-	if (!mdRenderThreaded) {
+	if (!mdRenderThreaded && !mdSoundThreaded) {
 		return;
 	}
 	mdRenderFence();
@@ -356,14 +371,14 @@ void mdRenderSync(void) {
 }
 
 void mdRenderStop(void) {
-	if (!mdRenderThreaded) {
+	if (!mdRenderThreaded && !mdSoundThreaded) {
 		return;
 	}
 	mdRenderFence();
 	workerStop(&sound);
 	workerStop(&draw);
 	fmWorker = &draw;
-	mdRenderThreaded = false;
+	mdRenderThreaded = mdSoundThreaded = false;
 }
 
 // Whether lines may be drawn on a thread.

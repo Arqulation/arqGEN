@@ -1625,6 +1625,9 @@ void mdRunFrame(void) {
 	if (checking < 0) {
 		checking = getenv("ARQ_GEN_JITCHECK") != NULL;
 	}
+	if (arq_genMode == MODE_BALANCED) {
+		mdRenderSoundStart();  // (from a frame's start: no samples made yet this frame)
+	}
 	while (!md.pending) {
 		u32 from = m68k.r.pc - 4;
 		const a64ins* code = arq_genMode != MODE_EXACT ? jit68Block(from) : NULL;
