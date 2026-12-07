@@ -42,8 +42,8 @@ static const i16 stepTable[16][16] = {
 };
 static const i8 stepChange[16] = {-1, -1, 0, 0, 1, 2, 2, 3, -1, -1, 0, 0, 1, 2, 2, 3};
 
-// A Pico game says so in its header: "SEGA PICO", "SEGATOYS PICO", "SAMSUNG PICO" (and one Japanese
-// edition of a game names its maker instead).
+// A Pico game says so in its header: "SEGA PICO", "SEGATOYS PICO", "SAMSUNG PICO" (and a few Japanese
+// ones name their series or maker instead: "IMA IKUNOUJYUKU", spelt "IMA IKUNOJYUKU" once, and "SEGA IAC").
 bool picoIdentify(const u8* rom, size_t size) {
 	if (size < 0x120) {
 		return false;
@@ -51,7 +51,7 @@ bool picoIdentify(const u8* rom, size_t size) {
 	char console[17];
 	memcpy(console, rom + 0x100, 16);
 	console[16] = 0;
-	return strstr(console, " PICO") || !memcmp(console, "IMA IKUNOUJYUKU", 15);
+	return strstr(console, " PICO") || !memcmp(console, "IMA IKUNO", 9) || !memcmp(console, "SEGA IAC ", 9);
 }
 
 static u8 fifoSpace(void) {
