@@ -923,6 +923,18 @@ static void cpuWriteIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 		if (!upper) {
 			return;
 		}
+		// Balanced and Fast: the Z80 runs whole instructions when the rest catches up, so it is brought up to
+		// this write first and sees the line at once. (Left to its next step, it ran one instruction more
+		// than it would have: a compilation loads a game's sound program over its menu's with the Z80
+		// stopped mid-routine and lets it go on from there, and from one instruction on it never answers.)
+		if (arq_genMode != MODE_EXACT && !md.apu.running) {
+			if (!md.bus.acquired && md.active == MD_ACTIVE_CPU && md.apuThread.clock < md.cpuThread.clock) {
+				mdApuRunFast();
+			}
+			md.apu.busreqLine = BIT(data, 8);
+			md.apu.busreqLatch = (u8) mdApuBusOwnerCPU();
+			return;
+		}
 		md.apu.busreqLine = BIT(data, 8);
 		return;
 	}
