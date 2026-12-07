@@ -1104,7 +1104,7 @@ static void dacDot(u32 hpos, u32 color) {
 	if (arq_genMode != MODE_EXACT && !md.mega32X) {
 		// (After the line it is on, which the thread draws; or here, as a line is, so that the picture's
 		// row made with the line is made again.)
-		struct MdLine* l = mdLineNext(arq_genMode == MODE_FAST);
+		struct MdLine* l = mdLineNext(true);
 		l->dot = 1, l->out = out, l->color = (u16) color, l->h40 = h40();
 		mdLineSubmit(l);
 		return;
@@ -2034,7 +2034,7 @@ static void fastLine(bool wide) {
 	if (v.dac.pixels < 0) {
 		return;
 	}
-	struct MdLine* l = mdLineNext(arq_genMode == MODE_FAST);  // (Balanced: drawn here)
+	struct MdLine* l = mdLineNext(true);  // (drawn on the drawing thread, or here without one)
 	l->compact = lineCompact(wide);
 	// (the 32X's line over it, as its frame buffer is now: on a 256-wide line a little to the right)
 	l->m32x = md.mega32X && m32xLineDecode(l->m32xLine, vcounter(), &l->m32xFlip);

@@ -85,8 +85,9 @@ static bool sibling(const char* path, const char* extension, char* out, size_t s
 static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_gen_mode", "Mode", NULL,
 		"Exact runs as ares does, clock for clock. Balanced runs the Mega Drive a line at a time, as Genesis "
-		"Plus GX does: much faster, with its timing as close as that. Fast is Balanced with the picture drawn "
-		"on a thread of its own. Saved states load in any mode. (The Master System, Game Gear and SG-1000 run "
+		"Plus GX does: much faster, with its timing as close as that, its picture and sound made on threads "
+		"of their own. Fast is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see "
+		"it. Saved states load in any mode. (The Master System, Game Gear and SG-1000 run "
 		"as Exact in every mode.)",
 		NULL, "system", { { "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
 	{ "arq_gen_cpu_clock", "CPU Clock", NULL,
@@ -119,9 +120,9 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"It needs the 32X's boot ROMs in the system folder (32X_G_BIOS.BIN, 32X_M_BIOS.BIN and "
 		"32X_S_BIOS.BIN). Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "Auto" },
-	{ "arq_gen_threads", "Fast Mode Threads", NULL,
-		"Fast mode's picture drawn on a thread of its own, as the device's cores allow. Off keeps it on the "
-		"main thread, for devices whose cores are busy.",
+	{ "arq_gen_threads", "Threads", NULL,
+		"Balanced and Fast make the picture and the sound on threads of their own, as the device's cores "
+		"allow. Off keeps them on the main thread, for devices whose cores are busy.",
 		NULL, "system_performance", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
 	{ "arq_gen_aspect", "Aspect Ratio", NULL,
 		"The console's own pixel shape, 4:3 as a TV showed it, or square pixels.",

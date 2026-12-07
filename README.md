@@ -19,8 +19,8 @@ checked against ares itself, frame by frame and sample by sample.
 The libretro core (`arq_gen_libretro`) plays all of them, with save states (runahead and rewind
 included), cheats, soft patches, memory maps for achievements and disc changes. Its Mode option picks
 how: **Exact** runs as ares does, clock for clock; **Balanced** runs the Mega Drive a line at a time
-with recompilers for the 68000 and the SH-2s; **Fast** is Balanced with the picture and the FM sound
-made on a thread of their own. The Master System, Game Gear and SG-1000 run as Exact in every mode.
+with recompilers for the 68000 and the SH-2s, its picture and sound made on threads of their own;
+**Fast** is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see it. The Master System, Game Gear and SG-1000 run as Exact in every mode.
 `genrun` runs a game headless for the checks below. The Arqulators app comes later.
 
 ## Building
