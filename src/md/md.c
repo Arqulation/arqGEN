@@ -1023,6 +1023,9 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (mdPico && address >= 0x800000 && address <= 0x9fffff) {
 		return picoRead(upper, lower, address, data);
 	}
+	if (mdPico && address <= 0x3fffff && address >= md.cart.romSize * 2) {
+		return 0;  // (past a Pico cartridge's ROM, where its accessories would answer: nothing there)
+	}
 	if (address <= 0x9fffff) {
 		return cartRead(upper, lower, address, data);
 	}
@@ -1439,9 +1442,10 @@ static void cpuMain(void) {
 			m68kInterrupt(Vector_Level6, 6);
 			return;
 		}
-		if (4 > m68k.r.i && mdCpuLower(MD_IRQ_HBLANK)) {
+		// (The VDP's line interrupt is level 4, and on a Pico level 5.)
+		if ((mdPico ? 5 : 4) > m68k.r.i && mdCpuLower(MD_IRQ_HBLANK)) {
 			mdVdpIrqAcknowledge(4);
-			m68kInterrupt(Vector_Level4, 4);
+			m68kInterrupt(mdPico ? Vector_Level5 : Vector_Level4, mdPico ? 5 : 4);
 			return;
 		}
 		if (3 > m68k.r.i && mdCpuLower(MD_IRQ_PICO)) {
@@ -1522,7 +1526,7 @@ static void replayPoint(bool loaded) {
 // the instruction that does.)
 static inline bool interruptDue(void) {
 	u32 p = md.cpu.state.interruptPending;
-	return (p >> MD_IRQ_RESET & 1) || (p >> MD_IRQ_VBLANK & 1 && m68k.r.i < 6) || (p >> MD_IRQ_HBLANK & 1 && m68k.r.i < 4)
+	return (p >> MD_IRQ_RESET & 1) || (p >> MD_IRQ_VBLANK & 1 && m68k.r.i < 6) || (p >> MD_IRQ_HBLANK & 1 && m68k.r.i < (mdPico ? 5 : 4))
 	       || (p >> MD_IRQ_PICO & 1 && m68k.r.i < 3) || (p >> MD_IRQ_EXTERNAL & 1 && m68k.r.i < 2);
 }
 
