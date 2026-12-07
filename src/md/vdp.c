@@ -62,10 +62,8 @@ static inline u32 visibleHeight(void) {
 
 // An 8-pixel row with its 4-bit pixels the other way round.
 static inline u32 hflip(u32 data) {
-	data = (data >> 16 & 0x0000ffff) | (data << 16 & 0xffff0000);
-	data = (data >> 8 & 0x00ff00ff) | (data << 8 & 0xff00ff00);
-	data = (data >> 4 & 0x0f0f0f0f) | (data << 4 & 0xf0f0f0f0);
-	return data;
+	data = __builtin_bswap32(data);
+	return (data >> 4 & 0x0f0f0f0f) | (data << 4 & 0xf0f0f0f0);
 }
 
 // The 128-bit shift registers of a layer's fetched pixels.
@@ -1551,6 +1549,44 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 	u32 const windowAddress = (l->h40 ? l->windowNametable & ~0x400 : l->windowNametable) & 0x7fff;
 	u32 const windowHmask = l->h40 ? 63 : 31;
 	u32 const fullVscroll = l->layers[which].vscroll;
+	// Without a window on the line, or the VRAM's 8-bit mode: each column's two tiles unpacked straight to
+	// where the fine scroll puts them, a pattern row read whole. (A column starts at 16 + fine: the 16 before
+	// pixels[16] take the column before the first and what it holds of the next.)
+	bool window = false;
+	for (u32 k = 0; a && k < columns; ++k) {
+		window |= (((i32) k << 4 < l->windowHoffset) ^ l->windowHdirection) || (((i32) l->vcounter < l->windowVoffset) ^ l->windowVdirection);
+	}
+	if (!l->vramMode && !window) {
+		u32 const fine = hscroll & 15;
+		for (i32 k = -1; k < (i32) columns; ++k) {
+			u32 vscroll = fullVscroll;
+			if (l->vscrollMode) {
+				vscroll = k < 0 ? (l->h40 ? lineVsram(vsram, 38) & lineVsram(vsram, 39) : 0) & 0x3ff : lineVsram(vsram, (u32) k << 1 | !a) & 0x3ff;
+			}
+			i32 x = k * 16 - (i32) (hscroll & ~15u);
+			u32 ly = y + vscroll;
+			i32 tileX = x >> 3 & (i32) hmask;
+			u32 tileY = ly >> (3 + interlace) & vmask;
+			u32 mapAddress = (planeAddress + ((tileY * (1u + hmask) + (u32) tileX) & 0xfff)) & 0x7fff;
+			u32 rows[2], extra[2];
+			for (int n = 0; n < 2; ++n) {
+				u16 data = vram[(mapAddress + (u32) n) & 0x7fff];
+				u32 mapped = (BITS(data, 0, 10) << (4 + interlace)) & 0x7fff;
+				u32 pixelY = ly & (7 + interlace * 8);
+				if (BIT(data, 12)) {
+					pixelY ^= 7 + interlace * 8;
+				}
+				u32 pattern = (generator | ((mapped + (pixelY << 1)) & 0x7fff)) & 0x7fff;  // (even: its row's two words together)
+				u32 words;
+				memcpy(&words, &vram[pattern], sizeof(words));
+				u32 row = words << 16 | words >> 16;
+				rows[n] = BIT(data, 11) ? hflip(row) : row;
+				extra[n] = (BIT(data, 15) << 2 | BITS(data, 13, 14)) * 0x11111111u;
+			}
+			unpackRow(&pixels[(k + 1) * 16 + (i32) fine], (u64) rows[0] << 32 | rows[1], (u64) extra[0] << 32 | extra[1]);
+		}
+		return;
+	}
 	struct MdU128 colors = {0, 0}, extras = {0, 0};
 	u8 windowed[2] = {0, 0};
 	for (i32 k = -1; k < (i32) columns; ++k) {

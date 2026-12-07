@@ -579,6 +579,8 @@ void mdRenderStop(void);
 void mdRenderThreads(bool on);
 bool mdRenderJob(void (*run)(void*), void* arg);
 void mdRenderJobDone(void);
+// Called on the drawing thread after each line (or CRAM dot) it draws, where set.
+extern void (*mdLineDrawn)(const struct MdLine* l);
 extern bool mdRenderThreaded;  // a thread is drawing
 // Fast's FM sound made on the drawing thread too, in order with the lines: the main thread runs only the
 // YM2612's timers (all its status shows) and gives the thread its writes and its samples to make. A

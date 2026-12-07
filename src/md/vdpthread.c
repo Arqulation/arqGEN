@@ -51,6 +51,7 @@ static void* jobArg;
 
 static bool wanted = true;
 bool mdRenderThreaded;
+void (*mdLineDrawn)(const struct MdLine* l);
 
 static void command(u64 c) {
 	u32 kind = (u32) (c >> 56);
@@ -86,7 +87,11 @@ static void command(u64 c) {
 			break;
 		}
 	} else {
-		mdDrawLine(&pool[(u32) c & (POOL - 1)], vram, vsram, cram);
+		const struct MdLine* l = &pool[(u32) c & (POOL - 1)];
+		mdDrawLine(l, vram, vsram, cram);
+		if (mdLineDrawn) {
+			mdLineDrawn(l);
+		}
 		__atomic_store_n(&linesDone, linesDone + 1, __ATOMIC_RELEASE);
 	}
 }
