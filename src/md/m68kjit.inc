@@ -209,6 +209,7 @@ struct Jit68Ctx {
 	bool banked;    // code from the 32X's ROM bank
 	bool fail;      // a word of code that can't be read
 	bool accessed;  // the instruction reached memory (and may have reached past it)
+	u32 owing;      // clocks not yet added to owed: added before anything reads it or the code branches
 };
 
 static u16 jit68Word(struct Jit68Ctx* x) {
@@ -250,7 +251,21 @@ static void jit68Prefetch(struct Jit68Ctx* x) {
 	a64_strh_w(&x->e, 9, 19, R68(irc));
 }
 
+// The clocks the instructions so far took, added to owed: before a call (memory, the exit) reads it,
+// before the code branches (each way would need them), and before it leaves.
+static void jit68Owe(struct Jit68Ctx* x) {
+	while (x->owing) {
+		u32 clocks = x->owing < 4095 ? x->owing : 4095;
+		x->owing -= clocks;
+		a64_mov_x_imm(&x->e, 10, (uintptr_t) &owed);
+		a64_ldr_w(&x->e, 9, 10, 0);
+		a64_add_w_imm(&x->e, 9, 9, clocks);
+		a64_str_w(&x->e, 9, 10, 0);
+	}
+}
+
 static void jit68Call(struct Jit68Ctx* x, const void* function) {
+	jit68Owe(x);
 	if (function == (const void*) jit68Read8 || function == (const void*) jit68Read16 || function == (const void*) jit68Read32) {
 		jit68Prefetch(x);
 	}
@@ -260,10 +275,7 @@ static void jit68Call(struct Jit68Ctx* x, const void* function) {
 }
 
 static void jit68Cycles(struct Jit68Ctx* x, u32 clocks) {
-	a64_mov_x_imm(&x->e, 10, (uintptr_t) &owed);
-	a64_ldr_w(&x->e, 9, 10, 0);
-	a64_add_w_imm(&x->e, 9, 9, clocks);
-	a64_str_w(&x->e, 9, 10, 0);
+	x->owing += clocks;
 }
 
 // A value cut to its size: zero-extended.
@@ -497,6 +509,56 @@ static void jit68Leave(struct Jit68Ctx* x, u32 next) {
 	jit68LeaveTo(x);
 }
 
+// A branch's target in a plain cartridge's ROM: its two words, which the page table gives as long as the
+// block is current (a mapping changed drops every block, and the access that changes it stops the block).
+static bool jit68RomWords(u32 address, u16* ir, u16* irc) {
+	address &= 0xffffff;
+	if (!plainCart || address > 0x3ffffc || (address & 1)) {
+		return false;
+	}
+	const u16 *first = readPages[address >> 16], *second = readPages[(address + 2) >> 16];
+	if (!first || !second) {
+		return false;
+	}
+	*ir = first[address >> 1 & 0x7fff];
+	*irc = second[(address + 2) >> 1 & 0x7fff];
+	return true;
+}
+
+// jit68Exit for such a target made in place when its reads would be cpuRead's straight ones: no stop
+// asked (a mapping may have changed), the bus not taken and no refresh falling on them. Else (and the
+// label returned is where it goes) the call. The way on, jumped to, takes nothing in a register.
+static a64ins* jit68ExitKnown(struct Jit68Ctx* x, u32 next, u16 ir, u16 irc) {
+	struct A64* e = &x->e;
+	jit68Owe(x);
+	a64_mov_x_imm(e, 10, (uintptr_t) &jit68Stop);
+	a64_ldrb_w(e, 9, 10, 0);
+	a64ins* stopped = a64_cbnz_w(e, 9);
+	a64_mov_x_imm(e, 10, (uintptr_t) &md.bus.acquired);
+	a64_ldr_w(e, 9, 10, 0);
+	a64ins* taken = a64_cbnz_w(e, 9);
+	a64_mov_x_imm(e, 10, (uintptr_t) &owed);
+	a64_ldr_w(e, 9, 10, 0);
+	a64_mov_x_imm(e, 10, (uintptr_t) &md.cpu.refresh.external);
+	a64_ldr_w(e, 10, 10, 0);
+	a64_add_w(e, 9, 9, 10);
+	a64_cmp_w_imm(e, 9, 121);
+	a64ins* refresh = a64_bcond(e, A64_GE);
+	a64_mov_w_imm(e, 9, next + 4);
+	a64_str_w(e, 9, 19, R68(pc));
+	a64_mov_w_imm(e, 9, ir);
+	a64_strh_w(e, 9, 19, R68(ir));
+	a64_mov_w_imm(e, 9, irc);
+	a64_strh_w(e, 9, 19, R68(irc));
+	a64ins* on = a64_b(e);
+	a64_patch(stopped, e->p);
+	a64_patch(taken, e->p);
+	a64_patch(refresh, e->p);
+	a64_mov_w_imm(e, 0, next);
+	jit68Call(x, (const void*) jit68Exit);
+	return on;
+}
+
 // Leaves for a known address: on into its block, linked, while there is time before the next event and
 // nothing asked to stop; else back to the run loop (noting the link to be made). A short loop back to the
 // block's own start isn't linked: the run loop looks at it for an idle loop. The prefetch is made either
@@ -504,15 +566,30 @@ static void jit68Leave(struct Jit68Ctx* x, u32 next) {
 // the target was compiled yet or not, which a state loaded (all links gone) relies on.
 static void jit68LeaveLinked(struct Jit68Ctx* x, u32 next) {
 	struct A64* e = &x->e;
+	u16 ir, irc;
+	bool known = jit68RomWords(next, &ir, &irc);
 	if (next <= x->start && x->start - next <= 16) {
-		jit68Leave(x, next);
+		if (known) {
+			a64_patch(jit68ExitKnown(x, next, ir, irc), e->p);
+			jit68Return(x);
+		} else {
+			jit68Leave(x, next);
+		}
 		return;
 	}
-	a64_mov_w_imm(e, 0, next);
-	jit68Call(x, (const void*) jit68Exit);
+	a64ins* made = NULL;
+	if (known) {
+		made = jit68ExitKnown(x, next, ir, irc);
+	} else {
+		a64_mov_w_imm(e, 0, next);
+		jit68Call(x, (const void*) jit68Exit);
+	}
 	a64_mov_x_imm(e, 10, (uintptr_t) &jit68Stop);
 	a64_ldrb_w(e, 9, 10, 0);
 	a64ins* stop = a64_cbnz_w(e, 9);
+	if (made) {
+		a64_patch(made, e->p);  // (no stop asked: on to the time left)
+	}
 	a64_mov_x_imm(e, 10, (uintptr_t) &owed);
 	a64_ldr_w(e, 9, 10, 0);
 	a64_mov_x_imm(e, 10, (uintptr_t) &jit68Limit);
@@ -535,6 +612,7 @@ static void jit68LeaveLinked(struct Jit68Ctx* x, u32 next) {
 // due), the block leaves before the next instruction.
 static void jit68StopCheck(struct Jit68Ctx* x) {
 	struct A64* e = &x->e;
+	jit68Owe(x);
 	a64_mov_x_imm(e, 10, (uintptr_t) &jit68Stop);
 	a64_ldrb_w(e, 9, 10, 0);
 	a64ins* go = a64_cbz_w(e, 9);
@@ -576,6 +654,7 @@ static bool jit68Instruction(struct Jit68Ctx* x, u32 address, u16 opcode) {
 			jit68LeaveLinked(x, target);
 			return true;
 		}
+		jit68Owe(x);
 		jit68Condition(x, op->a);
 		a64ins* not = a64_cbz_w(e, 9);
 		jit68Cycles(x, 10);
@@ -587,6 +666,7 @@ static bool jit68Instruction(struct Jit68Ctx* x, u32 address, u16 opcode) {
 	}
 	case JK_DBCC_ID: {
 		u32 target = address + 2 + (u32) (s16) jit68Word(x), next = address + 4;
+		jit68Owe(x);
 		jit68Condition(x, op->a);
 		a64ins* held = a64_cbnz_w(e, 9);
 		a64_ldr_w(e, 24, 19, D68(op->b));
