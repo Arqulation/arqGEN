@@ -7,6 +7,7 @@
 #define ARQ_GEN_MD_H
 
 #include "../common.h"
+#include "pico.h"
 #include "../compactdisc.h"
 #include "../m24c.h"
 #include "m68k.h"  // Arqulators' cpu/m68k
@@ -22,7 +23,7 @@
 enum { MD_NTSC_J, MD_NTSC_U, MD_PAL };
 enum { MD_ACTIVE_CPU, MD_ACTIVE_APU, MD_ACTIVE_VDP };
 enum { MD_BUS_APU = 1 << 0, MD_BUS_VDPFIFO = 1 << 1, MD_BUS_VDPDMA = 1 << 2 };
-enum { MD_IRQ_RESET, MD_IRQ_EXTERNAL, MD_IRQ_HBLANK, MD_IRQ_VBLANK };
+enum { MD_IRQ_RESET, MD_IRQ_EXTERNAL, MD_IRQ_HBLANK, MD_IRQ_VBLANK, MD_IRQ_PICO };
 enum {
 	MD_UP = 1 << 0, MD_DOWN = 1 << 1, MD_LEFT = 1 << 2, MD_RIGHT = 1 << 3, MD_A = 1 << 4, MD_B = 1 << 5, MD_C = 1 << 6, MD_START = 1 << 7,
 	MD_X = 1 << 8, MD_Y = 1 << 9, MD_Z = 1 << 10, MD_MODE = 1 << 11,
@@ -483,6 +484,7 @@ bool mdLoadCartMdPlus(const u8* rom, size_t size, const char* name, struct Compa
 // starts as that ROM is seen to leave it (svp.c).
 void mdSetSvpRom(const u8* rom);  // MD_PAD_*: the pads games loaded from now on find plugged in
 void mdUnload(void);
+void mdSetPico(int mode);  // whether a game is a Pico one: 0 by its header, 1 always, 2 never
 void mdPower(bool reset);
 // Runs to the end of the instruction a frame ended in (or returns at once with a frame that ended in
 // the same instruction as the one before): md.shown is the frame.
