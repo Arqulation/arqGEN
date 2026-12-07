@@ -230,7 +230,30 @@ static u16 jit68Word(struct Jit68Ctx* x) {
 	return page[address >> 1 & 0x7fff];
 }
 
+// The prefetch as the 68000 has it when it reads an operand: the code's next word, which is what a read of
+// nothing answers with. (A Mega CD game waiting for word RAM it hasn't been handed back compares what it
+// reads there with a word of the instruction itself, which the prefetch left from the block's start was.)
+static void jit68Prefetch(struct Jit68Ctx* x) {
+	u32 address = x->pc & 0xffffff;
+	const u16* page = readPages[address >> 16];
+	if (!page || (address & 1)) {
+		return;
+	}
+	if (address >= 0xe00000) {
+		u8 at = address >> 8 & 0xff;
+		x->firstPage = x->ram && x->firstPage < at ? x->firstPage : at;
+		x->lastPage = x->ram && x->lastPage > at ? x->lastPage : at;
+		x->ram = true;
+		jit68RamCode[at] = 1;
+	}
+	a64_mov_w_imm(&x->e, 9, page[address >> 1 & 0x7fff]);
+	a64_strh_w(&x->e, 9, 19, R68(irc));
+}
+
 static void jit68Call(struct Jit68Ctx* x, const void* function) {
+	if (function == (const void*) jit68Read8 || function == (const void*) jit68Read16 || function == (const void*) jit68Read32) {
+		jit68Prefetch(x);
+	}
 	a64_mov_x_imm(&x->e, 9, (uintptr_t) function);
 	a64_call_c(&x->e, 9);
 	x->accessed |= function != (const void*) jit68Exit;
