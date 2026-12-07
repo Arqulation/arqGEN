@@ -239,6 +239,9 @@ struct MdLine* mdLineNext(bool threaded) {
 void mdLineSubmit(struct MdLine* l) {
 	if (l == &scratch) {
 		mdDrawLineLive(l);
+		if (mdLineDrawn) {
+			mdLineDrawn(l);
+		}
 		return;
 	}
 	push(&draw, (u64) CMD_LINE << 56 | (linesGiven++ & (POOL - 1)));
