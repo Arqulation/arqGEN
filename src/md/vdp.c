@@ -902,13 +902,9 @@ static inline bool pixelAbove(const struct MdPixel* p) {
 	return p->priority == 1 && pixelSolid(p);
 }
 
-// A column's sixteen pixels as dacPixel draws them when neither shadow and highlight nor a test mode is on:
-// which of the two layers, the sprites and the backdrop shows in each, then its colour.
-static inline void dacColumn(bool wide, u32 x) {
-	u8 index[16], backdrop[16];
-#if defined(VDP_SSE2) || defined(VDP_NEON)
+// Sixteen pixels at a time (dacColumn, composeColumn, composeShadow): bytes, a mask being 0xff or 0.
 #if defined(VDP_SSE2)
-	typedef __m128i V;
+typedef __m128i V;
 #define LOAD(p) _mm_loadu_si128((const __m128i*) (p))
 #define AND(p, q) _mm_and_si128(p, q)
 #define OR(p, q) _mm_or_si128(p, q)
@@ -916,9 +912,11 @@ static inline void dacColumn(bool wide, u32 x) {
 #define SOLID(p) _mm_xor_si128(_mm_cmpeq_epi8(_mm_and_si128(p, _mm_set1_epi8(0x0f)), _mm_setzero_si128()), _mm_set1_epi8(-1))
 #define HIGH(p) _mm_cmplt_epi8(p, _mm_setzero_si128())
 #define SET(n) _mm_set1_epi8((char) (n))
+#define EQUAL(p, q) _mm_cmpeq_epi8(p, q)
+#define ADD(p, q) _mm_add_epi8(p, q)
 #define STORE(p, q) _mm_storeu_si128((__m128i*) (p), q)
-#else
-	typedef uint8x16_t V;
+#elif defined(VDP_NEON)
+typedef uint8x16_t V;
 #define LOAD(p) vld1q_u8(p)
 #define AND(p, q) vandq_u8(p, q)
 #define OR(p, q) vorrq_u8(p, q)
@@ -926,8 +924,16 @@ static inline void dacColumn(bool wide, u32 x) {
 #define SOLID(p) vtstq_u8(p, vdupq_n_u8(0x0f))
 #define HIGH(p) vtstq_u8(p, vdupq_n_u8(0x80))
 #define SET(n) vdupq_n_u8((u8) (n))
+#define EQUAL(p, q) vceqq_u8(p, q)
+#define ADD(p, q) vaddq_u8(p, q)
 #define STORE(p, q) vst1q_u8(p, q)
 #endif
+
+// A column's sixteen pixels as dacPixel draws them when neither shadow and highlight nor a test mode is on:
+// which of the two layers, the sprites and the backdrop shows in each, then its colour.
+static inline void dacColumn(bool wide, u32 x) {
+	u8 index[16], backdrop[16];
+#if defined(VDP_SSE2) || defined(VDP_NEON)
 	V a = LOAD(&v.layerA.pixels[16 + x]), b = LOAD(&v.layerB.pixels[16 + x]), s = LOAD(&v.sprite.pixels[x]);
 	V aSolid = SOLID(a), bSolid = SOLID(b), sSolid = SOLID(s);
 	V aAbove = AND(aSolid, HIGH(a)), bAbove = AND(bSolid, HIGH(b)), sAbove = AND(sSolid, HIGH(s));
@@ -938,14 +944,6 @@ static inline void dacColumn(bool wide, u32 x) {
 	V none = ANDNOT(ANDNOT(ANDNOT(SET(-1), useS), useA), useB);
 	STORE(index, OR(ANDNOT(AND(shown, SET(0x3f)), none), AND(SET(v.io.backgroundColor & 0x3f), none)));
 	STORE(backdrop, AND(none, SET(1)));
-#undef LOAD
-#undef AND
-#undef OR
-#undef ANDNOT
-#undef SOLID
-#undef HIGH
-#undef SET
-#undef STORE
 #else
 	struct MdPixel g = {v.io.backgroundColor, 0, 1};
 	for (u32 n = 0; n < 16; ++n) {
@@ -1623,27 +1621,6 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, bool wide, bool single) {
 	u8 index[16], backdrop[16];
 #if defined(VDP_SSE2) || defined(VDP_NEON)
-#if defined(VDP_SSE2)
-	typedef __m128i V;
-#define LOAD(p) _mm_loadu_si128((const __m128i*) (p))
-#define AND(p, q) _mm_and_si128(p, q)
-#define OR(p, q) _mm_or_si128(p, q)
-#define ANDNOT(p, q) _mm_andnot_si128(q, p)
-#define SOLID(p) _mm_xor_si128(_mm_cmpeq_epi8(_mm_and_si128(p, _mm_set1_epi8(0x0f)), _mm_setzero_si128()), _mm_set1_epi8(-1))
-#define HIGH(p) _mm_cmplt_epi8(p, _mm_setzero_si128())
-#define SET(n) _mm_set1_epi8((char) (n))
-#define STORE(p, q) _mm_storeu_si128((__m128i*) (p), q)
-#else
-	typedef uint8x16_t V;
-#define LOAD(p) vld1q_u8(p)
-#define AND(p, q) vandq_u8(p, q)
-#define OR(p, q) vorrq_u8(p, q)
-#define ANDNOT(p, q) vbicq_u8(p, q)
-#define SOLID(p) vtstq_u8(p, vdupq_n_u8(0x0f))
-#define HIGH(p) vtstq_u8(p, vdupq_n_u8(0x80))
-#define SET(n) vdupq_n_u8((u8) (n))
-#define STORE(p, q) vst1q_u8(p, q)
-#endif
 	V a = LOAD(a8), b = LOAD(b8), s = LOAD(s8);
 	V aSolid = SOLID(a), bSolid = SOLID(b), sSolid = SOLID(s);
 	V aAbove = AND(aSolid, HIGH(a)), bAbove = AND(bSolid, HIGH(b)), sAbove = AND(sSolid, HIGH(s));
@@ -1672,14 +1649,6 @@ static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8*
 #endif
 	STORE(index, chosen);
 	STORE(backdrop, AND(none, SET(1)));
-#undef LOAD
-#undef AND
-#undef OR
-#undef ANDNOT
-#undef SOLID
-#undef HIGH
-#undef SET
-#undef STORE
 #else
 	struct MdPixel g = {background, 0, 1};
 	for (u32 n = 0; n < 16; ++n) {
@@ -1748,6 +1717,55 @@ static inline u32 shadowPixel(u8 a8, u8 b8, u8 s8, u8 background, const u16* cra
 	return (u32) pixel.backdrop << 11 | mode << 9 | cram[pixel.color & 63];
 }
 
+// Sixteen pixels as shadowPixel draws them, a dot each.
+static inline void composeShadow(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram) {
+#if defined(VDP_SSE2) || defined(VDP_NEON)
+	V a = LOAD(a8), b = LOAD(b8), s = LOAD(s8);
+	V aSolid = SOLID(a), bSolid = SOLID(b), sSolid = SOLID(s);
+	V aAbove = AND(aSolid, HIGH(a)), bAbove = AND(bSolid, HIGH(b)), sAbove = AND(sSolid, HIGH(s));
+	V useA = OR(aAbove, ANDNOT(aSolid, bAbove));
+	V useB = ANDNOT(bSolid, useA);
+	V useS = OR(sAbove, ANDNOT(ANDNOT(sSolid, bAbove), aAbove));
+	V one = SET(1), sColor = AND(s, SET(0x3f));
+	// (a sprite's colour 0x0e, 0x1e or 0x2e is drawn normal; 0x3e lifts what is behind it a step, 0x3f shadows it)
+	V up = AND(useS, EQUAL(sColor, SET(0x3e))), shadow = AND(useS, EQUAL(sColor, SET(0x3f)));
+	V normal = ANDNOT(AND(useS, EQUAL(AND(s, SET(0x0f)), SET(0x0e))), up);
+	V sprite = ANDNOT(ANDNOT(useS, up), shadow);  // the sprite's own colour shown
+	V mode = AND(OR(HIGH(a), HIGH(b)), one);  // 0 shadow, 1 normal, 2 highlight
+	mode = OR(mode, AND(ANDNOT(sprite, normal), AND(HIGH(s), one)));
+	mode = OR(ANDNOT(mode, normal), AND(normal, one));
+	mode = ANDNOT(ADD(mode, AND(up, one)), shadow);
+	V none = ANDNOT(ANDNOT(SET(-1), useA), useB);  // neither layer: the background
+	V bg = OR(ANDNOT(OR(AND(a, useA), AND(b, useB)), none), AND(SET(background), none));
+	V chosen = AND(OR(AND(sprite, s), ANDNOT(bg, sprite)), SET(0x3f));
+	V high = OR(ANDNOT(AND(none, SET(1 << 3)), sprite), ADD(mode, mode));  // (bits 8-15: the backdrop's 11, the mode's 9)
+#if defined(VDP_NEON) && defined(__aarch64__)
+	uint8x16x2_t c0 = vld2q_u8((const u8*) cram), c1 = vld2q_u8((const u8*) cram + 32);
+	uint8x16x2_t c2 = vld2q_u8((const u8*) cram + 64), c3 = vld2q_u8((const u8*) cram + 96);
+	uint8x16x4_t lows = {{c0.val[0], c1.val[0], c2.val[0], c3.val[0]}};
+	uint8x16x4_t highs = {{c0.val[1], c1.val[1], c2.val[1], c3.val[1]}};
+	uint8x16_t lo = vqtbl4q_u8(lows, chosen);
+	uint8x16_t hi = vorrq_u8(vqtbl4q_u8(highs, chosen), high);
+	uint16x8_t first = vreinterpretq_u16_u8(vzip1q_u8(lo, hi)), second = vreinterpretq_u16_u8(vzip2q_u8(lo, hi));
+	vst1q_u32(out, vmovl_u16(vget_low_u16(first)));
+	vst1q_u32(out + 4, vmovl_high_u16(first));
+	vst1q_u32(out + 8, vmovl_u16(vget_low_u16(second)));
+	vst1q_u32(out + 12, vmovl_high_u16(second));
+#else
+	u8 index[16], extra[16];
+	STORE(index, chosen);
+	STORE(extra, high);
+	for (u32 n = 0; n < 16; ++n) {
+		out[n] = (u32) extra[n] << 8 | cram[index[n]];
+	}
+#endif
+#else
+	for (u32 n = 0; n < 16; ++n) {
+		out[n] = shadowPixel(a8[n], b8[n], s8[n], background, cram);
+	}
+#endif
+}
+
 // A line of the picture (or a CRAM dot), from the VDP's memories or a copy of them.
 static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const u16* cram) {
 	u32 const dots = l->wide ? 4 : 5;
@@ -1775,8 +1793,8 @@ static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, 
 				composeColumn(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, l->wide, true);
 			}
 		} else {
-			for (u32 x = 0; x < pixels; ++x) {
-				out[x] = shadowPixel(a[16 + x], b[16 + x], l->sprites[x], l->background, cram);
+			for (u32 x = 0; x < pixels; x += 16) {
+				composeShadow(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram);
 			}
 		}
 		return;
@@ -1787,10 +1805,13 @@ static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, 
 		}
 		return;
 	}
-	for (u32 x = 0; x < pixels; ++x, out += dots) {
-		u32 color = shadowPixel(a[16 + x], b[16 + x], l->sprites[x], l->background, cram);
-		for (u32 n = 0; n < dots; ++n) {
-			out[n] = color;
+	for (u32 x = 0; x < pixels; x += 16) {
+		u32 colors[16];
+		composeShadow(colors, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram);
+		for (u32 n = 0; n < 16; ++n, out += dots) {
+			for (u32 d = 0; d < dots; ++d) {
+				out[d] = colors[n];
+			}
 		}
 	}
 }
