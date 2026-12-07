@@ -286,7 +286,7 @@ u16 picoRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	switch (address >> 1 & 15) {
 	case 0: {  // the version: the region in bits 5-6
-		static const u8 regions[] = {[MD_NTSC_J] = 0x00, [MD_NTSC_U] = 0x40, [MD_PAL] = 0x20};
+		static const u8 regions[] = {[MD_NTSC_J] = 0x40, [MD_NTSC_U] = 0x60, [MD_PAL] = 0x20};
 		return regions[md.region];
 	}
 	case 1:  // the buttons (0: pressed)
