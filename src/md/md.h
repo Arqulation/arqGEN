@@ -475,6 +475,9 @@ void mdSetTmss(bool on);
 // A 32X game, with the 32X's three ROMs: the 68000's vectors (256 bytes) and the two SH-2s' (2048, 1024).
 bool mdLoad32x(const u8* rom, size_t size, const char* name, const u8* vectors, const u8* master, const u8* slave, int region);
 bool mdLoadCd(const u8* bios, size_t size, struct CompactDisc* disc, int region);
+// The same with a 32X on the console (its three boot ROMs as mdLoad32x takes them), for the discs that use both.
+bool mdLoadCd32x(const u8* bios, size_t size, struct CompactDisc* disc, int region, const u8* vectors, const u8* master, const u8* slave);
+bool mdDiscWants32x(struct CompactDisc* disc);  // whether a disc is one of those
 // A cartridge that starts, with a Mega CD attached as well ("mode 1": the cartridge uses the CD unit).
 bool mdLoadCartCd(const u8* rom, size_t size, const char* name, const u8* bios, size_t biosSize, struct CompactDisc* disc, int region);
 // A cartridge with the audio tracks of an MD+ game (a MegaSD cartridge's; megasd.c). The disc is closed
