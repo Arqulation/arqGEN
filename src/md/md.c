@@ -1379,7 +1379,7 @@ static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 dat
 #define M68K_WRITE(upper, lower, address, data) cpuWrite((upper), (lower), (address), (data))
 // The bus lock doesn't work on a Mega Drive, so TAS doesn't write.
 #define M68K_LOCKABLE false
-#include "../m68k.inc"
+#include "m68k.inc"
 #include "m68kjit.inc"
 
 static void cpuMain(void) {

@@ -2,8 +2,9 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// m68kref seed instructions: ares's 68000 run on random memory (tests/m68kbus.h), printing what
-// tests/m68kfuzz.c prints for arqGEN's. TRACE=from prints every instruction from that one on.
+// m68kref seed instructions: ares's 68000 run on random memory (arqulators/tests/m68kbus.h), printing
+// what arqulators/tests/m68kfuzz.c prints for the port (Arqulators' cpu/m68k). TRACE=from prints every
+// instruction from that one on.
 #include <ares/ares.hpp>
 #include <component/processor/m68000/m68000.hpp>
 extern "C" {

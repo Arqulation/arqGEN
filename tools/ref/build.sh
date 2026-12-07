@@ -14,7 +14,7 @@ if [ ! -d "$ares/.git" ]; then
 fi
 mkdir -p "$out/ares"
 git -C "$ares" archive "$commit" | tar -x -C "$out/ares"
-cp "$here/aresrun.cpp" "$here/z80ref.cpp" "$here/ymref.cpp" "$here/m68kref.cpp" "$here/opnref.cpp" "$here/sh2ref.cpp" "$here/../../tests/z80bus.h" "$here/../../tests/m68kbus.h" "$here/../../tests/sh2bus.h" "$out/ares/"
+cp "$here/aresrun.cpp" "$here/z80ref.cpp" "$here/ymref.cpp" "$here/m68kref.cpp" "$here/opnref.cpp" "$here/sh2ref.cpp" "$here/../../tests/z80bus.h" "$here/../../arqulators/tests/m68kbus.h" "$here/../../tests/sh2bus.h" "$out/ares/"
 cd "$out/ares"
 sed -i 's|^auto CPU::main() -> void {$|extern "C" void aresrunInstruction();\nauto CPU::main() -> void {\n  aresrunInstruction();|' ares/ms/cpu/cpu.cpp
 sed -i 's|^auto CPU::main() -> void {$|extern "C" void aresrunInstruction();\nauto CPU::main() -> void {\n  aresrunInstruction();|' ares/sg/cpu/cpu.cpp

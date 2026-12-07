@@ -506,7 +506,7 @@ static void eventWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 #define M68K_READ(upper, lower, address, data) eventRead((upper), (lower), (address), (data))
 #define M68K_WRITE(upper, lower, address, data) eventWrite((upper), (lower), (address), (data))
 #define M68K_LOCKABLE true
-#include "../m68k.inc"
+#include "m68k.inc"
 
 // What the processor does next, decided once: 0 halted, 1-6 an interrupt of that level, 7 its reset,
 // 8 an instruction.
