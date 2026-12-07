@@ -2774,7 +2774,11 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 			if (arq_genMode != MODE_EXACT && md.active == MD_ACTIVE_APU && md.psgThread.clock < due) {
 				mdPsgRunTo(due);  // Balanced and Fast: the PSG is behind the Z80 that writes to it
 			}
-			sn76489Write(&v.psg.chip, (u8) data);
+			if (mdRenderPsg()) {
+				mdRenderPsgWrite((u8) data);
+			} else {
+				sn76489Write(&v.psg.chip, (u8) data);
+			}
 		}
 		return;
 	case 0x18:
@@ -2784,6 +2788,9 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		if (v.test.address == 0) {
 			v.dac.test.disableLayers = BIT(data, 6);
 			v.dac.test.forceLayer = BITS(data, 7, 8);
+			if (v.psg.test.volumeOverride != BIT(data, 9) && mdRenderFm()) {
+				mdRenderFence();  // (the PSG back from the sound thread, which makes it without the override)
+			}
 			v.psg.test.volumeOverride = BIT(data, 9);
 			v.psg.test.volumeChannel = BITS(data, 10, 11);
 			v.sprite.test.disablePhase1 = BIT(data, 12);
@@ -2798,8 +2805,8 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 
 // The steps before the next in which a counter of a channel that can be heard runs out: nothing the
 // chip gives changes in them. (A silent channel's are moved on as they would go: psgSilentRun.)
-static u32 psgQuiet(const struct Sn76489* chip) {
-	if (v.psg.test.volumeOverride) {
+static u32 psgQuiet(const struct Sn76489* chip, bool override) {
+	if (override) {
 		return 0;
 	}
 	u32 quiet = ~0u;
@@ -2848,16 +2855,15 @@ static void psgSilentRun(struct Sn76489* chip, u32 run) {
 
 void (*mdPsgRepeat)(double sample, u32 count);
 
-void mdPsgRunTo(u64 until) {
-	do {
+// Steps of a PSG (v.psg.chip, or the sound thread's copy), each one's sample given: those in which nothing
+// it gives changes at once.
+void mdPsgSteps(struct Sn76489* chip, u32 steps, bool override) {
+	while (steps) {
 		u8 channels[4];
-		u64 step = md.psgThread.scalar * 16;
-		u32 quiet = psgQuiet(&v.psg.chip);
-		if (quiet && md.psgThread.clock + step <= until) {
-			// As many of them as come before until, each the same sample, at once.
-			u64 room = (until - md.psgThread.clock) / step;
-			u32 run = room < quiet ? (u32) room : quiet;
-			struct Sn76489* chip = &v.psg.chip;
+		u32 quiet = psgQuiet(chip, override);
+		if (quiet && steps > 1) {
+			// As many of them as come before the last, each the same sample, at once.
+			u32 run = steps - 1 < quiet ? steps - 1 : quiet;
 			for (int n = 0; n < 3; ++n) {
 				channels[n] = chip->tone[n].output ? chip->tone[n].volume : 15;
 			}
@@ -2874,25 +2880,35 @@ void mdPsgRunTo(u64 until) {
 					md.psgSample(output / 4.0 * 0.625);
 				}
 			}
-			md.psgThread.clock += step * run;
-			if (until < md.psgThread.clock) {
-				break;
-			}
+			steps -= run;
 		}
-		sn76489Clock(&v.psg.chip, channels);
-		if (v.psg.test.volumeOverride) {
+		sn76489Clock(chip, channels);
+		if (override) {
 			channels[0] = channels[1] = channels[2] = channels[3] = channels[v.psg.test.volumeChannel];
 		}
 		double output = 0.0;
-		output += sn76489Level(&v.psg.chip, v.psg.volume, channels, 0);
-		output += sn76489Level(&v.psg.chip, v.psg.volume, channels, 1);
-		output += sn76489Level(&v.psg.chip, v.psg.volume, channels, 2);
-		output += sn76489Level(&v.psg.chip, v.psg.volume, channels, 3);
+		output += sn76489Level(chip, v.psg.volume, channels, 0);
+		output += sn76489Level(chip, v.psg.volume, channels, 1);
+		output += sn76489Level(chip, v.psg.volume, channels, 2);
+		output += sn76489Level(chip, v.psg.volume, channels, 3);
 		if (md.psgSample) {
 			md.psgSample(output / 4.0 * 0.625);
 		}
-		md.psgThread.clock += md.psgThread.scalar * 16;
-	} while (!(until < md.psgThread.clock));
+		steps--;
+	}
+}
+
+// The PSG up to a clock: its steps until one ends past it (at least one). In Fast with a sound thread, made
+// there.
+void mdPsgRunTo(u64 until) {
+	u64 step = md.psgThread.scalar * 16;
+	u32 steps = until < md.psgThread.clock ? 1 : (u32) ((until - md.psgThread.clock) / step) + 1;
+	md.psgThread.clock += step * steps;
+	if (mdRenderPsg()) {
+		mdRenderPsgRun(steps);
+	} else {
+		mdPsgSteps(&v.psg.chip, steps, v.psg.test.volumeOverride);
+	}
 }
 
 void mdVdpUnsettle(void) {
@@ -2922,6 +2938,7 @@ void mdVdpPower(bool reset) {
 	memset(&v.latch, 0, sizeof(v.latch));
 	memset(&v.state, 0, sizeof(v.state));
 
+	mdRenderFence();  // (the PSG back from the sound thread)
 	sn76489Power(&v.psg.chip);
 	threadFrequency(&md.psgThread, md.frequency / 15.0);
 	memset(&v.psg.test, 0, sizeof(v.psg.test));

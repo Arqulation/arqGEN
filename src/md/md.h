@@ -591,6 +591,13 @@ static inline bool mdRenderFm(void) {
 void mdRenderFmSample(void);
 void mdRenderFmWrite(u16 address, u8 data);
 void mdRenderFmPower(void);
+// The PSG made there too, but with the test register's volume override.
+static inline bool mdRenderPsg(void) {
+	return mdRenderFm() && !md.vdp.psg.test.volumeOverride;
+}
+void mdRenderPsgRun(u32 steps);
+void mdRenderPsgWrite(u8 data);
+void mdPsgSteps(struct Sn76489* chip, u32 steps, bool override);
 void mdOpn2RunTo(u64 until);
 void mdOpn2Write(u16 address, u8 data);  // a write to the YM2612 at 0-3 (after mdOpn2RunTo)
 void mdApuRunFast(void);

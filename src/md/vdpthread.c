@@ -15,7 +15,7 @@
 // or on the drawing thread where the device has fewer than three cores.
 
 enum { RING = 1 << 16, POOL = 1024 };
-enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER, CMD_JOB };
+enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER, CMD_JOB, CMD_PSG_RUN, CMD_PSG_WRITE };
 
 // A thread fed through a ring of commands, which it does in order.
 struct Worker {
@@ -44,6 +44,9 @@ static _Alignas(64) u32 linesDone;
 static struct Ym2612 fm;
 static bool fmLive;
 static u32 fmOwed;
+// And its PSG (a copy of md.vdp.psg.chip from the first PSG command after a fence).
+static struct Sn76489 psg;
+static bool psgLive;
 
 // A job given to the drawing thread (mdRenderJob): run after the lines given before it.
 static void (*jobRun)(void*);
@@ -69,6 +72,10 @@ static void command(u64 c) {
 				md.opn2Sample(out[0] / 32768.0, out[1] / 32768.0);
 			}
 		}
+	} else if (kind == CMD_PSG_RUN) {
+		mdPsgSteps(&psg, (u32) c, false);
+	} else if (kind == CMD_PSG_WRITE) {
+		sn76489Write(&psg, (u8) c);
 	} else if (kind == CMD_JOB) {
 		jobRun(jobArg);
 	} else if (kind == CMD_FM_POWER) {
@@ -272,6 +279,23 @@ void mdRenderFmPower(void) {
 	push(fmWorker, (u64) CMD_FM_POWER << 56);
 }
 
+static void psgStart(void) {
+	if (!psgLive) {
+		psg = md.vdp.psg.chip;
+		psgLive = true;
+	}
+}
+
+void mdRenderPsgRun(u32 steps) {
+	psgStart();
+	push(fmWorker, (u64) CMD_PSG_RUN << 56 | steps);
+}
+
+void mdRenderPsgWrite(u8 data) {
+	psgStart();
+	push(fmWorker, (u64) CMD_PSG_WRITE << 56 | data);
+}
+
 // Every line given to the thread drawn, and its FM samples made: the chip's state back in md.opn2.chip
 // (whose own timers and volumes stay).
 void mdRenderFence(void) {
@@ -291,6 +315,14 @@ void mdRenderFence(void) {
 		y->timerA = kept.timerA, y->timerB = kept.timerB;
 		memcpy(y->gain, kept.gain, sizeof(y->gain));
 		fmLive = false;
+	}
+	if (psgLive) {
+		struct Sn76489* p = &md.vdp.psg.chip;
+		u8 gain[4];
+		memcpy(gain, p->gain, sizeof(gain));
+		*p = psg;
+		memcpy(p->gain, gain, sizeof(gain));
+		psgLive = false;
 	}
 }
 
