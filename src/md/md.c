@@ -225,6 +225,9 @@ static void catchUp(void) {
 		if (md.psgThread.clock < md.cpuThread.clock) {
 			mdPsgRunTo(md.cpuThread.clock);
 		}
+		if (mdPico) {
+			picoRunTo(md.cpuThread.clock);
+		}
 	}
 	// Balanced: nothing else is seen by the 68000 before the VDP's next line event but through the bus, and
 // the Z80 (cpuWait).
@@ -923,6 +926,18 @@ static void cpuWriteIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 		if (!upper) {
 			return;
 		}
+		// Balanced and Fast: the Z80 runs whole instructions when the rest catches up, so it is brought up to
+		// this write first and sees the line at once. (Left to its next step, it ran one instruction more
+		// than it would have: a compilation loads a game's sound program over its menu's with the Z80
+		// stopped mid-routine and lets it go on from there, and from one instruction on it never answers.)
+		if (arq_genMode != MODE_EXACT && !md.apu.running) {
+			if (!md.bus.acquired && md.active == MD_ACTIVE_CPU && md.apuThread.clock < md.cpuThread.clock) {
+				mdApuRunFast();
+			}
+			md.apu.busreqLine = BIT(data, 8);
+			md.apu.busreqLatch = (u8) mdApuBusOwnerCPU();
+			return;
+		}
 		md.apu.busreqLine = BIT(data, 8);
 		return;
 	}
@@ -1005,6 +1020,9 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (md.mega32X && address <= 0x9fffff) {
 		return address <= 0x7fffff ? m32xCartRead(upper, lower, address, data) : m32xReadExternal(upper, lower, address, data);
 	}
+	if (mdPico && address >= 0x800000 && address <= 0x9fffff) {
+		return picoRead(upper, lower, address, data);
+	}
 	if (address <= 0x9fffff) {
 		return cartRead(upper, lower, address, data);
 	}
@@ -1075,6 +1093,10 @@ void mdBusAccessWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		}
 		return;
 	}
+	if (mdPico && address >= 0x800000 && address <= 0x9fffff) {
+		picoWrite(upper, lower, address, data);
+		return;
+	}
 	if (address <= 0x9fffff) {
 		cartWrite(upper, lower, address, data);
 		return;
@@ -1118,6 +1140,8 @@ void mdBusAccessWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 }
 
+static bool mcdAsked;  // the 68000 has read or written the Mega CD's registers since it last reached word RAM
+
 // Balanced: the rest brought up to the 68000 before it reaches them.
 // As Exact has them: up to the 68000's last wait (its idle cycles since then aren't waits).
 static inline void catchUpFor(u32 address) {
@@ -1127,6 +1151,20 @@ static inline void catchUpFor(u32 address) {
 		catchUp();
 		md.cpuThread.clock = now;
 		catchAt = 0;  // and the waits in the access too
+	}
+	// The Mega CD's word RAM, reached for the first time since the 68000 last looked at the gate array: the
+	// sub 68000 brought up to this one first. It hands the RAM over (or swaps its halves) a few
+	// instructions after it lowers the flag the main one waits on, and the main one reads at once: a
+	// European BIOS copies a disc's first program that way, and got the half from before the swap.
+	if (md.megaCD && arq_genMode != MODE_EXACT && md.active == MD_ACTIVE_CPU) {
+		if (address >= 0xa12000 && address <= 0xa120ff) {
+			mcdAsked = true;
+		} else if (mcdAsked && address >= (md.cart.rom ? 0x600000u : 0x200000u) && address <= (md.cart.rom ? 0x7fffffu : 0x3fffffu)) {
+			mcdAsked = false;
+			if (mcd.thread.clock < md.cpuThread.clock) {
+				mcdRun();
+			}
+		}
 	}
 }
 
@@ -1406,6 +1444,10 @@ static void cpuMain(void) {
 			m68kInterrupt(Vector_Level4, 4);
 			return;
 		}
+		if (3 > m68k.r.i && mdCpuLower(MD_IRQ_PICO)) {
+			m68kInterrupt(Vector_Level3, 3);  // (the Pico's speech FIFO run dry)
+			return;
+		}
 		if (2 > m68k.r.i && mdCpuLower(MD_IRQ_EXTERNAL)) {
 			mdVdpIrqAcknowledge(2);
 			m68kInterrupt(Vector_Level2, 2);
@@ -1481,7 +1523,7 @@ static void replayPoint(bool loaded) {
 static inline bool interruptDue(void) {
 	u32 p = md.cpu.state.interruptPending;
 	return (p >> MD_IRQ_RESET & 1) || (p >> MD_IRQ_VBLANK & 1 && m68k.r.i < 6) || (p >> MD_IRQ_HBLANK & 1 && m68k.r.i < 4)
-	       || (p >> MD_IRQ_EXTERNAL & 1 && m68k.r.i < 2);
+	       || (p >> MD_IRQ_PICO & 1 && m68k.r.i < 3) || (p >> MD_IRQ_EXTERNAL & 1 && m68k.r.i < 2);
 }
 
 // Balanced and Fast: the recompiler's block at the 68000's next instruction, compiled if it isn't yet; NULL
@@ -1592,6 +1634,9 @@ void mdRunFrame(void) {
 			mdPsgRunTo(waited);
 		}
 	}
+	if (mdPico) {
+		picoRunTo(md.cpuThread.clock);  // (the frame's speech all made)
+	}
 	if (mdRenderFm()) {
 		mdRenderFence();  // (the FM samples made on the thread in the frame's sound before it's mixed)
 	}
@@ -1629,7 +1674,7 @@ void mdPower(bool reset) {
 		memset(md.cpu.ram, 0xff, sizeof(md.cpu.ram));
 	}
 	md.cpu.io.version = tmss;
-	md.cpu.io.romEnable = !tmss;
+	md.cpu.io.romEnable = !tmss || mdPico;  // (a Pico has no boot ROM)
 	md.cpu.io.vdpEnable[0] = !tmss;
 	md.cpu.io.vdpEnable[1] = !tmss;
 	memset(&md.cpu.refresh, 0, sizeof(md.cpu.refresh));
@@ -1688,6 +1733,10 @@ void mdPower(bool reset) {
 	md.threads[md.threadCount++] = &md.opn2Thread;
 	md.threads[md.threadCount++] = &md.vdpThread;
 	md.threads[md.threadCount++] = &md.psgThread;
+	if (mdPico) {
+		picoPower();
+		md.threads[md.threadCount++] = &pico.thread;
+	}
 	for (u32 n = 0; n < md.threadCount; ++n) {
 		if (md.threads[n]) {
 			md.threads[n]->clock = n;
@@ -1741,6 +1790,10 @@ static int identifyRegion(const u8* rom, size_t size, const char* name) {
 		--count;
 	}
 	bool j = false, u = false, e = false;
+	// A Pico's starts with the regions' bits as a digit ("8F": Europe, the French one).
+	if (mdPico && count && region[0] >= '1' && region[0] <= '9') {
+		count = 1;
+	}
 	// (Compared as C strings, so a zero ends it.)
 	if (count >= 5 && !memcmp(region, "JAPAN", 5) && (count == 5 || !region[5])) {
 		j = true;
@@ -2162,6 +2215,9 @@ size_t mdStateSize(void) {
 	if (md.mega32X) {
 		size += sizeof(m32x) + 2;
 	}
+	if (mdPico) {
+		size += sizeof(pico);
+	}
 	return size;
 }
 
@@ -2190,6 +2246,10 @@ void mdStateSave(u8* state) {
 		at += sizeof(m32x);
 		*at++ = waitingIndex(m32x.shm.waiting);
 		*at++ = waitingIndex(m32x.shs.waiting);
+	}
+	if (mdPico) {
+		memcpy(at, &pico, sizeof(pico));
+		at += sizeof(pico);
 	}
 	size_t size;
 	if (md.cart.m24c) {
@@ -2235,7 +2295,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 	size_t const picture = (size_t) MD_SCREEN_WIDTH * md.rows * sizeof(u32);
 	u32 const pictures = heldAt <= heldCount ? waitingPictures(pending, heldCount, heldAt) : 0;
 	if (heldAt > heldCount || pictures > 64 ||
-	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? sizeof(m32x) + 2 : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
+	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? sizeof(m32x) + 2 : 0) + (mdPico ? sizeof(pico) : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
 	    || (rows && (u64) last * MD_SCREEN_WIDTH >= (u64) MD_SCREEN_WIDTH * md.rows)) {
 		return false;
 	}
@@ -2277,6 +2337,13 @@ bool mdStateLoad(const u8* state, size_t size) {
 		struct Thread* const threads[] = {NULL, &md.cpuThread, &m32x.shm.thread, &m32x.shs.thread};
 		m32x.shm.waiting = threads[*at++ & 3];
 		m32x.shs.waiting = threads[*at++ & 3];
+	}
+	if (mdPico) {
+		u8 buttons = pico.buttons;
+		u16 x = pico.penX, y = pico.penY;
+		memcpy(&pico, at, sizeof(pico));
+		at += sizeof(pico);
+		pico.buttons = buttons, pico.penX = x, pico.penY = y;  // (the player's hands stay where they are)
 	}
 	if (md.cart.m24c) {
 		memcpy(md.cart.m24c, at, sizeof(struct M24c));
@@ -2330,6 +2397,13 @@ static u32 roundUp(u32 size) {
 	return rounded;
 }
 
+// Whether a game is a Pico one: 0 by its header, 1 always, 2 never.
+static int picoMode;
+
+void mdSetPico(int mode) {
+	picoMode = mode;
+}
+
 bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	void (*psgSample)(double) = md.psgSample;
 	void (*opn2Sample)(double, double) = md.opn2Sample;
@@ -2345,6 +2419,7 @@ bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	}
 	// (The one game whose region the rearranged ROM would change isn't one of those rearranged.)
 	md.mega32X = loading32x;
+	mdPico = !md.mega32X && (picoMode == 1 || (!picoMode && picoIdentify(rom, size)));
 	md.region = (u8) (region >= 0 ? region : md.mega32X ? identifyRegion32x(rom, size) : identifyRegion(rom, size, name));
 	md.frequency = md.region == MD_PAL ? 4433618.75 * 12.0 : 315.0 / 88.0 * 1000000.0 * 15.0;
 	// With a 32X the 68000 lets the parts it doesn't talk to all the time catch up less often.
@@ -2479,6 +2554,7 @@ bool mdLoadCartMdPlus(const u8* rom, size_t size, const char* name, struct Compa
 
 void mdUnload(void) {
 	mdRenderStop();
+	mdPico = false;
 	if (md.megasd.disc && !(md.megaCD && mcd.disc == md.megasd.disc)) {
 		compactDiscClose(md.megasd.disc);
 	}

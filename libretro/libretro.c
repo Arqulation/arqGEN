@@ -105,6 +105,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The console's own startup from the system folder (bios_U.sms, bios_E.sms or bios_J.sms by region, "
 		"bios.sms, bios.gg) before the game. Changing it restarts the game.",
 		NULL, "system", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_pico", "Sega Pico", NULL,
+		"Whether a game is a Pico one: as its header says, or always (for a prototype that doesn't say so), "
+		"or never. Changing it restarts the game.",
+		NULL, "system", { { "Auto", NULL }, { "Always", NULL }, { "Never", NULL }, { NULL, NULL } }, "Auto" },
 	{ "arq_gen_tmss", "Mega Drive TMSS", NULL,
 		"A later Mega Drive's startup screen (bios_MD.bin from the system folder) before the game, as the "
 		"consoles that check for the licence show it. Changing it restarts the game.",
@@ -161,7 +165,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "video", { { "Double field", NULL }, { "Single field", NULL }, { NULL, NULL } }, "Double field" },
 	{ "arq_gen_psg_volume", "PSG Volume", NULL, "The SN76489's volume.", NULL, "audio", PERCENTS, "100%" },
 	{ "arq_gen_fm_volume", "FM Volume", NULL, "The YM2612's (or the Master System's YM2413's) volume.", NULL, "audio", PERCENTS, "100%" },
-	{ "arq_gen_cd_volume", "CD Volume", NULL, "The Mega CD's PCM chip and its CD audio, and an MD+ game's tracks.", NULL, "audio", PERCENTS, "100%" },
+	{ "arq_gen_cd_volume", "CD Volume", NULL, "The Mega CD's PCM chip and its CD audio, an MD+ game's tracks, and a Pico's speech.", NULL, "audio", PERCENTS, "100%" },
 	{ "arq_gen_pwm_volume", "PWM Volume", NULL, "The 32X's sound.", NULL, "audio", PERCENTS, "100%" },
 	{ "arq_gen_audio_filter", "Audio Filter", NULL,
 		"A low-pass filter that softens the chips' sharp edges, or an equaliser of three bands.",
@@ -375,6 +379,10 @@ static void psgRepeat(double sample, u32 count) {
 	s->count += count;
 }
 
+static void picoMono(double sample) {
+	streamAdd(STREAM_PCM, sample, sample);
+}
+
 static void psgStereo(double left, double right) {
 	streamAdd(STREAM_PSG, left, right);
 }
@@ -486,6 +494,7 @@ static void soundFrame(void) {
 	active[STREAM_OPLL] = (systemKind == SYSTEM_MS) && ms.hasOpll;
 	active[STREAM_FM] = systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
 	active[STREAM_PCM] = active[STREAM_CDDA] = systemKind == SYSTEM_MCD;
+	active[STREAM_PCM] |= systemKind == SYSTEM_MD && mdPico;  // (the Pico's speech)
 	active[STREAM_PWM] = systemKind == SYSTEM_32X;
 	active[STREAM_MDPLUS] = systemKind == SYSTEM_MD && md.megasd.disc;
 	const double volumes[STREAMS] = {psgVolume, fmVolume, cdVolume, cdVolume, pwmVolume, cdVolume, fmVolume};
@@ -1060,6 +1069,63 @@ static void readGun(unsigned player, unsigned gun) {
 }
 
 // The frontend's players in turn: one for each port, or four for a Team Player or the 4-Way Play.
+// The Pico's tablet: its d-pad and red button (B); the pen moved by the left stick, the mouse or a touch,
+// pressed by A, the mouse's left button or the touch; the storyware's pages turned by L and R; the pen moved
+// between the page and the drawing pad by Select.
+static float penX = 160, penY = 112;
+static bool penOnPad, picoHeld[3];
+
+static void picoMessage(const char* text) {
+	struct retro_message message = {text, 120};
+	environment(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+}
+
+static void readPico(void) {
+	u8 buttons = 0;
+	buttons |= held(0, RETRO_DEVICE_ID_JOYPAD_UP) ? PICO_UP : 0;
+	buttons |= held(0, RETRO_DEVICE_ID_JOYPAD_DOWN) ? PICO_DOWN : 0;
+	buttons |= held(0, RETRO_DEVICE_ID_JOYPAD_LEFT) ? PICO_LEFT : 0;
+	buttons |= held(0, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? PICO_RIGHT : 0;
+	buttons |= held(0, RETRO_DEVICE_ID_JOYPAD_B) ? PICO_RED : 0;
+	bool press = held(0, RETRO_DEVICE_ID_JOYPAD_A) || inputState(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
+	// The stick (a full push crosses the screen in about a second and a half)
+	int ax = inputState(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+	int ay = inputState(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
+	penX += (abs(ax) > 4000 ? ax : 0) / 32768.0f * 4.0f;
+	penY += (abs(ay) > 4000 ? ay : 0) / 32768.0f * 4.0f;
+	penX += (float) inputState(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+	penY += (float) inputState(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
+	if (inputState(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED)) {
+		penX = (inputState(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X) + 32768) * 320.0f / 65536.0f;
+		penY = (inputState(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y) + 32768) * 224.0f / 65536.0f;
+		press = true;
+	}
+	penX = penX < 0 ? 0 : penX > 319 ? 319 : penX;
+	penY = penY < 0 ? 0 : penY > 223 ? 223 : penY;
+	buttons |= press ? PICO_PEN : 0;
+	pico.buttons = buttons;
+	// Pages and the pen's place, as each button goes down
+	bool now[3] = {held(0, RETRO_DEVICE_ID_JOYPAD_L), held(0, RETRO_DEVICE_ID_JOYPAD_R), held(0, RETRO_DEVICE_ID_JOYPAD_SELECT)};
+	char text[64];
+	if (now[0] && !picoHeld[0] && pico.page > 0) {
+		pico.page--;
+		snprintf(text, sizeof(text), pico.page ? "Storyware page %u" : "Storyware closed", pico.page);
+		picoMessage(text);
+	}
+	if (now[1] && !picoHeld[1] && pico.page < 6) {
+		pico.page++;
+		snprintf(text, sizeof(text), "Storyware page %u", pico.page);
+		picoMessage(text);
+	}
+	if (now[2] && !picoHeld[2]) {
+		penOnPad = !penOnPad;
+		picoMessage(penOnPad ? "Pen on the drawing pad" : "Pen on the storyware");
+	}
+	memcpy(picoHeld, now, sizeof(now));
+	pico.penX = (u16) (PICO_PEN_LEFT + (int) penX);
+	pico.penY = (u16) ((penOnPad ? PICO_PAD_TOP : PICO_PAGE_TOP) + (int) (penY * 251.0f / 223.0f));
+}
+
 static void readMdPorts(void) {
 	unsigned player = 0;
 	for (unsigned port = 0; port < 2; ++port) {
@@ -1176,6 +1242,9 @@ static void readPads(void) {
 	if (megaDrive()) {
 		readMdPorts();
 	}
+	if (megaDrive() && mdPico) {
+		readPico();
+	}
 	unsigned msPlayer = 0;  // the frontend's players in turn: four for a Master Tap
 	for (unsigned port = 0; port < 2; ++port) {
 		if (megaDrive()) {
@@ -1236,6 +1305,18 @@ static const struct retro_input_descriptor mdDescriptors[] = {
 	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" }
 	PAD(0), PAD(1), PAD(2), PAD(3), PAD(4), PAD(5), PAD(6), PAD(7),
 #undef PAD
+	{ 0, 0, 0, 0, NULL },
+};
+
+static const struct retro_input_descriptor picoDescriptors[] = {
+	DPAD(0),
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "Red Button" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "Pen Press" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "Page Back" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "Page On" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Pen: Storyware / Drawing Pad" },
+	{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, "Pen X" },
+	{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y, "Pen Y" },
 	{ 0, 0, 0, 0, NULL },
 };
 
@@ -1813,6 +1894,8 @@ static bool loadMd(void) {
 	free(svp);
 	md.psgSample = psgMono;
 	mdPsgRepeat = psgRepeat;
+	mdPicoSample = picoMono;
+	mdSetPico(optionIs(environment, "arq_gen_pico", "Always") ? 1 : optionIs(environment, "arq_gen_pico", "Never") ? 2 : 0);
 	md.opn2Sample = fmStereo;
 	md.megasdSample = mdplusStereo;
 	const char* name = strrchr(gamePath, '/') ? strrchr(gamePath, '/') + 1 : gamePath;
@@ -2058,20 +2141,25 @@ bool retro_load_game(const struct retro_game_info* info) {
 	snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
 	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
 	if (archiveIs(gamePath)) {
-		static const char* const cartridges[] = {"md", "gen", "smd", "bin", "32x", "sms", "gg", "sg", "sc", NULL};
+		// (a .bin last: a disc's tracks are .bin files beside its cue sheet)
+		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", NULL};
+		// (and a cartridge dumped chip by chip, as MAME's software lists have the Pico's)
+		static const char* const binary[] = {"bin", "ic1", "u1", "ic2", "rom", NULL};
 		char name[1024];
 		game = unpackFile(gamePath, cartridges, name, sizeof(name), &gameSize);
-		if (game) {
-			snprintf(kindPath, sizeof(kindPath), "%s", name);
-		} else {
+		if (!game) {
 			char text[512];
 			archive = archiveOpen(gamePath, ARCHIVE_IN_PLACE, NULL, text, sizeof(text));
-			if (!archive) {
+			if (archive) {
+				snprintf(gamePath, sizeof(gamePath), "%s", archiveImage(archive));
+				snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
+			} else if (!(game = unpackFile(gamePath, binary, name, sizeof(name), &gameSize))) {
 				loadError("%s", text);
 				return false;
 			}
-			snprintf(gamePath, sizeof(gamePath), "%s", archiveImage(archive));
-			snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
+		}
+		if (game) {
+			snprintf(kindPath, sizeof(kindPath), "%s", name);
 		}
 	}
 	bool cd = arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u");
@@ -2116,8 +2204,13 @@ bool retro_load_game(const struct retro_game_info* info) {
 	}
 	makeColors();
 	previousWidth = previousHeight = 0;
-	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) (megaDrive ? mdDescriptors : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors));
+	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) (megaDrive && mdPico ? picoDescriptors : megaDrive ? mdDescriptors : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors));
 	giveControllerInfo();
+	if (megaDrive && mdPico) {
+		pico.page = 1;  // (the book open at its first page)
+		penX = 160, penY = 112, penOnPad = false;
+		picoMessage("Pico: L and R turn the storyware's pages, Select moves the pen to the drawing pad");
+	}
 	if (systemKind == SYSTEM_MCD && optionIs(environment, "arq_gen_cd_bram", "Per BIOS")) {
 		biosBram(true);
 	}

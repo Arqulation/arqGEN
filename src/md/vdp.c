@@ -2215,6 +2215,38 @@ static u32 lineDmaRate(void) {
 	return wide ? (blank ? 205 : 18) : (blank ? 167 : 16);
 }
 
+// The master clocks a transfer takes from where the 68000 is now, for this many free slots: each line it
+// runs through gives its own, far more of them once the picture is blank. (Priced whole at the rate of
+// the line it started on, one that began in the picture and ran on into the vertical blanking held the
+// 68000 for twice as long as it should: a Mega CD game's opening film sends a frame that way, and its sub
+// 68000, running on meanwhile, got ahead of what the disc had read.)
+static u64 lineDmaClocks(u32 slots) {
+	bool wide = v.latch.displayWidth;
+	u32 perLine = lineClocks(wide);
+	if (!v.io.displayEnable) {
+		return (u64) slots * perLine / (wide ? 205 : 167);
+	}
+	u64 now = md.active == MD_ACTIVE_APU ? md.apuThread.clock : md.cpuThread.clock;
+	u64 start = lineStart(), into = now > start ? (now - start) / md.vdpThread.scalar : 0;
+	u32 left = into < perLine ? perLine - (u32) into : 0;
+	// The frame's lines counted from the picture's first: the counter's last ones come before it.
+	u32 lines = pal() ? 313 : 262, shown = v30() ? 240 : 224;
+	u32 line = (vcounter() < 0x180 ? vcounter() : vcounter() + lines - 0x200) % lines;
+	u64 clocks = 0;
+	while (true) {
+		bool blank = line >= shown && line != lines - 1;
+		u32 rate = wide ? (blank ? 205 : 18) : (blank ? 167 : 16);
+		u32 here = (u32) ((u64) rate * left / perLine);
+		if (slots <= here) {
+			return clocks + (u64) slots * perLine / rate;
+		}
+		slots -= here;
+		clocks += left;
+		left = perLine;
+		line = (line + 1) % lines;
+	}
+}
+
 // A write through the data port takes its place in the FIFO, which empties a byte of VRAM (or a word of
 // CRAM or VSRAM) a free slot: the 68000 waits for room while all four places are taken.
 static void lineFifoWrite(unsigned target) {
@@ -2254,7 +2286,7 @@ static void lineDma(void) {
 		md.bus.acquired &= ~(u32) MD_BUS_VDPDMA;
 		// A word to VRAM takes two of the line's free slots (a byte each); to CRAM or VSRAM, one.
 		u32 slots = words * ((v.command.target & 0xf) == 1 ? 2 : 1);
-		u32 clocks = (u32) ((u64) slots * lineClocks(v.latch.displayWidth) / lineDmaRate() / 7);
+		u32 clocks = (u32) (lineDmaClocks(slots) / 7);
 		if (md.active == MD_ACTIVE_CPU && clocks) {
 			mdCpuWait(clocks);
 		}
@@ -2268,7 +2300,7 @@ static void lineDma(void) {
 			bytes += copy ? !v.dma.read : 1;
 		}
 		u64 now = md.active == MD_ACTIVE_APU ? md.apuThread.clock : md.cpuThread.clock;
-		lineDmaBusy = now + (u64) bytes * (copy ? 2 : 1) * lineClocks(v.latch.displayWidth) / lineDmaRate() * md.vdpThread.scalar;
+		lineDmaBusy = now + lineDmaClocks(bytes * (copy ? 2 : 1)) * md.vdpThread.scalar;
 	}
 	v.dma.active = 0;
 	md.bus.acquired &= ~(u32) MD_BUS_VDPDMA;

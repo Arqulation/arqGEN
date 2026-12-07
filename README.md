@@ -1,7 +1,7 @@
 # arqGEN
 
 An emulator for Sega's 8- and 16-bit consoles, built for ARM and x86 handhelds: SG-1000, Master
-System, Game Gear, Mega Drive (Genesis), Mega CD (Sega CD) and 32X. It is a C port of
+System, Game Gear, Mega Drive (Genesis), Mega CD (Sega CD), 32X and Pico. It is a C port of
 [ares](https://github.com/ares-emulator/ares)'s cores, which stay the reference: each part is
 checked against ares itself, frame by frame and sample by sample.
 
@@ -12,7 +12,8 @@ checked against ares itself, frame by frame and sample by sample.
 | Master System, Game Gear | Runs. Pictures and sound match ares on the games checked. |
 | SG-1000 | Runs. Pictures and sound match ares on the cartridge games checked. |
 | Mega Drive | Runs: 68000, Z80, VDP, YM2612, PSG, three- and six-button pads, the mouse, save RAM, serial EEPROMs, the J-Cart and Realtec boards and the SVP chip. The chip's own 2 KiB ROM isn't included or needed: it only starts the chip, which here starts in the state that ROM is seen to leave. (A copy is used if one is given.) Pictures and sound match ares on the games checked. |
-| Mega CD | Runs, from CHD images and cue sheets, alone or with a cartridge that uses it (MSU-MD). Pictures and sound match ares on the discs checked. A data track stored as 2048-byte sectors gets its error detection and correction bytes back as the disc has them. MD+ cartridges play their tracks too. Backup RAM is kept per game or per BIOS region, and the RAM cartridge can be in the slot. |
+| Mega CD | Runs, from CHD images and cue sheets (a .zip of one is read where it lies), alone or with a cartridge that uses it (MSU-MD). Pictures and sound match ares on the discs checked. A data track stored as 2048-byte sectors gets its error detection and correction bytes back as the disc has them. MD+ cartridges play their tracks too. Backup RAM is kept per game or per BIOS region, and the RAM cartridge can be in the slot. |
+| Pico | Runs: the Mega Drive's 68000 and VDP with the tablet (its buttons, the pen on the drawing pad and on the storyware, the book's pages) and the speech chip. A game is taken for a Pico one by its header, or by the Sega Pico option. Checked by starting the games of MAME's software list, not yet against a reference. |
 | 32X | Runs: both SH-2s with their cache, timers, DMA and serial link, the frame buffer and the PWM sound. Pictures and sound match ares on the games checked. Not yet: 32X games on CD. |
 
 The libretro core (`arq_gen_libretro`) plays all of them, with save states (runahead and rewind
