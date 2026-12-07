@@ -1666,8 +1666,30 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 	}
 }
 
+// The CRAM's colours by their two bytes, for looking sixteen up at a time (AArch64): made once a line.
+struct CramLookup {
+#if defined(VDP_NEON) && defined(__aarch64__)
+	uint8x16x4_t low, high;
+#else
+	u8 unused;
+#endif
+};
+
+static inline void cramLookup(struct CramLookup* t, const u16* cram) {
+#if defined(VDP_NEON) && defined(__aarch64__)
+	uint8x16x2_t c0 = vld2q_u8((const u8*) cram), c1 = vld2q_u8((const u8*) cram + 32);
+	uint8x16x2_t c2 = vld2q_u8((const u8*) cram + 64), c3 = vld2q_u8((const u8*) cram + 96);
+	t->low = (uint8x16x4_t) {{c0.val[0], c1.val[0], c2.val[0], c3.val[0]}};
+	t->high = (uint8x16x4_t) {{c0.val[1], c1.val[1], c2.val[1], c3.val[1]}};
+#else
+	(void) cram;
+	t->unused = 0;
+#endif
+}
+
 // Sixteen pixels as dacColumn draws them (no shadow and highlight), from the layers' and sprites' pixels.
-static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, bool wide, bool single) {
+static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, const struct CramLookup* t, bool wide, bool single) {
+	(void) t;
 	u8 index[16], backdrop[16];
 #if defined(VDP_SSE2) || defined(VDP_NEON)
 	V a = LOAD(a8), b = LOAD(b8), s = LOAD(s8);
@@ -1682,12 +1704,8 @@ static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8*
 #if defined(VDP_NEON) && defined(__aarch64__)
 	if (single) {
 		// Each dot's CRAM colour by its two bytes, looked up sixteen at a time.
-		uint8x16x2_t c0 = vld2q_u8((const u8*) cram), c1 = vld2q_u8((const u8*) cram + 32);
-		uint8x16x2_t c2 = vld2q_u8((const u8*) cram + 64), c3 = vld2q_u8((const u8*) cram + 96);
-		uint8x16x4_t low = {{c0.val[0], c1.val[0], c2.val[0], c3.val[0]}};
-		uint8x16x4_t high = {{c0.val[1], c1.val[1], c2.val[1], c3.val[1]}};
-		uint8x16_t lo = vqtbl4q_u8(low, chosen);
-		uint8x16_t hi = vorrq_u8(vqtbl4q_u8(high, chosen), vorrq_u8(vandq_u8(none, vdupq_n_u8(1 << 3)), vdupq_n_u8(1 << 1)));
+		uint8x16_t lo = vqtbl4q_u8(t->low, chosen);
+		uint8x16_t hi = vorrq_u8(vqtbl4q_u8(t->high, chosen), vorrq_u8(vandq_u8(none, vdupq_n_u8(1 << 3)), vdupq_n_u8(1 << 1)));
 		uint16x8_t first = vreinterpretq_u16_u8(vzip1q_u8(lo, hi)), second = vreinterpretq_u16_u8(vzip2q_u8(lo, hi));
 		vst1q_u32(out, vmovl_u16(vget_low_u16(first)));
 		vst1q_u32(out + 4, vmovl_high_u16(first));
@@ -1767,7 +1785,8 @@ static inline u32 shadowPixel(u8 a8, u8 b8, u8 s8, u8 background, const u16* cra
 }
 
 // Sixteen pixels as shadowPixel draws them, a dot each.
-static inline void composeShadow(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram) {
+static inline void composeShadow(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, const struct CramLookup* t) {
+	(void) cram, (void) t;
 #if defined(VDP_SSE2) || defined(VDP_NEON)
 	V a = LOAD(a8), b = LOAD(b8), s = LOAD(s8);
 	V aSolid = SOLID(a), bSolid = SOLID(b), sSolid = SOLID(s);
@@ -1789,12 +1808,8 @@ static inline void composeShadow(u32* out, const u8* a8, const u8* b8, const u8*
 	V chosen = AND(OR(AND(sprite, s), ANDNOT(bg, sprite)), SET(0x3f));
 	V high = OR(ANDNOT(AND(none, SET(1 << 3)), sprite), ADD(mode, mode));  // (bits 8-15: the backdrop's 11, the mode's 9)
 #if defined(VDP_NEON) && defined(__aarch64__)
-	uint8x16x2_t c0 = vld2q_u8((const u8*) cram), c1 = vld2q_u8((const u8*) cram + 32);
-	uint8x16x2_t c2 = vld2q_u8((const u8*) cram + 64), c3 = vld2q_u8((const u8*) cram + 96);
-	uint8x16x4_t lows = {{c0.val[0], c1.val[0], c2.val[0], c3.val[0]}};
-	uint8x16x4_t highs = {{c0.val[1], c1.val[1], c2.val[1], c3.val[1]}};
-	uint8x16_t lo = vqtbl4q_u8(lows, chosen);
-	uint8x16_t hi = vorrq_u8(vqtbl4q_u8(highs, chosen), high);
+	uint8x16_t lo = vqtbl4q_u8(t->low, chosen);
+	uint8x16_t hi = vorrq_u8(vqtbl4q_u8(t->high, chosen), high);
 	uint16x8_t first = vreinterpretq_u16_u8(vzip1q_u8(lo, hi)), second = vreinterpretq_u16_u8(vzip2q_u8(lo, hi));
 	vst1q_u32(out, vmovl_u16(vget_low_u16(first)));
 	vst1q_u32(out + 4, vmovl_high_u16(first));
@@ -1835,28 +1850,30 @@ static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, 
 	u8 a[352], b[352];
 	drawLayer(l, 0, a, vram, vsram);
 	drawLayer(l, 1, b, vram, vsram);
+	struct CramLookup t;
+	cramLookup(&t, cram);
 	u32* out = l->out;
 	if (l->compact) {
 		if (!l->shadowHighlight) {
 			for (u32 x = 0; x < pixels; x += 16) {
-				composeColumn(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, l->wide, true);
+				composeColumn(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t, l->wide, true);
 			}
 		} else {
 			for (u32 x = 0; x < pixels; x += 16) {
-				composeShadow(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram);
+				composeShadow(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t);
 			}
 		}
 		return;
 	}
 	if (!l->shadowHighlight) {
 		for (u32 x = 0; x < pixels; x += 16, out += 16 * dots) {
-			composeColumn(out, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, l->wide, false);
+			composeColumn(out, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t, l->wide, false);
 		}
 		return;
 	}
 	for (u32 x = 0; x < pixels; x += 16) {
 		u32 colors[16];
-		composeShadow(colors, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram);
+		composeShadow(colors, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t);
 		for (u32 n = 0; n < 16; ++n, out += dots) {
 			for (u32 d = 0; d < dots; ++d) {
 				out[d] = colors[n];
