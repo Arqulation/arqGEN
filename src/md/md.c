@@ -1118,6 +1118,8 @@ void mdBusAccessWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 }
 
+static bool mcdAsked;  // the 68000 has read or written the Mega CD's registers since it last reached word RAM
+
 // Balanced: the rest brought up to the 68000 before it reaches them.
 // As Exact has them: up to the 68000's last wait (its idle cycles since then aren't waits).
 static inline void catchUpFor(u32 address) {
@@ -1127,6 +1129,20 @@ static inline void catchUpFor(u32 address) {
 		catchUp();
 		md.cpuThread.clock = now;
 		catchAt = 0;  // and the waits in the access too
+	}
+	// The Mega CD's word RAM, reached for the first time since the 68000 last looked at the gate array: the
+	// sub 68000 brought up to this one first. It hands the RAM over (or swaps its halves) a few
+	// instructions after it lowers the flag the main one waits on, and the main one reads at once: a
+	// European BIOS copies a disc's first program that way, and got the half from before the swap.
+	if (md.megaCD && arq_genMode != MODE_EXACT && md.active == MD_ACTIVE_CPU) {
+		if (address >= 0xa12000 && address <= 0xa120ff) {
+			mcdAsked = true;
+		} else if (mcdAsked && address >= (md.cart.rom ? 0x600000u : 0x200000u) && address <= (md.cart.rom ? 0x7fffffu : 0x3fffffu)) {
+			mcdAsked = false;
+			if (mcd.thread.clock < md.cpuThread.clock) {
+				mcdRun();
+			}
+		}
 	}
 }
 
