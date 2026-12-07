@@ -208,6 +208,12 @@ static void catchUp(void) {
 		md.vdpUntil = md.cpuThread.clock;
 		mdVdpRun();
 	}
+	// The Mega CD's sub 68000 keeps step with this one whatever else is there: the two pass commands through
+	// flags each must see the other change within a few instructions (and a 32X's coarser sync, below, let
+	// a disc's first program take a stale answer for a new one).
+	if (md.megaCD && mcd.thread.clock < md.cpuThread.clock) {
+		mcdRun();
+	}
 	if (md.cpu.cyclesUntilFullSync <= 0) {
 		// (Fast syncs the 32X's SH-2s more coarsely, and before the 68000 reaches the 32X: mdBusRead.)
 		md.cpu.cyclesUntilFullSync = arq_genMode != MODE_EXACT && md.mega32X ? SYNC32X : md.cpu.minCyclesBetweenSyncs;
@@ -218,9 +224,6 @@ static void catchUp(void) {
 		}
 		if (md.mega32X) {
 			m32xSync();
-		}
-		if (md.megaCD && mcd.thread.clock < md.cpuThread.clock) {
-			mcdRun();
 		}
 		if (md.psgThread.clock < md.cpuThread.clock) {
 			mdPsgRunTo(md.cpuThread.clock);
