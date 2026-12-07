@@ -757,9 +757,9 @@ static void pictureRow(const struct PictureRows* p, const u32* canvas, u32 r) {
 
 // On the drawing thread, the rows are made as their lines are drawn, as the last picture was shown (ahead):
 // the picture's job then makes only those not made, or all of them if the picture isn't shown as the last
-// was or its lines went to another canvas.
+// was or isn't the canvas its lines went to.
 static struct PictureRows ahead;
-static bool aheadValid, aheadMixed;
+static bool aheadValid;
 static const u32* aheadCanvas;  // the canvas the lines since the last picture went to
 static u8 aheadMade[OUTPUT_HEIGHT];
 
@@ -770,8 +770,7 @@ static void lineDrawn(const struct MdLine* l) {
 	size_t size = (size_t) MD_SCREEN_WIDTH * md.rows;
 	const u32* canvas = (size_t) (l->out - md.canvas) < size ? md.canvas : (size_t) (l->out - md.picture) < size ? md.picture : NULL;
 	if (!canvas || (aheadCanvas && canvas != aheadCanvas)) {
-		aheadMixed = true;
-		return;
+		return;  // (the next picture's first line, drawn before this one's job: its row made by the next job)
 	}
 	aheadCanvas = canvas;
 	u32 at = (u32) ((size_t) (l->out - canvas) / MD_SCREEN_WIDTH);
@@ -792,8 +791,8 @@ static void lineDrawn(const struct MdLine* l) {
 
 static void pictureRows(void* arg) {
 	const struct PictureRows* p = arg;
-	bool made = aheadValid && !aheadMixed && aheadCanvas == p->canvas && ahead.rows == p->rows && ahead.first == p->first &&
-	            ahead.step == p->step && ahead.x == p->x && ahead.width == p->width && ahead.weave == p->weave && ahead.drawn == p->drawn;
+	bool made = aheadValid && aheadCanvas == p->canvas && ahead.rows == p->rows && ahead.first == p->first &&
+	            ahead.step == p->step && ahead.x == p->x && ahead.width == p->width && ahead.weave == p->weave && (!p->weave || ahead.drawn == p->drawn);
 	for (u32 r = 0; r < p->rows && r < OUTPUT_HEIGHT; ++r) {
 		if (p->weave && (r & 1) != p->drawn) {
 			continue;
@@ -803,7 +802,7 @@ static void pictureRows(void* arg) {
 		}
 	}
 	ahead = *p;
-	aheadValid = mdRenderThreaded, aheadMixed = false, aheadCanvas = NULL;
+	aheadValid = mdRenderThreaded, aheadCanvas = NULL;
 	memset(aheadMade, 0, sizeof(aheadMade));
 }
 
