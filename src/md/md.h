@@ -579,6 +579,8 @@ void mdRenderStop(void);
 void mdRenderThreads(bool on);
 bool mdRenderJob(void (*run)(void*), void* arg);
 void mdRenderJobDone(void);
+// Called on the drawing thread after each line (or CRAM dot) it draws, where set.
+extern void (*mdLineDrawn)(const struct MdLine* l);
 extern bool mdRenderThreaded;  // a thread is drawing
 // Fast's FM sound made on the drawing thread too, in order with the lines: the main thread runs only the
 // YM2612's timers (all its status shows) and gives the thread its writes and its samples to make. A
@@ -589,6 +591,13 @@ static inline bool mdRenderFm(void) {
 void mdRenderFmSample(void);
 void mdRenderFmWrite(u16 address, u8 data);
 void mdRenderFmPower(void);
+// The PSG made there too, but with the test register's volume override.
+static inline bool mdRenderPsg(void) {
+	return mdRenderFm() && !md.vdp.psg.test.volumeOverride;
+}
+void mdRenderPsgRun(u32 steps);
+void mdRenderPsgWrite(u8 data);
+void mdPsgSteps(struct Sn76489* chip, u32 steps, bool override);
 void mdOpn2RunTo(u64 until);
 void mdOpn2Write(u16 address, u8 data);  // a write to the YM2612 at 0-3 (after mdOpn2RunTo)
 void mdApuRunFast(void);

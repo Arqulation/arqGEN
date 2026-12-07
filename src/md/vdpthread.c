@@ -15,7 +15,7 @@
 // or on the drawing thread where the device has fewer than three cores.
 
 enum { RING = 1 << 16, POOL = 1024 };
-enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER, CMD_JOB };
+enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER, CMD_JOB, CMD_PSG_RUN, CMD_PSG_WRITE };
 
 // A thread fed through a ring of commands, which it does in order.
 struct Worker {
@@ -44,6 +44,9 @@ static _Alignas(64) u32 linesDone;
 static struct Ym2612 fm;
 static bool fmLive;
 static u32 fmOwed;
+// And its PSG (a copy of md.vdp.psg.chip from the first PSG command after a fence).
+static struct Sn76489 psg;
+static bool psgLive;
 
 // A job given to the drawing thread (mdRenderJob): run after the lines given before it.
 static void (*jobRun)(void*);
@@ -51,6 +54,7 @@ static void* jobArg;
 
 static bool wanted = true;
 bool mdRenderThreaded;
+void (*mdLineDrawn)(const struct MdLine* l);
 
 static void command(u64 c) {
 	u32 kind = (u32) (c >> 56);
@@ -68,6 +72,10 @@ static void command(u64 c) {
 				md.opn2Sample(out[0] / 32768.0, out[1] / 32768.0);
 			}
 		}
+	} else if (kind == CMD_PSG_RUN) {
+		mdPsgSteps(&psg, (u32) c, false);
+	} else if (kind == CMD_PSG_WRITE) {
+		sn76489Write(&psg, (u8) c);
 	} else if (kind == CMD_JOB) {
 		jobRun(jobArg);
 	} else if (kind == CMD_FM_POWER) {
@@ -86,7 +94,11 @@ static void command(u64 c) {
 			break;
 		}
 	} else {
-		mdDrawLine(&pool[(u32) c & (POOL - 1)], vram, vsram, cram);
+		const struct MdLine* l = &pool[(u32) c & (POOL - 1)];
+		mdDrawLine(l, vram, vsram, cram);
+		if (mdLineDrawn) {
+			mdLineDrawn(l);
+		}
 		__atomic_store_n(&linesDone, linesDone + 1, __ATOMIC_RELEASE);
 	}
 }
@@ -100,7 +112,9 @@ static void* workerThread(void* arg) {
 			tail++;
 			__atomic_store_n(&w->tail, tail, __ATOMIC_RELEASE);
 		}
-		for (int spin = 0; spin < 20 && tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE); spin++) {
+		// (Long enough to span the gap to the next batch most of the time: waking a sleeping worker costs
+		// the main thread more than the yields cost this one.)
+		for (int spin = 0; spin < 500 && tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE); spin++) {
 			sched_yield();
 		}
 		// Sleeping is set before the ring is looked at again, and publish looks at it after adding to the
@@ -267,6 +281,23 @@ void mdRenderFmPower(void) {
 	push(fmWorker, (u64) CMD_FM_POWER << 56);
 }
 
+static void psgStart(void) {
+	if (!psgLive) {
+		psg = md.vdp.psg.chip;
+		psgLive = true;
+	}
+}
+
+void mdRenderPsgRun(u32 steps) {
+	psgStart();
+	push(fmWorker, (u64) CMD_PSG_RUN << 56 | steps);
+}
+
+void mdRenderPsgWrite(u8 data) {
+	psgStart();
+	push(fmWorker, (u64) CMD_PSG_WRITE << 56 | data);
+}
+
 // Every line given to the thread drawn, and its FM samples made: the chip's state back in md.opn2.chip
 // (whose own timers and volumes stay).
 void mdRenderFence(void) {
@@ -286,6 +317,14 @@ void mdRenderFence(void) {
 		y->timerA = kept.timerA, y->timerB = kept.timerB;
 		memcpy(y->gain, kept.gain, sizeof(y->gain));
 		fmLive = false;
+	}
+	if (psgLive) {
+		struct Sn76489* p = &md.vdp.psg.chip;
+		u8 gain[4];
+		memcpy(gain, p->gain, sizeof(gain));
+		*p = psg;
+		memcpy(p->gain, gain, sizeof(gain));
+		psgLive = false;
 	}
 }
 

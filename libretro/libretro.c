@@ -738,26 +738,72 @@ struct PictureRows {
 static struct PictureRows picture;
 static bool pictureLater;  // being made on the drawing thread
 
+// A row of the picture as RGB565.
+static void pictureRow(const struct PictureRows* p, const u32* canvas, u32 r) {
+	const u32* row = canvas + (size_t) (p->first + r * p->step) * MD_SCREEN_WIDTH;
+	u16* to = output + (size_t) r * OUTPUT_WIDTH;
+	u32 compact = row[MD_SCREEN_WIDTH - 1];
+	if (compact == MD_COMPACT + 320 && p->width == 320) {
+		convertRow(to, row, 1, 320);
+	} else if (compact == MD_COMPACT + 256 && p->width == 320) {
+		// (as the canvas's dots would show it: 320 columns from 256 pixels)
+		for (u32 c = 0; c < 320; ++c) {
+			to[c] = colors[row[c * 4 / 5] & 0xffff];
+		}
+	} else {
+		convertRow(to, row + p->x, 4, p->width);
+	}
+}
+
+// On the drawing thread, the rows are made as their lines are drawn, as the last picture was shown (ahead):
+// the picture's job then makes only those not made, or all of them if the picture isn't shown as the last
+// was or isn't the canvas its lines went to.
+static struct PictureRows ahead;
+static bool aheadValid;
+static const u32* aheadCanvas;  // the canvas the lines since the last picture went to
+static u8 aheadMade[OUTPUT_HEIGHT];
+
+static void lineDrawn(const struct MdLine* l) {
+	if (!aheadValid) {
+		return;
+	}
+	size_t size = (size_t) MD_SCREEN_WIDTH * md.rows;
+	const u32* canvas = (size_t) (l->out - md.canvas) < size ? md.canvas : (size_t) (l->out - md.picture) < size ? md.picture : NULL;
+	if (!canvas || (aheadCanvas && canvas != aheadCanvas)) {
+		return;  // (the next picture's first line, drawn before this one's job: its row made by the next job)
+	}
+	aheadCanvas = canvas;
+	u32 at = (u32) ((size_t) (l->out - canvas) / MD_SCREEN_WIDTH);
+	if (at < ahead.first || (at - ahead.first) % ahead.step) {
+		return;
+	}
+	u32 r = (at - ahead.first) / ahead.step;
+	if (r >= ahead.rows || r >= OUTPUT_HEIGHT || (ahead.weave && (r & 1) != ahead.drawn)) {
+		return;
+	}
+	if (l->dot) {
+		aheadMade[r] = 0;  // (made again with the dot)
+		return;
+	}
+	pictureRow(&ahead, canvas, r);
+	aheadMade[r] = 1;
+}
+
 static void pictureRows(void* arg) {
 	const struct PictureRows* p = arg;
+	bool made = aheadValid && aheadCanvas == p->canvas && ahead.rows == p->rows && ahead.first == p->first &&
+	            ahead.step == p->step && ahead.x == p->x && ahead.width == p->width && ahead.weave == p->weave && (!p->weave || ahead.drawn == p->drawn);
 	for (u32 r = 0; r < p->rows && r < OUTPUT_HEIGHT; ++r) {
 		if (p->weave && (r & 1) != p->drawn) {
 			continue;
 		}
-		const u32* row = p->canvas + (size_t) (p->first + r * p->step) * MD_SCREEN_WIDTH;
-		u16* to = output + (size_t) r * OUTPUT_WIDTH;
-		u32 compact = row[MD_SCREEN_WIDTH - 1];
-		if (compact == MD_COMPACT + 320 && p->width == 320) {
-			convertRow(to, row, 1, 320);
-		} else if (compact == MD_COMPACT + 256 && p->width == 320) {
-			// (as the canvas's dots would show it: 320 columns from 256 pixels)
-			for (u32 c = 0; c < 320; ++c) {
-				to[c] = colors[row[c * 4 / 5] & 0xffff];
-			}
-		} else {
-			convertRow(to, row + p->x, 4, p->width);
+		if (!(made && aheadMade[r])) {
+			pictureRow(p, p->canvas, r);
 		}
 	}
+	ahead = *p;
+	aheadValid = mdRenderThreaded, aheadCanvas = NULL;
+	memset(aheadMade, 0, sizeof(aheadMade));
 }
 
 // The picture made, where the drawing thread was making it.
@@ -1910,6 +1956,7 @@ static bool loadMd(void) {
 	mdSetSvpRom(svp && size >= 2048 ? svp : NULL);
 	free(svp);
 	md.psgSample = psgMono;
+	mdLineDrawn = lineDrawn;
 	mdPsgRepeat = psgRepeat;
 	mdPicoSample = picoMono;
 	mdSetPico(optionIs(environment, "arq_gen_pico", "Always") ? 1 : optionIs(environment, "arq_gen_pico", "Never") ? 2 : 0);

@@ -62,10 +62,8 @@ static inline u32 visibleHeight(void) {
 
 // An 8-pixel row with its 4-bit pixels the other way round.
 static inline u32 hflip(u32 data) {
-	data = (data >> 16 & 0x0000ffff) | (data << 16 & 0xffff0000);
-	data = (data >> 8 & 0x00ff00ff) | (data << 8 & 0xff00ff00);
-	data = (data >> 4 & 0x0f0f0f0f) | (data << 4 & 0xf0f0f0f0);
-	return data;
+	data = __builtin_bswap32(data);
+	return (data >> 4 & 0x0f0f0f0f) | (data << 4 & 0xf0f0f0f0);
 }
 
 // The 128-bit shift registers of a layer's fetched pixels.
@@ -85,6 +83,16 @@ static inline u32 shiftOut(const struct MdU128* x, u32 shift) {
 
 // Memory.
 
+// Balanced and Fast's sprites (fastSprites): the sprites in the order of their links, as the cache has them
+// (made again after it changes), and the span of the sprite pixels drawn on since they were last cleared.
+static struct {
+	u8 id, height;
+	u16 y;
+} spriteOrder[80];
+static u32 spriteOrderCount, spriteOrderInterlace, spriteOrderLimit;
+static bool spriteOrderStale = true;
+static u32 spriteDrawnFirst = 0, spriteDrawnEnd = 512;
+
 static void spriteWrite(u32 address, u16 data) {
 	u32 baseAddress = v.sprite.nametableAddress;
 	if (h40()) {
@@ -97,8 +105,10 @@ static void spriteWrite(u32 address, u16 data) {
 	switch (address & 3) {
 	case 0:
 		v.sprite.cache[address >> 2].y = data & 0x3ff;
+		spriteOrderStale = true;
 		break;
 	case 1:
+		spriteOrderStale = true;
 		v.sprite.cache[address >> 2].link = data & 0x7f;
 		v.sprite.cache[address >> 2].height = data >> 8 & 3;
 		v.sprite.cache[address >> 2].width = data >> 10 & 3;
@@ -825,6 +835,7 @@ static void spritePatternFetch(void) {
 						// A transparent pixel is written too (its palette shows in shadow/highlight).
 						color |= (u32) object->palette << 4;
 						v.sprite.pixels[at] = (u8) (color | object->priority << 7);
+						spriteDrawnFirst = 0, spriteDrawnEnd = 512;
 					}
 				}
 				if (object->x) {
@@ -902,13 +913,9 @@ static inline bool pixelAbove(const struct MdPixel* p) {
 	return p->priority == 1 && pixelSolid(p);
 }
 
-// A column's sixteen pixels as dacPixel draws them when neither shadow and highlight nor a test mode is on:
-// which of the two layers, the sprites and the backdrop shows in each, then its colour.
-static inline void dacColumn(bool wide, u32 x) {
-	u8 index[16], backdrop[16];
-#if defined(VDP_SSE2) || defined(VDP_NEON)
+// Sixteen pixels at a time (dacColumn, composeColumn, composeShadow): bytes, a mask being 0xff or 0.
 #if defined(VDP_SSE2)
-	typedef __m128i V;
+typedef __m128i V;
 #define LOAD(p) _mm_loadu_si128((const __m128i*) (p))
 #define AND(p, q) _mm_and_si128(p, q)
 #define OR(p, q) _mm_or_si128(p, q)
@@ -916,9 +923,11 @@ static inline void dacColumn(bool wide, u32 x) {
 #define SOLID(p) _mm_xor_si128(_mm_cmpeq_epi8(_mm_and_si128(p, _mm_set1_epi8(0x0f)), _mm_setzero_si128()), _mm_set1_epi8(-1))
 #define HIGH(p) _mm_cmplt_epi8(p, _mm_setzero_si128())
 #define SET(n) _mm_set1_epi8((char) (n))
+#define EQUAL(p, q) _mm_cmpeq_epi8(p, q)
+#define ADD(p, q) _mm_add_epi8(p, q)
 #define STORE(p, q) _mm_storeu_si128((__m128i*) (p), q)
-#else
-	typedef uint8x16_t V;
+#elif defined(VDP_NEON)
+typedef uint8x16_t V;
 #define LOAD(p) vld1q_u8(p)
 #define AND(p, q) vandq_u8(p, q)
 #define OR(p, q) vorrq_u8(p, q)
@@ -926,8 +935,16 @@ static inline void dacColumn(bool wide, u32 x) {
 #define SOLID(p) vtstq_u8(p, vdupq_n_u8(0x0f))
 #define HIGH(p) vtstq_u8(p, vdupq_n_u8(0x80))
 #define SET(n) vdupq_n_u8((u8) (n))
+#define EQUAL(p, q) vceqq_u8(p, q)
+#define ADD(p, q) vaddq_u8(p, q)
 #define STORE(p, q) vst1q_u8(p, q)
 #endif
+
+// A column's sixteen pixels as dacPixel draws them when neither shadow and highlight nor a test mode is on:
+// which of the two layers, the sprites and the backdrop shows in each, then its colour.
+static inline void dacColumn(bool wide, u32 x) {
+	u8 index[16], backdrop[16];
+#if defined(VDP_SSE2) || defined(VDP_NEON)
 	V a = LOAD(&v.layerA.pixels[16 + x]), b = LOAD(&v.layerB.pixels[16 + x]), s = LOAD(&v.sprite.pixels[x]);
 	V aSolid = SOLID(a), bSolid = SOLID(b), sSolid = SOLID(s);
 	V aAbove = AND(aSolid, HIGH(a)), bAbove = AND(bSolid, HIGH(b)), sAbove = AND(sSolid, HIGH(s));
@@ -938,14 +955,6 @@ static inline void dacColumn(bool wide, u32 x) {
 	V none = ANDNOT(ANDNOT(ANDNOT(SET(-1), useS), useA), useB);
 	STORE(index, OR(ANDNOT(AND(shown, SET(0x3f)), none), AND(SET(v.io.backgroundColor & 0x3f), none)));
 	STORE(backdrop, AND(none, SET(1)));
-#undef LOAD
-#undef AND
-#undef OR
-#undef ANDNOT
-#undef SOLID
-#undef HIGH
-#undef SET
-#undef STORE
 #else
 	struct MdPixel g = {v.io.backgroundColor, 0, 1};
 	for (u32 n = 0; n < 16; ++n) {
@@ -1553,6 +1562,44 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 	u32 const windowAddress = (l->h40 ? l->windowNametable & ~0x400 : l->windowNametable) & 0x7fff;
 	u32 const windowHmask = l->h40 ? 63 : 31;
 	u32 const fullVscroll = l->layers[which].vscroll;
+	// Without a window on the line, or the VRAM's 8-bit mode: each column's two tiles unpacked straight to
+	// where the fine scroll puts them, a pattern row read whole. (A column starts at 16 + fine: the 16 before
+	// pixels[16] take the column before the first and what it holds of the next.)
+	bool window = false;
+	for (u32 k = 0; a && k < columns; ++k) {
+		window |= (((i32) k << 4 < l->windowHoffset) ^ l->windowHdirection) || (((i32) l->vcounter < l->windowVoffset) ^ l->windowVdirection);
+	}
+	if (!l->vramMode && !window) {
+		u32 const fine = hscroll & 15;
+		for (i32 k = -1; k < (i32) columns; ++k) {
+			u32 vscroll = fullVscroll;
+			if (l->vscrollMode) {
+				vscroll = k < 0 ? (l->h40 ? lineVsram(vsram, 38) & lineVsram(vsram, 39) : 0) & 0x3ff : lineVsram(vsram, (u32) k << 1 | !a) & 0x3ff;
+			}
+			i32 x = k * 16 - (i32) (hscroll & ~15u);
+			u32 ly = y + vscroll;
+			i32 tileX = x >> 3 & (i32) hmask;
+			u32 tileY = ly >> (3 + interlace) & vmask;
+			u32 mapAddress = (planeAddress + ((tileY * (1u + hmask) + (u32) tileX) & 0xfff)) & 0x7fff;
+			u32 rows[2], extra[2];
+			for (int n = 0; n < 2; ++n) {
+				u16 data = vram[(mapAddress + (u32) n) & 0x7fff];
+				u32 mapped = (BITS(data, 0, 10) << (4 + interlace)) & 0x7fff;
+				u32 pixelY = ly & (7 + interlace * 8);
+				if (BIT(data, 12)) {
+					pixelY ^= 7 + interlace * 8;
+				}
+				u32 pattern = (generator | ((mapped + (pixelY << 1)) & 0x7fff)) & 0x7fff;  // (even: its row's two words together)
+				u32 words;
+				memcpy(&words, &vram[pattern], sizeof(words));
+				u32 row = words << 16 | words >> 16;
+				rows[n] = BIT(data, 11) ? hflip(row) : row;
+				extra[n] = (BIT(data, 15) << 2 | BITS(data, 13, 14)) * 0x11111111u;
+			}
+			unpackRow(&pixels[(k + 1) * 16 + (i32) fine], (u64) rows[0] << 32 | rows[1], (u64) extra[0] << 32 | extra[1]);
+		}
+		return;
+	}
 	struct MdU128 colors = {0, 0}, extras = {0, 0};
 	u8 windowed[2] = {0, 0};
 	for (i32 k = -1; k < (i32) columns; ++k) {
@@ -1619,31 +1666,32 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 	}
 }
 
+// The CRAM's colours by their two bytes, for looking sixteen up at a time (AArch64): made once a line.
+struct CramLookup {
+#if defined(VDP_NEON) && defined(__aarch64__)
+	uint8x16x4_t low, high;
+#else
+	u8 unused;
+#endif
+};
+
+static inline void cramLookup(struct CramLookup* t, const u16* cram) {
+#if defined(VDP_NEON) && defined(__aarch64__)
+	uint8x16x2_t c0 = vld2q_u8((const u8*) cram), c1 = vld2q_u8((const u8*) cram + 32);
+	uint8x16x2_t c2 = vld2q_u8((const u8*) cram + 64), c3 = vld2q_u8((const u8*) cram + 96);
+	t->low = (uint8x16x4_t) {{c0.val[0], c1.val[0], c2.val[0], c3.val[0]}};
+	t->high = (uint8x16x4_t) {{c0.val[1], c1.val[1], c2.val[1], c3.val[1]}};
+#else
+	(void) cram;
+	t->unused = 0;
+#endif
+}
+
 // Sixteen pixels as dacColumn draws them (no shadow and highlight), from the layers' and sprites' pixels.
-static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, bool wide, bool single) {
+static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, const struct CramLookup* t, bool wide, bool single) {
+	(void) t;
 	u8 index[16], backdrop[16];
 #if defined(VDP_SSE2) || defined(VDP_NEON)
-#if defined(VDP_SSE2)
-	typedef __m128i V;
-#define LOAD(p) _mm_loadu_si128((const __m128i*) (p))
-#define AND(p, q) _mm_and_si128(p, q)
-#define OR(p, q) _mm_or_si128(p, q)
-#define ANDNOT(p, q) _mm_andnot_si128(q, p)
-#define SOLID(p) _mm_xor_si128(_mm_cmpeq_epi8(_mm_and_si128(p, _mm_set1_epi8(0x0f)), _mm_setzero_si128()), _mm_set1_epi8(-1))
-#define HIGH(p) _mm_cmplt_epi8(p, _mm_setzero_si128())
-#define SET(n) _mm_set1_epi8((char) (n))
-#define STORE(p, q) _mm_storeu_si128((__m128i*) (p), q)
-#else
-	typedef uint8x16_t V;
-#define LOAD(p) vld1q_u8(p)
-#define AND(p, q) vandq_u8(p, q)
-#define OR(p, q) vorrq_u8(p, q)
-#define ANDNOT(p, q) vbicq_u8(p, q)
-#define SOLID(p) vtstq_u8(p, vdupq_n_u8(0x0f))
-#define HIGH(p) vtstq_u8(p, vdupq_n_u8(0x80))
-#define SET(n) vdupq_n_u8((u8) (n))
-#define STORE(p, q) vst1q_u8(p, q)
-#endif
 	V a = LOAD(a8), b = LOAD(b8), s = LOAD(s8);
 	V aSolid = SOLID(a), bSolid = SOLID(b), sSolid = SOLID(s);
 	V aAbove = AND(aSolid, HIGH(a)), bAbove = AND(bSolid, HIGH(b)), sAbove = AND(sSolid, HIGH(s));
@@ -1656,12 +1704,8 @@ static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8*
 #if defined(VDP_NEON) && defined(__aarch64__)
 	if (single) {
 		// Each dot's CRAM colour by its two bytes, looked up sixteen at a time.
-		uint8x16x2_t c0 = vld2q_u8((const u8*) cram), c1 = vld2q_u8((const u8*) cram + 32);
-		uint8x16x2_t c2 = vld2q_u8((const u8*) cram + 64), c3 = vld2q_u8((const u8*) cram + 96);
-		uint8x16x4_t low = {{c0.val[0], c1.val[0], c2.val[0], c3.val[0]}};
-		uint8x16x4_t high = {{c0.val[1], c1.val[1], c2.val[1], c3.val[1]}};
-		uint8x16_t lo = vqtbl4q_u8(low, chosen);
-		uint8x16_t hi = vorrq_u8(vqtbl4q_u8(high, chosen), vorrq_u8(vandq_u8(none, vdupq_n_u8(1 << 3)), vdupq_n_u8(1 << 1)));
+		uint8x16_t lo = vqtbl4q_u8(t->low, chosen);
+		uint8x16_t hi = vorrq_u8(vqtbl4q_u8(t->high, chosen), vorrq_u8(vandq_u8(none, vdupq_n_u8(1 << 3)), vdupq_n_u8(1 << 1)));
 		uint16x8_t first = vreinterpretq_u16_u8(vzip1q_u8(lo, hi)), second = vreinterpretq_u16_u8(vzip2q_u8(lo, hi));
 		vst1q_u32(out, vmovl_u16(vget_low_u16(first)));
 		vst1q_u32(out + 4, vmovl_high_u16(first));
@@ -1672,14 +1716,6 @@ static inline void composeColumn(u32* out, const u8* a8, const u8* b8, const u8*
 #endif
 	STORE(index, chosen);
 	STORE(backdrop, AND(none, SET(1)));
-#undef LOAD
-#undef AND
-#undef OR
-#undef ANDNOT
-#undef SOLID
-#undef HIGH
-#undef SET
-#undef STORE
 #else
 	struct MdPixel g = {background, 0, 1};
 	for (u32 n = 0; n < 16; ++n) {
@@ -1748,6 +1784,52 @@ static inline u32 shadowPixel(u8 a8, u8 b8, u8 s8, u8 background, const u16* cra
 	return (u32) pixel.backdrop << 11 | mode << 9 | cram[pixel.color & 63];
 }
 
+// Sixteen pixels as shadowPixel draws them, a dot each.
+static inline void composeShadow(u32* out, const u8* a8, const u8* b8, const u8* s8, u8 background, const u16* cram, const struct CramLookup* t) {
+	(void) cram, (void) t;
+#if defined(VDP_SSE2) || defined(VDP_NEON)
+	V a = LOAD(a8), b = LOAD(b8), s = LOAD(s8);
+	V aSolid = SOLID(a), bSolid = SOLID(b), sSolid = SOLID(s);
+	V aAbove = AND(aSolid, HIGH(a)), bAbove = AND(bSolid, HIGH(b)), sAbove = AND(sSolid, HIGH(s));
+	V useA = OR(aAbove, ANDNOT(aSolid, bAbove));
+	V useB = ANDNOT(bSolid, useA);
+	V useS = OR(sAbove, ANDNOT(ANDNOT(sSolid, bAbove), aAbove));
+	V one = SET(1), sColor = AND(s, SET(0x3f));
+	// (a sprite's colour 0x0e, 0x1e or 0x2e is drawn normal; 0x3e lifts what is behind it a step, 0x3f shadows it)
+	V up = AND(useS, EQUAL(sColor, SET(0x3e))), shadow = AND(useS, EQUAL(sColor, SET(0x3f)));
+	V normal = ANDNOT(AND(useS, EQUAL(AND(s, SET(0x0f)), SET(0x0e))), up);
+	V sprite = ANDNOT(ANDNOT(useS, up), shadow);  // the sprite's own colour shown
+	V mode = AND(OR(HIGH(a), HIGH(b)), one);  // 0 shadow, 1 normal, 2 highlight
+	mode = OR(mode, AND(ANDNOT(sprite, normal), AND(HIGH(s), one)));
+	mode = OR(ANDNOT(mode, normal), AND(normal, one));
+	mode = ANDNOT(ADD(mode, AND(up, one)), shadow);
+	V none = ANDNOT(ANDNOT(SET(-1), useA), useB);  // neither layer: the background
+	V bg = OR(ANDNOT(OR(AND(a, useA), AND(b, useB)), none), AND(SET(background), none));
+	V chosen = AND(OR(AND(sprite, s), ANDNOT(bg, sprite)), SET(0x3f));
+	V high = OR(ANDNOT(AND(none, SET(1 << 3)), sprite), ADD(mode, mode));  // (bits 8-15: the backdrop's 11, the mode's 9)
+#if defined(VDP_NEON) && defined(__aarch64__)
+	uint8x16_t lo = vqtbl4q_u8(t->low, chosen);
+	uint8x16_t hi = vorrq_u8(vqtbl4q_u8(t->high, chosen), high);
+	uint16x8_t first = vreinterpretq_u16_u8(vzip1q_u8(lo, hi)), second = vreinterpretq_u16_u8(vzip2q_u8(lo, hi));
+	vst1q_u32(out, vmovl_u16(vget_low_u16(first)));
+	vst1q_u32(out + 4, vmovl_high_u16(first));
+	vst1q_u32(out + 8, vmovl_u16(vget_low_u16(second)));
+	vst1q_u32(out + 12, vmovl_high_u16(second));
+#else
+	u8 index[16], extra[16];
+	STORE(index, chosen);
+	STORE(extra, high);
+	for (u32 n = 0; n < 16; ++n) {
+		out[n] = (u32) extra[n] << 8 | cram[index[n]];
+	}
+#endif
+#else
+	for (u32 n = 0; n < 16; ++n) {
+		out[n] = shadowPixel(a8[n], b8[n], s8[n], background, cram);
+	}
+#endif
+}
+
 // A line of the picture (or a CRAM dot), from the VDP's memories or a copy of them.
 static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const u16* cram) {
 	u32 const dots = l->wide ? 4 : 5;
@@ -1768,29 +1850,34 @@ static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, 
 	u8 a[352], b[352];
 	drawLayer(l, 0, a, vram, vsram);
 	drawLayer(l, 1, b, vram, vsram);
+	struct CramLookup t;
+	cramLookup(&t, cram);
 	u32* out = l->out;
 	if (l->compact) {
 		if (!l->shadowHighlight) {
 			for (u32 x = 0; x < pixels; x += 16) {
-				composeColumn(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, l->wide, true);
+				composeColumn(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t, l->wide, true);
 			}
 		} else {
-			for (u32 x = 0; x < pixels; ++x) {
-				out[x] = shadowPixel(a[16 + x], b[16 + x], l->sprites[x], l->background, cram);
+			for (u32 x = 0; x < pixels; x += 16) {
+				composeShadow(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t);
 			}
 		}
 		return;
 	}
 	if (!l->shadowHighlight) {
 		for (u32 x = 0; x < pixels; x += 16, out += 16 * dots) {
-			composeColumn(out, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, l->wide, false);
+			composeColumn(out, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t, l->wide, false);
 		}
 		return;
 	}
-	for (u32 x = 0; x < pixels; ++x, out += dots) {
-		u32 color = shadowPixel(a[16 + x], b[16 + x], l->sprites[x], l->background, cram);
-		for (u32 n = 0; n < dots; ++n) {
-			out[n] = color;
+	for (u32 x = 0; x < pixels; x += 16) {
+		u32 colors[16];
+		composeShadow(colors, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t);
+		for (u32 n = 0; n < 16; ++n, out += dots) {
+			for (u32 d = 0; d < dots; ++d) {
+				out[d] = colors[n];
+			}
 		}
 	}
 }
@@ -1814,9 +1901,11 @@ static inline bool blankLine(u32 y) {
 // The sprites for the line: those the line before found, fetched and drew in its slots (spriteScan,
 // spriteMappingFetch, spritePatternFetch), into the sprite pixels.
 static void fastSprites(bool wide) {
-	for (int n = 0; n < 512; ++n) {
+	// (only what was drawn on: the rest is as clearing would leave it)
+	for (u32 n = spriteDrawnFirst; n < spriteDrawnEnd; ++n) {
 		v.sprite.pixels[n] &= 0x80;
 	}
+	spriteDrawnFirst = 512, spriteDrawnEnd = 0;
 	u32 const before = vcounter() == v.state.topline ? v.state.bottomline : (vcounter() - 1) & 0x1ff;
 	if (blankLine(before) || blankLine(vcounter())) {
 		return;
@@ -1827,18 +1916,26 @@ static void fastSprites(bool wide) {
 		y = y << 1 | v.state.field;
 	}
 	u32 const lineLimit = wide ? 20 : 16, frameLimit = wide ? 80 : 64;
-	u8 visible[20];
-	u32 count = 0, link = 0;
-	for (u32 examined = 0; examined < frameLimit && count < lineLimit; ++examined) {
-		u32 id = link;
-		link = v.sprite.cache[id].link;
-		i32 objectY = v.sprite.cache[id].y & (interlace ? 1023 : 511);
-		i32 height = (1 + v.sprite.cache[id].height) << (3 + interlace);
-		if (y >= objectY && y < objectY + height) {
-			visible[count++] = (u8) id;
+	if (spriteOrderStale || spriteOrderInterlace != interlace || spriteOrderLimit != frameLimit) {
+		u32 n = 0, link = 0;
+		for (u32 examined = 0; examined < frameLimit; ++examined) {
+			u32 id = link;
+			link = v.sprite.cache[id].link;
+			spriteOrder[n].id = (u8) id;
+			spriteOrder[n].y = (u16) (v.sprite.cache[id].y & (interlace ? 1023 : 511));
+			spriteOrder[n++].height = (u8) ((1 + v.sprite.cache[id].height) << (3 + interlace));
+			if (!link || link >= frameLimit) {
+				break;
+			}
 		}
-		if (!link || link >= frameLimit) {
-			break;
+		spriteOrderCount = n, spriteOrderInterlace = interlace, spriteOrderLimit = frameLimit;
+		spriteOrderStale = false;
+	}
+	u8 visible[20];
+	u32 count = 0;
+	for (u32 n = 0; n < spriteOrderCount && count < lineLimit; ++n) {
+		if (y >= spriteOrder[n].y && y < spriteOrder[n].y + spriteOrder[n].height) {
+			visible[count++] = spriteOrder[n].id;
 		}
 	}
 	u32 baseAddress = v.sprite.nametableAddress;
@@ -1878,17 +1975,41 @@ static void fastSprites(bool wide) {
 					data = hflip(data);
 				}
 				u8 extra = (u8) (BITS(d2, 13, 14) << 4 | BIT(d2, 15) << 7);
-				for (u32 n = 0; n < 8; ++n) {
-					u32 at = (objectX + slice * 8u + n - 128) & 0x1ff;
-					u32 color = data >> 28;
-					data <<= 4;
-					if (v.sprite.pixels[at] & 0xf) {
-						if (color) {
-							v.sprite.collision = 1;
-						}
-					} else {
-						v.sprite.pixels[at] = (u8) (color | extra);
+				u32 first = (objectX + slice * 8u - 128) & 0x1ff;
+				if (first + 8 <= 512 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) {
+					// The eight at once: each pixel's colour in a byte (the first in the lowest), drawn where
+					// no sprite's solid pixel is yet, a collision where both are solid.
+					u8* at = &v.sprite.pixels[first];
+					u64 const low = 0x0f0f0f0f0f0f0f0full, nibbles = 0x000f000f000f000full, high = 0x1010101010101010ull;
+					u64 t = __builtin_bswap32(data);
+					t = (t | t << 16) & 0x0000ffff0000ffffull;
+					t = (t | t << 8) & 0x00ff00ff00ff00ffull;
+					u64 colors = (t >> 4 & nibbles) | (t & nibbles) << 8;
+					u64 old;
+					memcpy(&old, at, sizeof(old));
+					u64 oldSolid = ((old & low) + low) & high, newSolid = (colors + low) & high;
+					if (oldSolid & newSolid) {
+						v.sprite.collision = 1;
 					}
+					u64 keep = (oldSolid >> 4) * 0xff;
+					u64 drawn = (old & keep) | ((colors | extra * 0x0101010101010101ull) & ~keep);
+					memcpy(at, &drawn, sizeof(drawn));
+					spriteDrawnFirst = first < spriteDrawnFirst ? first : spriteDrawnFirst;
+					spriteDrawnEnd = first + 8 > spriteDrawnEnd ? first + 8 : spriteDrawnEnd;
+				} else {
+					for (u32 n = 0; n < 8; ++n) {
+						u32 at = (first + n) & 0x1ff;
+						u32 color = data >> 28;
+						data <<= 4;
+						if (v.sprite.pixels[at] & 0xf) {
+							if (color) {
+								v.sprite.collision = 1;
+							}
+						} else {
+							v.sprite.pixels[at] = (u8) (color | extra);
+						}
+					}
+					spriteDrawnFirst = 0, spriteDrawnEnd = 512;
 				}
 				if (objectX) {
 					v.sprite.maskCheck = 1;
@@ -2717,7 +2838,11 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 			if (arq_genMode != MODE_EXACT && md.active == MD_ACTIVE_APU && md.psgThread.clock < due) {
 				mdPsgRunTo(due);  // Balanced and Fast: the PSG is behind the Z80 that writes to it
 			}
-			sn76489Write(&v.psg.chip, (u8) data);
+			if (mdRenderPsg()) {
+				mdRenderPsgWrite((u8) data);
+			} else {
+				sn76489Write(&v.psg.chip, (u8) data);
+			}
 		}
 		return;
 	case 0x18:
@@ -2727,6 +2852,9 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		if (v.test.address == 0) {
 			v.dac.test.disableLayers = BIT(data, 6);
 			v.dac.test.forceLayer = BITS(data, 7, 8);
+			if (v.psg.test.volumeOverride != BIT(data, 9) && mdRenderFm()) {
+				mdRenderFence();  // (the PSG back from the sound thread, which makes it without the override)
+			}
 			v.psg.test.volumeOverride = BIT(data, 9);
 			v.psg.test.volumeChannel = BITS(data, 10, 11);
 			v.sprite.test.disablePhase1 = BIT(data, 12);
@@ -2741,8 +2869,8 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 
 // The steps before the next in which a counter of a channel that can be heard runs out: nothing the
 // chip gives changes in them. (A silent channel's are moved on as they would go: psgSilentRun.)
-static u32 psgQuiet(const struct Sn76489* chip) {
-	if (v.psg.test.volumeOverride) {
+static u32 psgQuiet(const struct Sn76489* chip, bool override) {
+	if (override) {
 		return 0;
 	}
 	u32 quiet = ~0u;
@@ -2791,16 +2919,15 @@ static void psgSilentRun(struct Sn76489* chip, u32 run) {
 
 void (*mdPsgRepeat)(double sample, u32 count);
 
-void mdPsgRunTo(u64 until) {
-	do {
+// Steps of a PSG (v.psg.chip, or the sound thread's copy), each one's sample given: those in which nothing
+// it gives changes at once.
+void mdPsgSteps(struct Sn76489* chip, u32 steps, bool override) {
+	while (steps) {
 		u8 channels[4];
-		u64 step = md.psgThread.scalar * 16;
-		u32 quiet = psgQuiet(&v.psg.chip);
-		if (quiet && md.psgThread.clock + step <= until) {
-			// As many of them as come before until, each the same sample, at once.
-			u64 room = (until - md.psgThread.clock) / step;
-			u32 run = room < quiet ? (u32) room : quiet;
-			struct Sn76489* chip = &v.psg.chip;
+		u32 quiet = psgQuiet(chip, override);
+		if (quiet && steps > 1) {
+			// As many of them as come before the last, each the same sample, at once.
+			u32 run = steps - 1 < quiet ? steps - 1 : quiet;
 			for (int n = 0; n < 3; ++n) {
 				channels[n] = chip->tone[n].output ? chip->tone[n].volume : 15;
 			}
@@ -2817,30 +2944,42 @@ void mdPsgRunTo(u64 until) {
 					md.psgSample(output / 4.0 * 0.625);
 				}
 			}
-			md.psgThread.clock += step * run;
-			if (until < md.psgThread.clock) {
-				break;
-			}
+			steps -= run;
 		}
-		sn76489Clock(&v.psg.chip, channels);
-		if (v.psg.test.volumeOverride) {
+		sn76489Clock(chip, channels);
+		if (override) {
 			channels[0] = channels[1] = channels[2] = channels[3] = channels[v.psg.test.volumeChannel];
 		}
 		double output = 0.0;
-		output += sn76489Level(&v.psg.chip, v.psg.volume, channels, 0);
-		output += sn76489Level(&v.psg.chip, v.psg.volume, channels, 1);
-		output += sn76489Level(&v.psg.chip, v.psg.volume, channels, 2);
-		output += sn76489Level(&v.psg.chip, v.psg.volume, channels, 3);
+		output += sn76489Level(chip, v.psg.volume, channels, 0);
+		output += sn76489Level(chip, v.psg.volume, channels, 1);
+		output += sn76489Level(chip, v.psg.volume, channels, 2);
+		output += sn76489Level(chip, v.psg.volume, channels, 3);
 		if (md.psgSample) {
 			md.psgSample(output / 4.0 * 0.625);
 		}
-		md.psgThread.clock += md.psgThread.scalar * 16;
-	} while (!(until < md.psgThread.clock));
+		steps--;
+	}
+}
+
+// The PSG up to a clock: its steps until one ends past it (at least one). In Fast with a sound thread, made
+// there.
+void mdPsgRunTo(u64 until) {
+	u64 step = md.psgThread.scalar * 16;
+	u32 steps = until < md.psgThread.clock ? 1 : (u32) ((until - md.psgThread.clock) / step) + 1;
+	md.psgThread.clock += step * steps;
+	if (mdRenderPsg()) {
+		mdRenderPsgRun(steps);
+	} else {
+		mdPsgSteps(&v.psg.chip, steps, v.psg.test.volumeOverride);
+	}
 }
 
 void mdVdpUnsettle(void) {
 	settled = false;
 	plain = 0;
+	spriteOrderStale = true;
+	spriteDrawnFirst = 0, spriteDrawnEnd = 512;
 }
 
 void mdVdpPower(bool reset) {
@@ -2865,6 +3004,7 @@ void mdVdpPower(bool reset) {
 	memset(&v.latch, 0, sizeof(v.latch));
 	memset(&v.state, 0, sizeof(v.state));
 
+	mdRenderFence();  // (the PSG back from the sound thread)
 	sn76489Power(&v.psg.chip);
 	threadFrequency(&md.psgThread, md.frequency / 15.0);
 	memset(&v.psg.test, 0, sizeof(v.psg.test));
@@ -2894,6 +3034,7 @@ void mdVdpPower(bool reset) {
 	memset(&v.layerA, 0, sizeof(v.layerA));
 	memset(&v.layerB, 0, sizeof(v.layerB));
 	memset(&v.sprite, 0, sizeof(v.sprite));
+	spriteOrderStale = true;
 	memset(&v.dac.test, 0, sizeof(v.dac.test));
 	v.dac.pixels = -1;
 	v.dac.active = -1;
