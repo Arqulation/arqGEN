@@ -115,6 +115,48 @@ u8 msCartRead(u16 address, u8 data) {
 	return data;
 }
 
+const u8 msPagePass[1];
+
+static const u8* romPage(u32 address) {
+	return (C.romMask & 0x3ff) == 0x3ff ? &C.rom[address & C.romMask] : NULL;
+}
+
+static const u8* ramPage(u32 address) {
+	return C.ram && (C.ramMask & 0x3ff) == 0x3ff ? &C.ram[address & C.ramMask] : NULL;
+}
+
+const u8* msCartPage(u16 address) {
+	u32 const low14 = address & 0x3fff, low13 = address & 0x1fff;
+	switch (C.board) {
+	case MS_BOARD_SEGA:
+		if (address <= 0x03ff) return romPage(address);
+		if (address <= 0x3fff) return romPage((u32) C.romBankUpper << 17 | (u32) C.romBank[0] << 14 | low14);
+		if (address <= 0x7fff) return romPage((u32) C.romBankUpper << 17 | (u32) C.romBank[1] << 14 | low14);
+		if (address <= 0xbfff) {
+			if (C.ram && C.ramEnableBank2) {
+				return ramPage((u32) C.ramBank2 << 14 | low14);
+			}
+			return romPage((u32) C.romBankUpper << 17 | (u32) C.romBank[2] << 14 | low14);
+		}
+		if (C.ram && C.ramEnableBank3) {
+			return ramPage(low14);
+		}
+		return msPagePass;
+	case MS_BOARD_CODEMASTERS:
+		if (address <= 0x3fff) return romPage((u32) C.romBank[0] << 14 | low14);
+		if (address <= 0x7fff) return romPage((u32) C.romBank[1] << 14 | low14);
+		if (address <= 0x9fff) return romPage((u32) C.romBank[2] << 14 | low14);
+		if (address <= 0xbfff) {
+			if (C.ram && C.ramEnable) {
+				return ramPage(low13);
+			}
+			return romPage((u32) C.romBank[2] << 14 | low14);
+		}
+		return msPagePass;
+	}
+	return NULL;
+}
+
 void msCartWrite(u16 address, u8 data) {
 	switch (C.board) {
 	case MS_BOARD_SEGA:

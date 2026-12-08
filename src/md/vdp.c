@@ -2910,56 +2910,6 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 
 // The PSG.
 
-// The steps before the next in which a counter of a channel that can be heard runs out: nothing the
-// chip gives changes in them. (A silent channel's are moved on as they would go: psgSilentRun.)
-static u32 psgQuiet(const struct Sn76489* chip, bool override) {
-	if (override) {
-		return 0;
-	}
-	u32 quiet = ~0u;
-	if (chip->noise.volume != 15) {
-		quiet = chip->noise.counter ? chip->noise.counter - 1u : 0u;
-	}
-	for (int n = 0; n < 3; ++n) {
-		if (chip->tone[n].volume != 15) {
-			u32 left = chip->tone[n].counter ? chip->tone[n].counter - 1u : 0u;
-			quiet = left < quiet ? left : quiet;
-		}
-	}
-	return quiet;
-}
-
-// A counter run steps on, as sn76489Clock would take it: how many times it runs out (and reloads).
-static u32 psgCount(u16* counter, u16 reload, u32 run) {
-	u32 first = *counter ? *counter : 1;  // (at 0 it runs out at once)
-	if (run < first) {
-		*counter = (u16) (*counter - run);
-		return 0;
-	}
-	run -= first;
-	u32 period = reload ? reload : 1;
-	u32 more = run / period;
-	*counter = reload ? (u16) (reload - run % period) : 0;
-	return 1 + more;
-}
-
-static void psgSilentRun(struct Sn76489* chip, u32 run) {
-	for (int n = 0; n < 3; ++n) {
-		struct Sn76489Tone* t = &chip->tone[n];
-		u32 outs = psgCount(&t->counter, t->pitch, run);
-		t->output ^= outs & 1;
-	}
-	struct Sn76489Noise* noise = &chip->noise;
-	static const u16 rates[3] = { 0x10, 0x20, 0x40 };
-	u32 outs = psgCount(&noise->counter, noise->rate < 3 ? rates[noise->rate] : noise->pitch, run);
-	for (u32 n = 0; n < outs; ++n) {
-		if (noise->flip ^= 1) {
-			noise->output = BIT(noise->lfsr, 0);
-			noise->lfsr = (u16) ((BIT(noise->lfsr, 0) ^ (BIT(noise->lfsr, 3) & noise->enable)) << 15 | noise->lfsr >> 1);
-		}
-	}
-}
-
 void (*mdPsgRepeat)(double sample, u32 count);
 
 // Steps of a PSG (v.psg.chip, or the sound thread's copy), each one's sample given: those in which nothing
@@ -2967,7 +2917,7 @@ void (*mdPsgRepeat)(double sample, u32 count);
 void mdPsgSteps(struct Sn76489* chip, u32 steps, bool override) {
 	while (steps) {
 		u8 channels[4];
-		u32 quiet = psgQuiet(chip, override);
+		u32 quiet = override ? 0 : sn76489Quiet(chip);
 		if (quiet && steps > 1) {
 			// As many of them as come before the last, each the same sample, at once.
 			u32 run = steps - 1 < quiet ? steps - 1 : quiet;
@@ -2975,7 +2925,7 @@ void mdPsgSteps(struct Sn76489* chip, u32 steps, bool override) {
 				channels[n] = chip->tone[n].output ? chip->tone[n].volume : 15;
 			}
 			channels[3] = chip->noise.output ? chip->noise.volume : 15;
-			psgSilentRun(chip, run);
+			sn76489Skip(chip, run);
 			double output = 0.0;
 			for (int n = 0; n < 4; ++n) {
 				output += sn76489Level(chip, v.psg.volume, channels, n);

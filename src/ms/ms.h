@@ -210,6 +210,7 @@ struct Ms {
 	// The sound chips' samples as they are made: the PSG's (one value on a Master System, left and
 	// right on a Game Gear) at colorburst / 16 Hz, and the FM unit's at colorburst / 72 Hz.
 	void (*psgSample)(double left, double right);
+	void (*psgRepeat)(double left, double right, u32 count);  // (else psgSample count times)
 	void (*opllSample)(double sample);
 };
 
@@ -263,6 +264,10 @@ bool msStateLoad(const u8* state, size_t size);
 u8* msSaveMemory(size_t* size);
 // A copy of the console's BIOS for games loaded from now on (NULL: none, the cartridge runs at once).
 void msSetBios(const u8* rom, size_t size);
+// Set by the frontend when it shows a Game Gear game's own screen and no more (160 by 144 of the 256 by
+// 192 the VDP makes): the VDP then draws only that, and the rest of the picture is left blank. Sprite
+// collisions are still found on whole lines.
+extern bool msScreenOnly;
 // Runs to the end of the frame: ms.picture is it.
 void msRunFrame(void);
 int msScreenHeight(void);
@@ -270,6 +275,10 @@ int msScreenHeight(void);
 // cart.c
 u8 msCartRead(u16 address, u8 data);
 void msCartWrite(u16 address, u8 data);
+// Where the CPU reads a 1 KB page from the cartridge (address its start), when it's plain memory: its
+// first byte; msPagePass when the cartridge leaves the bus alone there; NULL when a read needs msCartRead.
+const u8* msCartPage(u16 address);
+extern const u8 msPagePass[1];
 void msCartPower(void);
 // vdp.c
 void msVdpPower(void);

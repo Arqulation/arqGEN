@@ -109,5 +109,6 @@ From SMS Power's Gear to Gear Cable page and a developer's 1993 programming guid
 - **Checked:** with the cable off, the frames and RAM are the same as before. A linked racing game
   and a linked puzzle game get to their two-player modes and play, each console seeing the other's
   moves. States saved and loaded every frame, mid-race with bytes on the cable, give the same frames.
-- **Cost:** `ms` read through a pointer makes a Game Gear alone about 10% slower on x86 (2300 to 2080
-  frames a second). Linked, the two run at about 990.
+- **Cost:** `ms` read through a pointer made a Game Gear alone about 10% slower on x86 (2300 to 2080
+  frames a second), and linked the two ran at about 990. The drawing, PSG and memory reads made faster
+  since have a Game Gear alone at about 3800 to 4200 and the two linked at about 1950.

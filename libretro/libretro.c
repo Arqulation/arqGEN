@@ -468,8 +468,8 @@ static void psgMono(double sample) {
 	streamAdd(STREAM_PSG, sample, sample);
 }
 
-static void psgRepeat(double sample, u32 count) {
-	struct Stream* s = &streams[STREAM_PSG];
+// A sample count times (steps of a PSG in which nothing heard changes).
+static void streamRepeat(struct Stream* s, double left, double right, u32 count) {
 	if (s->count + count > s->capacity) {
 		size_t capacity = s->capacity ? s->capacity : 8192;
 		while (capacity < s->count + count) {
@@ -482,10 +482,23 @@ static void psgRepeat(double sample, u32 count) {
 		s->samples = grown, s->capacity = capacity;
 	}
 	float* to = s->samples + s->count * 2;
-	for (u32 n = 0; n < count * 2; ++n) {
-		to[n] = (float) sample;
+	for (u32 n = 0; n < count; ++n) {
+		to[n * 2] = (float) left;
+		to[n * 2 + 1] = (float) right;
 	}
 	s->count += count;
+}
+
+static void psgRepeat(double sample, u32 count) {
+	streamRepeat(&streams[STREAM_PSG], sample, sample, count);
+}
+
+static void psgStereoRepeat(double left, double right, u32 count) {
+	streamRepeat(&streams[STREAM_PSG], left, right, count);
+}
+
+static void psgStereoRepeatTwo(double left, double right, u32 count) {
+	streamRepeat(&linkStream, left, right, count);
 }
 
 static void picoMono(double sample) {
@@ -2412,6 +2425,7 @@ static bool startLink(int model, int region, const struct MsGame* firstGame) {
 	u8* save = twoSavePath[0] ? arqReadFile(twoSavePath, &saveSize) : NULL;
 	msNow = &msConsoles[1];
 	ms.psgSample = psgStereoTwo;
+	ms.psgRepeat = psgStereoRepeatTwo;
 	ms.opllSample = NULL;
 	bool const ok = msLoad(model, region, rom, size, &identity, save, saveSize);
 	if (!ok) {
@@ -2465,6 +2479,7 @@ static bool loadMs(void) {
 	msSetDevices(plugged[0], plugged[1]);
 	paddlePosition[0] = paddlePosition[1] = 0;
 	ms.psgSample = psgStereo;
+	ms.psgRepeat = psgStereoRepeat;
 	ms.opllSample = opllMono;
 	if (!msLoad(model, region, game, gameSize, &identity, NULL, 0)) {
 		return false;
@@ -2735,6 +2750,7 @@ void retro_run(void) {
 	// a 3-D game's frame is for the eye its shutters were open for as it began
 	bool otherEye = systemKind == SYSTEM_MS && eyeShown >= 0 && (ms.glasses & 0x80) && (ms.glasses & 1) != eyeShown;
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
+		msScreenOnly = systemKind == SYSTEM_GG && !ggExtended;
 		if (msLinked) {
 			msLinkRunFrame();
 			if (++twoSaveCheck % 600 == 0) {
