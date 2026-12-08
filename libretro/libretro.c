@@ -85,8 +85,9 @@ static bool sibling(const char* path, const char* extension, char* out, size_t s
 static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_gen_mode", "Mode", NULL,
 		"Exact runs as ares does, clock for clock. Balanced runs the Mega Drive a line at a time, as Genesis "
-		"Plus GX does: much faster, with its timing as close as that. Fast is Balanced with the picture drawn "
-		"on a thread of its own. Saved states load in any mode. (The Master System, Game Gear and SG-1000 run "
+		"Plus GX does: much faster, with its timing as close as that, its picture and sound made on threads "
+		"of their own. Fast is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see "
+		"it. Saved states load in any mode. (The Master System, Game Gear and SG-1000 run "
 		"as Exact in every mode.)",
 		NULL, "system", { { "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
 	{ "arq_gen_cpu_clock", "CPU Clock", NULL,
@@ -119,10 +120,15 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"It needs the 32X's boot ROMs in the system folder (32X_G_BIOS.BIN, 32X_M_BIOS.BIN and "
 		"32X_S_BIOS.BIN). Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "Auto" },
-	{ "arq_gen_threads", "Fast Mode Threads", NULL,
-		"Fast mode's picture drawn on a thread of its own, as the device's cores allow. Off keeps it on the "
-		"main thread, for devices whose cores are busy.",
+	{ "arq_gen_threads", "Threads", NULL,
+		"Balanced and Fast make the picture and the sound on threads of their own, as the device's cores "
+		"allow. Off keeps them on the main thread, for devices whose cores are busy.",
 		NULL, "system_performance", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
+	{ "arq_gen_frameskip", "Frameskip", NULL,
+		"Frames whose picture isn't made, for a device too slow for a game: Auto skips one when the sound is "
+		"about to run dry, a number skips that many of each few. Balanced and Fast leave a skipped frame's "
+		"drawing out; Exact still draws it, leaving out only what is made from it.",
+		NULL, "system_performance", { { "Off", NULL }, { "Auto", NULL }, { "1", "1 of 2" }, { "2", "2 of 3" }, { "3", "3 of 4" }, { "4", "4 of 5" }, { NULL, NULL } }, "Off" },
 	{ "arq_gen_aspect", "Aspect Ratio", NULL,
 		"The console's own pixel shape, 4:3 as a TV showed it, or square pixels.",
 		NULL, "video", { { "Pixel shape", "Console pixels" }, { "4:3", NULL }, { "1:1", "Square pixels" }, { NULL, NULL } }, "Pixel shape" },
@@ -137,6 +143,16 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_gen_gg_extended", "Game Gear Wider Screen", NULL,
 		"The Game Gear's whole picture, 256 by 192, of which its screen shows the middle.",
 		NULL, "video", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_gg_link", "Gear-to-Gear Cable (applies on restart)", NULL,
+		"A second Game Gear on the cable to the first, playing the same game with the frontend's second pad: "
+		"two-player games on one device. (The Two Game Gears subsystem gives it a game of its own.) Its save is "
+		"kept in the save folder's arqGEN/Player 2.",
+		NULL, "link", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_gg_screens", "Linked Screens", NULL,
+		"The two Game Gears' screens side by side (one above the other when two wide ones don't fit), one above "
+		"the other, or one alone, which is then the one heard.",
+		NULL, "link", { { "Side by side", NULL }, { "Top and bottom", NULL }, { "Player 1", "Player 1 only" }, { "Player 2", "Player 2 only" }, { NULL, NULL } },
+		"Side by side" },
 	{ "arq_gen_interlace", "Interlace Mode 2", NULL,
 		"The Mega Drive's double-resolution interlaced mode: both fields woven together, or the one drawn last.",
 		NULL, "video", { { "Double field", NULL }, { "Single field", NULL }, { NULL, NULL } }, "Double field" },
@@ -151,7 +167,28 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"A 3-D Master System game's frames for one eye only, the other's left out (they come in turn, and "
 		"flicker without the glasses), or all of them.",
 		NULL, "video", { { "One eye", NULL }, { "Other eye", NULL }, { "Both eyes", NULL }, { NULL, NULL } }, "One eye" },
+	{ "arq_gen_sprite_limit", "Sprite Limit", NULL,
+		"Off draws every sprite on a line, past the 20 (16 on a narrow screen) the console has time for, "
+		"which games flicker to get round. Balanced and Fast only; games see the console's limits as before.",
+		NULL, "video_extras", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
+	{ "arq_gen_tile_vscroll", "Per-Tile Vertical Scroll", NULL,
+		"Where a game scrolls its columns up and down two tiles at a time, each column's second tile "
+		"scrolled halfway to the next column's, for smoother slopes. Balanced and Fast only.",
+		NULL, "video_extras", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_layer_a", "Layer A", NULL, "The Mega Drive's front tile layer, shown or left out. Balanced and Fast only.",
+		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
+	{ "arq_gen_layer_b", "Layer B", NULL, "The Mega Drive's back tile layer, shown or left out. Balanced and Fast only.",
+		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
+	{ "arq_gen_layer_window", "Window", NULL, "The Mega Drive's fixed window over layer A, shown or left out. Balanced and Fast only.",
+		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
+	{ "arq_gen_layer_sprites", "Sprites", NULL, "The Mega Drive's sprites, shown or left out. Balanced and Fast only.",
+		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
 	{ "arq_gen_mono", "Mono", NULL, "Both speakers the same.", NULL, "audio", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_fm_chip", "FM Chip", NULL,
+		"The Mega Drive's FM chip. The first consoles' YM2612 has a buzz in quiet notes (its DAC's \"ladder "
+		"effect\"), which some music was made around; the later consoles' YM3438 is clean. Full precision is "
+		"the YM3438 with every bit its operators make, past the 9 its DAC keeps: not as any console is.",
+		NULL, "audio", { { "YM2612", "YM2612 (first consoles)" }, { "YM3438", "YM3438 (later consoles)" }, { "Full", "Full precision" }, { NULL, NULL } }, "YM2612" },
 	{ "arq_gen_audio_filter", "Audio Filter", NULL,
 		"A low-pass filter that softens the chips' sharp edges, or an equaliser of three bands.",
 		NULL, "audio", { { "Off", NULL }, { "Low-pass", NULL }, { "EQ", NULL }, { NULL, NULL } }, "Off" },
@@ -218,10 +255,12 @@ static struct retro_core_option_v2_category categories[] = {
 	{ "system", "System", "The console's mode, region and model, its startup and the CPU's clock." },
 	{ "system_performance", "System: Performance", "What trades the device's cores for speed." },
 	{ "video", "Video", "The picture's shape and edges, and the screen or TV it is shown on." },
+	{ "video_extras", "Video: Beyond the Console", "In Balanced and Fast: every sprite, finer scrolling, and the picture's layers one by one." },
 	{ "audio", "Audio", "The filters, and each chip's volume." },
 	{ "audio_channels", "Audio: Channels", "Each sound chip channel's volume." },
 	{ "input", "Input", "The pads and the paddle." },
 	{ "input_guns", "Input: Light Guns and Mice", "The mouse, and where the light guns' shots land." },
+	{ "link", "Link Cable", "Two Game Gears on the Gear-to-Gear cable." },
 	{ "media", "Media and Saves", "Cartridges plugged in on top, and the Mega CD's save memory." },
 	{ "advanced", "Advanced", "Logging the music." },
 	{ NULL, NULL, NULL },
@@ -249,7 +288,9 @@ static bool sixButtons = true;
 static bool vgmWanted, replaySwitch = true;
 static int cpuQuarters = 4;  // the CPU Clock option, in quarters of the console's
 static int gunOffsetX, gunOffsetY;
+static int frameskip;  // 0 off, -1 Auto, else frames skipped of each one more
 static int eyeShown;  // the 3-D glasses' eye whose frames are shown (bit 0 of the shutters), or -1: both
+static int linkScreens;  // on the Gear-to-Gear cable: 0 side by side, 1 one above the other, 2 player 1's alone, 3 player 2's
 
 static int percent(const char* key) {
 	return optionChoice(environment, key, percents, sizeof(percents) / sizeof(percents[0]), 100);
@@ -269,6 +310,8 @@ static void readOptions(void) {
 	mdSparseDots = bordersMode < 2;
 	leftBar = optionIs(environment, "arq_gen_left_bar", "Left") ? 1 : optionIs(environment, "arq_gen_left_bar", "Both sides") ? 2 : 0;
 	ggExtended = optionIs(environment, "arq_gen_gg_extended", "On");
+	linkScreens = optionIs(environment, "arq_gen_gg_screens", "Top and bottom") ? 1 : optionIs(environment, "arq_gen_gg_screens", "Player 1") ? 2
+	              : optionIs(environment, "arq_gen_gg_screens", "Player 2") ? 3 : 0;
 	singleField = optionIs(environment, "arq_gen_interlace", "Single field");
 	aspect = optionIs(environment, "arq_gen_aspect", "4:3") ? 1 : optionIs(environment, "arq_gen_aspect", "1:1") ? 2 : 0;
 	lcdGhosting = optionIs(environment, "arq_gen_lcd_ghosting", "On");
@@ -279,6 +322,13 @@ static void readOptions(void) {
 	eqMid = percent("arq_gen_eq_mid") / 100.0;
 	eqHigh = percent("arq_gen_eq_high") / 100.0;
 	mono = optionIs(environment, "arq_gen_mono", "On");
+	frameskip = optionIs(environment, "arq_gen_frameskip", "Auto") ? -1 : optionIs(environment, "arq_gen_frameskip", "1") ? 1 : optionIs(environment, "arq_gen_frameskip", "2") ? 2
+	            : optionIs(environment, "arq_gen_frameskip", "3") ? 3 : optionIs(environment, "arq_gen_frameskip", "4") ? 4 : 0;
+	ym2612Chip = optionIs(environment, "arq_gen_fm_chip", "YM3438") ? YM2612_YM3438 : optionIs(environment, "arq_gen_fm_chip", "Full") ? YM2612_FULL : YM2612_DISCRETE;
+	mdEnhance.allSprites = optionIs(environment, "arq_gen_sprite_limit", "Off");
+	mdEnhance.tileVscroll = optionIs(environment, "arq_gen_tile_vscroll", "On");
+	mdEnhance.hidden = (u8) ((optionIs(environment, "arq_gen_layer_a", "Hidden") ? MD_HIDE_A : 0) | (optionIs(environment, "arq_gen_layer_b", "Hidden") ? MD_HIDE_B : 0) |
+	                         (optionIs(environment, "arq_gen_layer_window", "Hidden") ? MD_HIDE_WINDOW : 0) | (optionIs(environment, "arq_gen_layer_sprites", "Hidden") ? MD_HIDE_SPRITES : 0));
 	invertMouse = optionIs(environment, "arq_gen_mouse_invert", "Inverted");
 	crosshair = optionIs(environment, "arq_gen_crosshair", "On");
 	paddleSpeed = percent("arq_gen_paddle_speed") / 100.0;
@@ -349,8 +399,47 @@ static double rateShare;  // the fraction of an output sample left over from the
 static double framesPerSecond = 60;
 static i16 sound[2 * 4096];
 
-static void streamAdd(int which, double left, double right) {
-	struct Stream* s = &streams[which];
+// Frameskip: Auto goes by how full the frontend's sound buffer is, asking it for some frames' worth of
+// latency to have room to see it falling.
+static bool audioActive, audioUnderrun, statusGiven;
+static unsigned audioOccupancy;
+
+static void RETRO_CALLCONV audioStatus(bool active, unsigned occupancy, bool underrun) {
+	audioActive = active, audioOccupancy = occupancy, audioUnderrun = underrun;
+}
+
+static void frameskipApply(void) {
+	bool want = frameskip < 0;
+	if (want == statusGiven) {
+		return;
+	}
+	struct retro_audio_buffer_status_callback status = {audioStatus};
+	statusGiven = environment(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, want ? &status : NULL) && want;
+	unsigned latency = statusGiven ? (unsigned) (6000.0 / framesPerSecond) : 0;  // (six frames)
+	environment(RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY, &latency);
+	audioActive = false;
+}
+
+// Whether this frame's picture is left out: never more than three running under Auto, so the picture moves.
+static bool frameskipNow(void) {
+	static unsigned skipped;
+	static int canDupe = -1;
+	if (canDupe < 0) {
+		bool dupe = false;
+		canDupe = environment(RETRO_ENVIRONMENT_GET_CAN_DUPE, &dupe) && dupe;
+	}
+	bool skip = false;
+	if (frameskip > 0) {
+		skip = skipped < (unsigned) frameskip;
+	} else if (frameskip < 0 && statusGiven && audioActive) {
+		skip = (audioUnderrun || audioOccupancy < 33) && skipped < 3;
+	}
+	skip = skip && canDupe;
+	skipped = skip ? skipped + 1 : 0;
+	return skip;
+}
+
+static void streamPut(struct Stream* s, double left, double right) {
 	if (s->count == s->capacity) {
 		size_t capacity = s->capacity ? s->capacity * 2 : 8192;
 		float* grown = realloc(s->samples, capacity * 2 * sizeof(float));
@@ -362,6 +451,17 @@ static void streamAdd(int which, double left, double right) {
 	s->samples[s->count * 2] = (float) left;
 	s->samples[s->count * 2 + 1] = (float) right;
 	s->count++;
+}
+
+static void streamAdd(int which, double left, double right) {
+	streamPut(&streams[which], left, right);
+}
+
+// Player 2's Game Gear's sound on the cable, mixed with player 1's (not in a state: it starts from silence).
+static struct Stream linkStream;
+
+static void psgStereoTwo(double left, double right) {
+	streamPut(&linkStream, left, right);
 }
 
 static void psgMono(double sample) {
@@ -506,13 +606,20 @@ static void soundFrame(void) {
 	active[STREAM_PCM] |= systemKind == SYSTEM_MD && mdPico;  // (the Pico's speech)
 	active[STREAM_PWM] = systemKind == SYSTEM_32X || (systemKind == SYSTEM_MCD && md.mega32X);
 	active[STREAM_MDPLUS] = systemKind == SYSTEM_MD && md.megasd.disc;
-	const double volumes[STREAMS] = {psgVolume, fmVolume, cdVolume, cdVolume, pwmVolume, cdVolume, fmVolume};
+	// on the cable, the two Game Gears each at half, or the one shown alone
+	double const psgShare = msLinked && linkScreens < 2 ? 0.5 : 1;
+	active[STREAM_PSG] = active[STREAM_PSG] && !(msLinked && linkScreens == 3);
+	const double volumes[STREAMS] = {psgVolume * psgShare, fmVolume, cdVolume, cdVolume, pwmVolume, cdVolume, fmVolume};
 	for (int n = 0; n < STREAMS; ++n) {
 		if (active[n]) {
 			streamMix(&streams[n], mix, out, volumes[n]);
 		}
 		streams[n].count = 0;
 	}
+	if (msLinked && linkScreens != 2) {
+		streamMix(&linkStream, mix, out, psgVolume * psgShare);
+	}
+	linkStream.count = 0;
 	shapeSound(mix, out);
 	for (size_t n = 0; n < out * 2; ++n) {
 		float v = mix[n] * 32768.0f;
@@ -907,6 +1014,51 @@ static struct Shown drawPicture(void) {
 	return shown;
 }
 
+// The two Game Gears' screens on the cable: side by side (one above the other when two wide ones don't
+// fit), one above the other, or one alone. Where one is smaller the other's side is black.
+static u16 linkPicture[OUTPUT_WIDTH * OUTPUT_HEIGHT];
+
+static struct Shown drawLinked(void) {
+	if (linkScreens >= 2) {
+		msNow = &msConsoles[linkScreens - 2];
+		struct Shown shown = drawPicture();
+		msNow = &msConsoles[0];
+		return shown;
+	}
+	msNow = &msConsoles[1];
+	struct Shown two = drawPicture();
+	for (u32 r = 0; r < two.height; ++r) {
+		memcpy(linkPicture + (size_t) r * OUTPUT_WIDTH, output + (size_t) r * OUTPUT_WIDTH, two.width * sizeof(u16));
+	}
+	msNow = &msConsoles[0];
+	struct Shown shown = drawPicture();
+	bool const side = linkScreens == 0 && shown.width + two.width <= OUTPUT_WIDTH;
+	if (!side && shown.height + two.height > OUTPUT_HEIGHT) {
+		return shown;
+	}
+	u32 const x = side ? shown.width : 0, y = side ? 0 : shown.height;
+	u32 const width = side ? shown.width + two.width : shown.width > two.width ? shown.width : two.width;
+	u32 const height = side ? (shown.height > two.height ? shown.height : two.height) : shown.height + two.height;
+	for (u32 r = 0; r < height; ++r) {
+		u16* row = output + (size_t) r * OUTPUT_WIDTH;
+		bool const oneRow = r < shown.height, twoRow = r >= y && r - y < two.height;
+		u32 const oneEnd = oneRow ? shown.width : 0;
+		if (twoRow) {
+			memcpy(row + x, linkPicture + (size_t) (r - y) * OUTPUT_WIDTH, two.width * sizeof(u16));
+		}
+		u32 const twoStart = twoRow ? x : width, twoEnd = twoRow ? x + two.width : width;
+		for (u32 c = oneEnd; c < width; ++c) {
+			if (c < twoStart || c >= twoEnd) {
+				row[c] = 0;
+			}
+		}
+	}
+	double const pixel = shown.aspect / ((double) shown.width / shown.height);
+	shown.width = width, shown.height = height;
+	shown.aspect = (double) width / height * pixel;
+	return shown;
+}
+
 // Each pixel the average of this frame's and the last's, as a slow LCD shows them.
 static void ghost(const struct Shown* shown) {
 	bool same = shown->width == previousWidth && shown->height == previousHeight;
@@ -972,6 +1124,7 @@ enum {
 	DEVICE_TEAM_PLAYER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 5),
 	DEVICE_4WAY_PLAY = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 6),
 	DEVICE_MASTER_TAP = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 7),
+	DEVICE_ACTIVATOR = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 8),
 	DEVICE_MOUSE = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_MOUSE, 0),
 	DEVICE_PADDLE = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 0),
 	DEVICE_SPORTS_PAD = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1),
@@ -979,11 +1132,12 @@ enum {
 	DEVICE_PHASER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 0),
 	DEVICE_MENACER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 1),
 	DEVICE_JUSTIFIER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 2),
+	DEVICE_GRAPHIC_BOARD = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_POINTER, 0),
 };
 
 static unsigned portDevice[2] = {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD};
 static int plugged[2];      // what each port has, as the system names it
-static bool gamePaddle, gameSportsPad;
+static bool gamePaddle, gameSportsPad, gameGraphicBoard;
 static double paddlePosition[2];
 
 // What the frontend's device for a port is on this system.
@@ -998,6 +1152,7 @@ static int deviceFor(unsigned port) {
 		       : device == DEVICE_MOUSE ? MD_PAD_MOUSE : device == DEVICE_TEAM_PLAYER ? MD_PAD_TEAM_PLAYER
 		       : device == DEVICE_MENACER ? MD_PAD_MENACER : device == DEVICE_JUSTIFIER ? MD_PAD_JUSTIFIER
 		       : device == DEVICE_XE1AP ? MD_PAD_XE1AP
+		       : device == DEVICE_ACTIVATOR ? MD_PAD_ACTIVATOR
 		       : sixButtons ? MD_PAD_FIGHTING : MD_PAD_CONTROL;
 	}
 	switch (device) {
@@ -1010,8 +1165,10 @@ static int deviceFor(unsigned port) {
 	case DEVICE_SPORTS_PAD: return MS_DEVICE_SPORTS_PAD;
 	case DEVICE_PHASER: return MS_DEVICE_LIGHT_PHASER;
 	case DEVICE_MASTER_TAP: return MS_DEVICE_MASTER_TAP;
+	case DEVICE_GRAPHIC_BOARD: return MS_DEVICE_GRAPHIC_BOARD;
 	}
-	return port == 0 && gamePaddle ? MS_DEVICE_PADDLE : port == 0 && gameSportsPad ? MS_DEVICE_SPORTS_PAD : MS_DEVICE_GAMEPAD;
+	return port == 0 && gamePaddle ? MS_DEVICE_PADDLE : port == 0 && gameSportsPad ? MS_DEVICE_SPORTS_PAD
+	       : port == 0 && gameGraphicBoard ? MS_DEVICE_GRAPHIC_BOARD : MS_DEVICE_GAMEPAD;
 }
 
 // The devices chosen, into the game running (the SG-1000 has pads only).
@@ -1227,10 +1384,46 @@ static void readMdPorts(void) {
 			md.xeAxis[port][1] = (u8) ((stick(player, RETRO_DEVICE_ID_ANALOG_Y) + 32768) >> 8);
 			md.xeAxis[port][2] = (u8) ((32767 - inputState(player, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y)) >> 8);
 			++player;
+		} else if (plugged[port] == MD_PAD_ACTIVATOR) {
+			// The eight panels' beams: Up, Right, Down, Left, then Y, X, B and A; low ones alone, high ones
+			// with R held, both with L. As a pad (for a game that doesn't ask it for its beams) it is the pad.
+			static const unsigned panels[8] = {RETRO_DEVICE_ID_JOYPAD_UP, RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_LEFT,
+			                                   RETRO_DEVICE_ID_JOYPAD_Y, RETRO_DEVICE_ID_JOYPAD_X, RETRO_DEVICE_ID_JOYPAD_B, RETRO_DEVICE_ID_JOYPAD_A};
+			bool high = held(player, RETRO_DEVICE_ID_JOYPAD_R), both = held(player, RETRO_DEVICE_ID_JOYPAD_L);
+			u32 beams = 0;
+			for (unsigned n = 0; n < 8; ++n) {
+				if (held(player, panels[n])) {
+					beams |= (high && !both ? 0u : 1u) << (MD_ACTIVATOR_LOW + n) | (high || both ? 1u : 0u) << (MD_ACTIVATOR_HIGH + n);
+				}
+			}
+			md.pads[port] = (mdButtons(player++) & 0xff) | beams;
 		} else if (plugged[port] != MD_PAD_4WAY_PLAY) {
 			md.pads[port] = mdButtons(player++);
 		}
 	}
+}
+
+// A drawing tablet's pen (the Graphic Board's, the Terebi Oekaki's), in the 8-bit picture's pixels: put
+// down where the screen is touched, or moved by the mouse or the left stick; pressed by the touch, the
+// mouse's left button or R. True while it is pressed.
+static float tabletX[2] = {128, 128}, tabletY[2] = {96, 96};
+
+static bool readTablet(unsigned port, unsigned player, i16* x, i16* y) {
+	i32 ax = stick(player, RETRO_DEVICE_ID_ANALOG_X), ay = stick(player, RETRO_DEVICE_ID_ANALOG_Y);
+	tabletX[port] += (abs(ax) > 4000 ? ax : 0) / 32768.0f * 3.0f + (float) inputState(player, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+	tabletY[port] += (abs(ay) > 4000 ? ay : 0) / 32768.0f * 3.0f + (float) inputState(player, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
+	bool press = held(player, RETRO_DEVICE_ID_JOYPAD_R) || inputState(player, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
+	if (inputState(player, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED)) {
+		i32 px = inputState(player, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X) + 32768;
+		i32 py = inputState(player, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y) + 32768;
+		tabletX[port] = (float) (shownLeft + px * (int) shownWidth / 65536 - 13);
+		tabletY[port] = (float) (shownTop + py * (int) shownHeight / 65536 - (systemKind == SYSTEM_MS && ms.region == MS_PAL ? 48 : 27));
+		press = true;
+	}
+	tabletX[port] = tabletX[port] < 0 ? 0 : tabletX[port] > 255 ? 255 : tabletX[port];
+	tabletY[port] = tabletY[port] < 0 ? 0 : tabletY[port] > 191 ? 191 : tabletY[port];
+	*x = (i16) tabletX[port], *y = (i16) tabletY[port];
+	return press;
 }
 
 static void readMsPort(unsigned port, unsigned player) {
@@ -1282,6 +1475,12 @@ static void readMsPort(unsigned port, unsigned player) {
 		pad &= MS_1 | MS_2;
 		break;
 	}
+	case MS_DEVICE_GRAPHIC_BOARD: {
+		bool press = readTablet(port, player, &ms.gunX[port], &ms.gunY[port]);
+		ms.gunOn[port] = 1;
+		pad = (pad & (MS_1 | MS_2)) | (press ? MS_PEN : 0);
+		break;
+	}
 	case MS_DEVICE_LIGHT_PHASER: {
 		bool offscreen = inputState(player, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN) != 0;
 		pad = inputState(player, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER) ? MS_1 : 0;
@@ -1322,6 +1521,9 @@ static void readPads(void) {
 			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_B) ? SG_1 : 0;
 			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_A) ? SG_2 : 0;
 			sg.pads[port] = pad;
+			if (port == 0 && sg.cart.oekaki) {
+				sg.pen.down = readTablet(0, 0, &sg.pen.x, &sg.pen.y);
+			}
 		} else if (plugged[port] == MS_DEVICE_MASTER_TAP) {
 			for (int n = 0; n < 4; ++n) {
 				u32 pad = 0;
@@ -1347,6 +1549,11 @@ static void readPads(void) {
 		ms.console = (u8) ((pause ? MS_PAUSE : 0) | (held(0, RETRO_DEVICE_ID_JOYPAD_SELECT) ? MS_RESET : 0));
 	} else if (systemKind == SYSTEM_GG) {
 		ms.console = held(0, RETRO_DEVICE_ID_JOYPAD_START) ? MS_START : 0;  // the console's, as the core reads it
+		if (msLinked) {
+			// player 2's Game Gear, with the frontend's second pad
+			msConsoles[1].pad[0] = msConsoles[0].pad[1];
+			msConsoles[1].console = held(1, RETRO_DEVICE_ID_JOYPAD_START) ? MS_START : 0;
+		}
 	}
 }
 
@@ -1396,6 +1603,7 @@ static const struct retro_input_descriptor msDescriptors[] = {
 	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Pause (Start on a Game Gear)" },
 	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "Pause (with a Mega Drive pad)" },
 	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Reset" },
+	{ 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start (player 2's Game Gear on the cable)" },
 	{ 0, 0, 0, 0, NULL },
 };
 
@@ -1422,6 +1630,7 @@ static void giveControllerInfo(void) {
 		{ "Menacer", DEVICE_MENACER },
 		{ "Justifier", DEVICE_JUSTIFIER },
 		{ "XE-1AP", DEVICE_XE1AP },
+		{ "Activator", DEVICE_ACTIVATOR },
 		{ "None", RETRO_DEVICE_NONE },
 	};
 	static const struct retro_controller_description msDevices[] = {
@@ -1434,6 +1643,7 @@ static void giveControllerInfo(void) {
 		{ "Mega Drive 6-Button Pad", DEVICE_MS_MD6 },
 		{ "Mega Mouse", DEVICE_MOUSE },
 		{ "Master Tap", DEVICE_MASTER_TAP },
+		{ "Graphic Board", DEVICE_GRAPHIC_BOARD },
 		{ "None", RETRO_DEVICE_NONE },
 	};
 	static const struct retro_controller_description padOnly[] = {
@@ -1445,10 +1655,10 @@ static void giveControllerInfo(void) {
 		for (int n = 2; n < 8; ++n) {
 			ports[n] = (struct retro_controller_info) {padOnly, 1};
 		}
-		ports[0] = ports[1] = (struct retro_controller_info) {mdDevices, 10};
+		ports[0] = ports[1] = (struct retro_controller_info) {mdDevices, 11};
 		ports[8] = (struct retro_controller_info) {NULL, 0};
 	} else {
-		ports[0] = ports[1] = systemKind == SYSTEM_MS ? (struct retro_controller_info) {msDevices, 10} : (struct retro_controller_info) {padOnly, 1};
+		ports[0] = ports[1] = systemKind == SYSTEM_MS ? (struct retro_controller_info) {msDevices, 11} : (struct retro_controller_info) {padOnly, 1};
 		ports[2] = (struct retro_controller_info) {NULL, 0};
 		if (systemKind == SYSTEM_MS) {
 			// players 3 to 8, on a Master Tap
@@ -1831,6 +2041,9 @@ unsigned retro_api_version(void) {
 	return RETRO_API_VERSION;
 }
 
+// The subsystem: two Game Gears on the cable, each with its own game.
+enum { SUBSYSTEM_GG_LINK = 1 };
+
 void retro_set_environment(retro_environment_t cb) {
 	environment = cb;
 	struct retro_log_callback log;
@@ -1850,6 +2063,15 @@ void retro_set_environment(retro_environment_t cb) {
 	// RetroArch 1.22.2 extracts archives despite block_extract unless asked for their path
 	static const struct retro_system_content_info_override archives[] = {{"zip|7z", true, false}, {NULL, false, false}};
 	cb(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void*) archives);
+	static const struct retro_subsystem_rom_info linkGames[] = {
+		{ "Player 1's Game", "gg|zip|7z", true, true, true, NULL, 0 },
+		{ "Player 2's Game", "gg|zip|7z", true, true, true, NULL, 0 },
+	};
+	static const struct retro_subsystem_info subsystems[] = {
+		{ "Two Game Gears (Gear-to-Gear Cable)", "gglink", linkGames, 2, SUBSYSTEM_GG_LINK },
+		{ NULL, NULL, NULL, 0, 0 },
+	};
+	cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*) subsystems);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t cb) {
@@ -1876,6 +2098,7 @@ void retro_init(void) {
 }
 
 void retro_deinit(void) {
+	statusGiven = false;  // (the frontend forgets the callback with the core)
 	for (int n = 0; n < STREAMS; ++n) {
 		free(streams[n].samples);
 		streams[n] = (struct Stream) {0};
@@ -2101,6 +2324,113 @@ static bool loadMd(void) {
 	return true;
 }
 
+// Player 2's Game Gear on the cable: the subsystem's second game (linkGame), or player 1's. Its save is
+// the core's own, in the save folder's arqGEN/Player 2, written when it changes: now and then while
+// playing, and at the end.
+static char linkGame[4096];
+static char twoSavePath[4096];
+static u64 twoSaveHash;
+static unsigned twoSaveCheck;
+
+static u64 hashBytes(const u8* bytes, size_t size) {
+	u64 hash = 14695981039346656037ull;
+	for (size_t n = 0; n < size; ++n) {
+		hash = (hash ^ bytes[n]) * 1099511628211ull;
+	}
+	return hash;
+}
+
+static void twoSaveName(const char* gameFile) {
+	const char* folder = NULL;
+	twoSavePath[0] = 0;
+	if (!environment(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) || !folder) {
+		return;
+	}
+	const char* slash = strrchr(gameFile, '/');
+	const char* name = slash ? slash + 1 : gameFile;
+	const char* dot = strrchr(name, '.');
+	int length = dot ? (int) (dot - name) : (int) strlen(name);
+	length = length > 255 ? 255 : length;
+	snprintf(twoSavePath, sizeof(twoSavePath), "%.3000s/arqGEN/Player 2/%.*s.srm", folder, length, name);
+}
+
+// The folders of a file's path made where they aren't.
+static void makeFolders(const char* path) {
+	char folder[4096];
+	snprintf(folder, sizeof(folder), "%s", path);
+	for (char* at = folder + 1; *at; ++at) {
+		if (*at == '/') {
+			*at = 0;
+			mkdir(folder, 0755);
+			*at = '/';
+		}
+	}
+}
+
+static void twoSaveWrite(void) {
+	const struct Ms* two = &msConsoles[1];
+	if (!msLinked || !twoSavePath[0] || !two->cart.ram) {
+		return;
+	}
+	u64 const hash = hashBytes(two->cart.ram, two->cart.ramSize);
+	if (hash == twoSaveHash) {
+		return;
+	}
+	makeFolders(twoSavePath);
+	FILE* file = fopen(twoSavePath, "wb");
+	if (!file) {
+		return;
+	}
+	bool const written = fwrite(two->cart.ram, 1, two->cart.ramSize, file) == two->cart.ramSize;
+	if (fclose(file) == 0 && written) {
+		twoSaveHash = hash;
+	}
+}
+
+static bool startLink(int model, int region, const struct MsGame* firstGame) {
+	const u8* rom = game;
+	size_t size = gameSize;
+	u8* own = NULL;
+	struct MsGame identity = *firstGame;
+	if (linkGame[0]) {
+		if (archiveIs(linkGame)) {
+			static const char* const cartridges[] = {"gg", "sms", NULL};
+			char name[1024];
+			own = unpackFile(linkGame, cartridges, name, sizeof(name), &size);
+		} else {
+			own = arqReadFile(linkGame, &size);
+		}
+		if (!own) {
+			loadError("Can't read player 2's game.");
+			return false;
+		}
+		rom = own;
+		msIdentify(own, size, true, false, &identity);
+	}
+	twoSaveName(linkGame[0] ? linkGame : gamePath);
+	size_t saveSize = 0;
+	u8* save = twoSavePath[0] ? arqReadFile(twoSavePath, &saveSize) : NULL;
+	msNow = &msConsoles[1];
+	ms.psgSample = psgStereoTwo;
+	ms.opllSample = NULL;
+	bool const ok = msLoad(model, region, rom, size, &identity, save, saveSize);
+	if (!ok) {
+		msUnload();
+	}
+	msNow = &msConsoles[0];
+	free(save);
+	free(own);
+	if (!ok) {
+		loadError("Can't load player 2's game.");
+		return false;
+	}
+	twoSaveHash = msConsoles[1].cart.ram ? hashBytes(msConsoles[1].cart.ram, msConsoles[1].cart.ramSize) : 0;
+	twoSaveCheck = 0;
+	linkStream.count = 0;
+	msLinkStart();
+	return true;
+}
+
 static bool loadMs(void) {
 	bool gg = arqHasExtension(kindPath, "gg");
 	systemKind = gg ? SYSTEM_GG : SYSTEM_MS;
@@ -2127,7 +2457,7 @@ static bool loadMs(void) {
 	}
 	msSetBios(bios, size);
 	free(bios);
-	gamePaddle = identity.paddle, gameSportsPad = identity.sportsPad;
+	gamePaddle = identity.paddle, gameSportsPad = identity.sportsPad, gameGraphicBoard = identity.graphicBoard;
 	plugged[0] = plugged[1] = MS_DEVICE_GAMEPAD;
 	if (!gg) {
 		plugged[0] = deviceFor(0), plugged[1] = deviceFor(1);
@@ -2136,7 +2466,14 @@ static bool loadMs(void) {
 	paddlePosition[0] = paddlePosition[1] = 0;
 	ms.psgSample = psgStereo;
 	ms.opllSample = opllMono;
-	return msLoad(model, region, game, gameSize, &identity, NULL, 0);
+	if (!msLoad(model, region, game, gameSize, &identity, NULL, 0)) {
+		return false;
+	}
+	// a second Game Gear on the cable: the subsystem's must start; the option's is left out if it can't
+	if (gg && (linkGame[0] || optionIs(environment, "arq_gen_gg_link", "On"))) {
+		return startLink(model, region, &identity) || !linkGame[0];
+	}
+	return true;
 }
 
 static bool loadSg(void) {
@@ -2322,8 +2659,15 @@ bool retro_load_game(const struct retro_game_info* info) {
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t count) {
-	(void) type, (void) info, (void) count;
-	return false;
+	if (type != SUBSYSTEM_GG_LINK || count != 2 || !info || !info[0].path || !info[1].path) {
+		return false;
+	}
+	snprintf(linkGame, sizeof(linkGame), "%s", info[1].path);
+	bool const ok = retro_load_game(&info[0]);
+	if (!ok) {
+		linkGame[0] = 0;
+	}
+	return ok;
 }
 
 void retro_unload_game(void) {
@@ -2342,6 +2686,9 @@ void retro_unload_game(void) {
 	archiveClose(archive);
 	archive = NULL;
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
+		twoSaveWrite();
+		msLinkStop();
+		linkGame[0] = 0;
 		msUnload();
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		sgUnload();
@@ -2373,6 +2720,10 @@ void retro_run(void) {
 	}
 	readPads();
 	writeCheats();
+	frameskipApply();
+	static struct Shown lastShown;
+	bool skip = frameskipNow() && lastShown.pixels;
+	mdSkipPicture = skip;
 	if (vgmWanted != (vgm != NULL)) {
 		if (vgmWanted) {
 			vgmStart();
@@ -2384,7 +2735,14 @@ void retro_run(void) {
 	// a 3-D game's frame is for the eye its shutters were open for as it began
 	bool otherEye = systemKind == SYSTEM_MS && eyeShown >= 0 && (ms.glasses & 0x80) && (ms.glasses & 1) != eyeShown;
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
-		msRunFrame();
+		if (msLinked) {
+			msLinkRunFrame();
+			if (++twoSaveCheck % 600 == 0) {
+				twoSaveWrite();
+			}
+		} else {
+			msRunFrame();
+		}
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		sgRunFrame();
 	} else {
@@ -2393,13 +2751,18 @@ void retro_run(void) {
 	if (vgm) {
 		vgmFrameStart += 44100.0 / framesPerSecond;
 	}
-	static struct Shown lastShown;
+	mdSkipPicture = false;
+	if (skip) {
+		videoRefresh(NULL, lastShown.width, lastShown.height, lastShown.pitch);
+		soundFrame();
+		return;
+	}
 	if (otherEye && lastShown.pixels) {
 		videoRefresh(lastShown.pixels, lastShown.width, lastShown.height, lastShown.pitch);
 		soundFrame();
 		return;
 	}
-	struct Shown shown = drawPicture();
+	struct Shown shown = msLinked ? drawLinked() : drawPicture();
 	// (the frame's sound mixed while the drawing thread makes the picture)
 	bool soundDone = pictureLater;
 	if (soundDone) {
@@ -2426,7 +2789,11 @@ void retro_run(void) {
 
 void retro_reset(void) {
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
-		msPower();
+		if (msLinked) {
+			msLinkPower();
+		} else {
+			msPower();
+		}
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		sgPower();
 	} else {

@@ -88,7 +88,15 @@ struct Sg {
 		u8 board;
 		u8* ram;
 		u32 ramSize, ramMask, ramEnd;
+		bool oekaki;  // the Terebi Oekaki's: its tablet read through the cartridge (not in ares)
+		u8 axis;      // the tablet's axis picked to read: 0 Y, 1 X
 	} cart;
+	// The Terebi Oekaki's pen, set by the frontend: where it is in the picture's pixels, and pressed on the
+	// tablet (which senses it only then).
+	struct {
+		i16 x, y;
+		bool down;
+	} pen;
 
 	struct {
 		u8 yHold, upLatch, downLatch, xHold, leftLatch, rightLatch;

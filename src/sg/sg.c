@@ -50,7 +50,26 @@ static inline void cpuStep(u32 clocks) {
 
 // The cartridge. True if it answers at the address.
 
+// The Terebi Oekaki's tablet: $6000 picks the axis read (bit 0: 1 X, 0 Y), $8000 its status (bit 0 low while
+// the pen presses, bit 7 high while it measures: never, here) and $a000 the axis, 0 while the pen is up. The
+// drawing software puts the pen 3 dots left of X's reading and 28 lines above Y's.
+static bool oekakiRead(u16 address, u8* data) {
+	if (address >= 0x8000 && address <= 0x9fff) {
+		*data = (u8) !sg.pen.down;
+		return true;
+	}
+	if (address >= 0xa000 && address <= 0xbfff) {
+		i32 value = !sg.pen.down ? 0 : sg.cart.axis ? sg.pen.x + 3 : sg.pen.y + 28;
+		*data = (u8) (value > 255 ? 255 : value);
+		return true;
+	}
+	return false;
+}
+
 static bool cartRead(u16 address, u8* data) {
+	if (sg.cart.oekaki && oekakiRead(address, data)) {
+		return true;
+	}
 	switch (sg.cart.board) {
 	case SG_BOARD_LINEAR:
 		if (address <= 0x7fff || address < sg.cart.romSize) {
@@ -87,6 +106,12 @@ static bool cartRead(u16 address, u8* data) {
 }
 
 static bool cartWrite(u16 address, u8 data) {
+	if (sg.cart.oekaki && address >= 0x6000 && address <= 0xbfff) {
+		if (address <= 0x7fff) {
+			sg.cart.axis = data & 1;
+		}
+		return true;
+	}
 	switch (sg.cart.board) {
 	case SG_BOARD_LINEAR:
 		if (address <= 0x7fff || address < sg.cart.romSize) {
@@ -561,6 +586,9 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 			ram = sgGames[n].ram;
 		}
 	}
+	static const u8 oekaki[32] = {0xfd, 0x29, 0x91, 0xf6, 0xc0, 0xfd, 0x3e, 0x4c, 0xa4, 0x78, 0xed, 0x16, 0xb7, 0x3a, 0xef, 0x25,
+	                              0x74, 0x6c, 0x94, 0x82, 0xc8, 0x89, 0x6f, 0xd3, 0xbc, 0x3a, 0xe7, 0x12, 0xdc, 0x16, 0x6e, 0xe0};
+	sg.cart.oekaki = !memcmp(digest, oekaki, 32);
 	sg.cart.romSize = (u32) size;
 	sg.cart.rom = memoryMake(rom, (u32) size, &sg.cart.romMask);
 	if (sg.cart.board != SG_BOARD_LINEAR) {
