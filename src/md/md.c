@@ -85,7 +85,10 @@ static void padRun(int n) {
 	if (port->device != MD_PAD_MOUSE) {
 		// (the pad's microseconds all at once: only its timer counts down)
 		struct Thread* t = &md.padThread[n];
-		u64 steps = (md.cpuThread.clock - t->clock) / t->scalar + 1;
+		// (Exact syncs after every instruction: a gap of a step or two counted, not divided)
+		u64 gap = md.cpuThread.clock - t->clock;
+		u64 s = t->scalar;
+		u64 steps = gap < 4 * s ? 1 + (gap >= s) + (gap >= 2 * s) + (gap >= 3 * s) : gap / s + 1;
 		if (port->timeout) {
 			if (steps >= port->timeout) {
 				port->timeout = 0;
