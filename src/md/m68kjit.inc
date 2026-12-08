@@ -580,7 +580,9 @@ static void jit68LeaveLinked(struct Jit68Ctx* x, u32 next) {
 	bool known = jit68RomWords(next, &ir, &irc);
 	if (next <= x->start && x->start - next <= 16) {
 		if (known) {
-			a64_patch(jit68ExitKnown(x, next, ir, irc), e->p);
+			// (in two steps: e->p read as an argument beside the call may be read before the call emits)
+			a64ins* on = jit68ExitKnown(x, next, ir, irc);
+			a64_patch(on, e->p);
 			jit68Return(x);
 		} else {
 			jit68Leave(x, next);
