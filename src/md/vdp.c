@@ -24,6 +24,7 @@
 
 bool mdSparseDots;
 struct MdEnhance mdEnhance;
+bool mdSkipPicture;
 // Balanced and Fast: until when a fill or copy done at once still shows as under way, and when each of
 // the FIFO's four last writes (written at once) would have left it, oldest first. Not in a state.
 static u64 lineDmaBusy;
@@ -1102,6 +1103,9 @@ static void dacDot(u32 hpos, u32 color) {
 	}
 	u32 px = 5 << 9 | (color & 0x1ff);
 	u32* out = &md.canvas[v.dac.pixels + index];
+	if (arq_genMode != MODE_EXACT && mdSkipPicture) {
+		return;
+	}
 	if (arq_genMode != MODE_EXACT && !md.mega32X) {
 		// (After the line it is on, which the thread draws; or here, as a line is, so that the picture's
 		// row made with the line is made again.)
@@ -2062,6 +2066,13 @@ static inline bool lineCompact(bool wide) {
 
 static void fastLine(bool wide) {
 	if (v.dac.pixels < 0) {
+		return;
+	}
+	if (mdSkipPicture) {
+		if (displayEnable() && !v.top) {
+			fastSprites(wide);
+		}
+		v.dac.active += (wide ? 320 : 256) * (wide ? 4 : 5);
 		return;
 	}
 	struct MdLine* l = mdLineNext(true);  // (drawn on the drawing thread, or here without one)

@@ -124,6 +124,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Balanced and Fast make the picture and the sound on threads of their own, as the device's cores "
 		"allow. Off keeps them on the main thread, for devices whose cores are busy.",
 		NULL, "system_performance", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
+	{ "arq_gen_frameskip", "Frameskip", NULL,
+		"Frames whose picture isn't made, for a device too slow for a game: Auto skips one when the sound is "
+		"about to run dry, a number skips that many of each few. Balanced and Fast leave a skipped frame's "
+		"drawing out; Exact still draws it, leaving out only what is made from it.",
+		NULL, "system_performance", { { "Off", NULL }, { "Auto", NULL }, { "1", "1 of 2" }, { "2", "2 of 3" }, { "3", "3 of 4" }, { "4", "4 of 5" }, { NULL, NULL } }, "Off" },
 	{ "arq_gen_aspect", "Aspect Ratio", NULL,
 		"The console's own pixel shape, 4:3 as a TV showed it, or square pixels.",
 		NULL, "video", { { "Pixel shape", "Console pixels" }, { "4:3", NULL }, { "1:1", "Square pixels" }, { NULL, NULL } }, "Pixel shape" },
@@ -169,6 +174,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_gen_layer_sprites", "Sprites", NULL, "The Mega Drive's sprites, shown or left out. Balanced and Fast only.",
 		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
 	{ "arq_gen_mono", "Mono", NULL, "Both speakers the same.", NULL, "audio", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_fm_chip", "FM Chip", NULL,
+		"The Mega Drive's FM chip. The first consoles' YM2612 has a buzz in quiet notes (its DAC's \"ladder "
+		"effect\"), which some music was made around; the later consoles' YM3438 is clean. Full precision is "
+		"the YM3438 with every bit its operators make, past the 9 its DAC keeps: not as any console is.",
+		NULL, "audio", { { "YM2612", "YM2612 (first consoles)" }, { "YM3438", "YM3438 (later consoles)" }, { "Full", "Full precision" }, { NULL, NULL } }, "YM2612" },
 	{ "arq_gen_audio_filter", "Audio Filter", NULL,
 		"A low-pass filter that softens the chips' sharp edges, or an equaliser of three bands.",
 		NULL, "audio", { { "Off", NULL }, { "Low-pass", NULL }, { "EQ", NULL }, { NULL, NULL } }, "Off" },
@@ -267,6 +277,7 @@ static bool sixButtons = true;
 static bool vgmWanted, replaySwitch = true;
 static int cpuQuarters = 4;  // the CPU Clock option, in quarters of the console's
 static int gunOffsetX, gunOffsetY;
+static int frameskip;  // 0 off, -1 Auto, else frames skipped of each one more
 static int eyeShown;  // the 3-D glasses' eye whose frames are shown (bit 0 of the shutters), or -1: both
 
 static int percent(const char* key) {
@@ -297,6 +308,9 @@ static void readOptions(void) {
 	eqMid = percent("arq_gen_eq_mid") / 100.0;
 	eqHigh = percent("arq_gen_eq_high") / 100.0;
 	mono = optionIs(environment, "arq_gen_mono", "On");
+	frameskip = optionIs(environment, "arq_gen_frameskip", "Auto") ? -1 : optionIs(environment, "arq_gen_frameskip", "1") ? 1 : optionIs(environment, "arq_gen_frameskip", "2") ? 2
+	            : optionIs(environment, "arq_gen_frameskip", "3") ? 3 : optionIs(environment, "arq_gen_frameskip", "4") ? 4 : 0;
+	ym2612Chip = optionIs(environment, "arq_gen_fm_chip", "YM3438") ? YM2612_YM3438 : optionIs(environment, "arq_gen_fm_chip", "Full") ? YM2612_FULL : YM2612_DISCRETE;
 	mdEnhance.allSprites = optionIs(environment, "arq_gen_sprite_limit", "Off");
 	mdEnhance.tileVscroll = optionIs(environment, "arq_gen_tile_vscroll", "On");
 	mdEnhance.hidden = (u8) ((optionIs(environment, "arq_gen_layer_a", "Hidden") ? MD_HIDE_A : 0) | (optionIs(environment, "arq_gen_layer_b", "Hidden") ? MD_HIDE_B : 0) |
@@ -370,6 +384,46 @@ static struct Stream streams[STREAMS];
 static double rateShare;  // the fraction of an output sample left over from the frames before
 static double framesPerSecond = 60;
 static i16 sound[2 * 4096];
+
+// Frameskip: Auto goes by how full the frontend's sound buffer is, asking it for some frames' worth of
+// latency to have room to see it falling.
+static bool audioActive, audioUnderrun, statusGiven;
+static unsigned audioOccupancy;
+
+static void RETRO_CALLCONV audioStatus(bool active, unsigned occupancy, bool underrun) {
+	audioActive = active, audioOccupancy = occupancy, audioUnderrun = underrun;
+}
+
+static void frameskipApply(void) {
+	bool want = frameskip < 0;
+	if (want == statusGiven) {
+		return;
+	}
+	struct retro_audio_buffer_status_callback status = {audioStatus};
+	statusGiven = environment(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, want ? &status : NULL) && want;
+	unsigned latency = statusGiven ? (unsigned) (6000.0 / framesPerSecond) : 0;  // (six frames)
+	environment(RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY, &latency);
+	audioActive = false;
+}
+
+// Whether this frame's picture is left out: never more than three running under Auto, so the picture moves.
+static bool frameskipNow(void) {
+	static unsigned skipped;
+	static int canDupe = -1;
+	if (canDupe < 0) {
+		bool dupe = false;
+		canDupe = environment(RETRO_ENVIRONMENT_GET_CAN_DUPE, &dupe) && dupe;
+	}
+	bool skip = false;
+	if (frameskip > 0) {
+		skip = skipped < (unsigned) frameskip;
+	} else if (frameskip < 0 && statusGiven && audioActive) {
+		skip = (audioUnderrun || audioOccupancy < 33) && skipped < 3;
+	}
+	skip = skip && canDupe;
+	skipped = skip ? skipped + 1 : 0;
+	return skip;
+}
 
 static void streamAdd(int which, double left, double right) {
 	struct Stream* s = &streams[which];
@@ -1898,6 +1952,7 @@ void retro_init(void) {
 }
 
 void retro_deinit(void) {
+	statusGiven = false;  // (the frontend forgets the callback with the core)
 	for (int n = 0; n < STREAMS; ++n) {
 		free(streams[n].samples);
 		streams[n] = (struct Stream) {0};
@@ -2395,6 +2450,10 @@ void retro_run(void) {
 	}
 	readPads();
 	writeCheats();
+	frameskipApply();
+	static struct Shown lastShown;
+	bool skip = frameskipNow() && lastShown.pixels;
+	mdSkipPicture = skip;
 	if (vgmWanted != (vgm != NULL)) {
 		if (vgmWanted) {
 			vgmStart();
@@ -2415,7 +2474,12 @@ void retro_run(void) {
 	if (vgm) {
 		vgmFrameStart += 44100.0 / framesPerSecond;
 	}
-	static struct Shown lastShown;
+	mdSkipPicture = false;
+	if (skip) {
+		videoRefresh(NULL, lastShown.width, lastShown.height, lastShown.pitch);
+		soundFrame();
+		return;
+	}
 	if (otherEye && lastShown.pixels) {
 		videoRefresh(lastShown.pixels, lastShown.width, lastShown.height, lastShown.pitch);
 		soundFrame();

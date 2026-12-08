@@ -66,6 +66,12 @@ struct Ym2612 {
 	struct Ym2612Channel channels[6];
 };
 
+// Which chip makes the sound (a setting, not in a state): the discrete YM2612 of the first consoles, its
+// DAC's crossover distortion (the "ladder effect") and all; the YM3438 of later ones, without it; or the
+// YM3438 with every bit its operators make kept, past the 9 its DAC takes.
+enum { YM2612_DISCRETE, YM2612_YM3438, YM2612_FULL };
+extern u8 ym2612Chip;
+
 void ym2612Power(struct Ym2612* y);
 u8 ym2612ReadStatus(const struct Ym2612* y);
 void ym2612WriteAddress(struct Ym2612* y, u16 data);

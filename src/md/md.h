@@ -522,6 +522,9 @@ struct MdEnhance {
 	u8 hidden;
 };
 extern struct MdEnhance mdEnhance;
+// Balanced and Fast: this frame's picture isn't wanted (frameskip): its lines aren't drawn, but their sprites
+// are still looked through for the collision and overflow flags a game reads.
+extern bool mdSkipPicture;
 // The 68000's page table for Balanced and Fast emptied (the mode changed): made again as needed.
 void mdPagesLost(void);
 enum { MD_COMPACT = 0x10000 };

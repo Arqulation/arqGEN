@@ -416,9 +416,13 @@ void ym2612Timers(Y) {
 	timers(y);
 }
 
+u8 ym2612Chip = YM2612_DISCRETE;
+
 void ym2612Clock(Y, i16 out[2]) {
 	i32 left = 0, right = 0;
 	timers(y);
+	const bool ladder = ym2612Chip == YM2612_DISCRETE;
+	const i32 sumMask = ym2612Chip == YM2612_FULL ? -1 : -(1 << 5), outMask = sumMask;
 
 	if (++y->envelope.divider == 3) {
 		y->envelope.divider = 0;
@@ -443,7 +447,7 @@ void ym2612Clock(Y, i16 out[2]) {
 	for (int c = 0; c < 6; ++c) {
 		C = &y->channels[c];
 		struct Ym2612Operator* op = channel->operators;
-		const i32 modMask = -(1 << 1), sumMask = -(1 << 5), outMask = -(1 << 5);
+		const i32 modMask = -(1 << 1);
 #define old(n) (op[n].prior & modMask)
 #define mod(n) (op[n].output & modMask)
 #define out(n) (op[n].output & sumMask)
@@ -529,7 +533,10 @@ void ym2612Clock(Y, i16 out[2]) {
 		}
 		// The DAC's output with its voltage offset (crossover distortion).
 		i32 voiceLeft, voiceRight;
-		if (voiceData < 0) {
+		if (!ladder) {
+			voiceLeft = channel->leftEnable * voiceData;
+			voiceRight = channel->rightEnable * voiceData;
+		} else if (voiceData < 0) {
 			voiceLeft = channel->leftEnable * (voiceData + (1 << 5)) - (4 << 5);
 			voiceRight = channel->rightEnable * (voiceData + (1 << 5)) - (4 << 5);
 		} else {
