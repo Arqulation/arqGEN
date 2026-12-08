@@ -6,7 +6,7 @@ Each step ends with its part matching ares in `tools/gate.sh` or a test of its o
    games, the BIOS, the paddle, Sports Pad, Light Phaser, Mega Drive pads and mouse, save RAM and
    save states; beyond ares, the Light Phaser seeing the screen, the Master Tap, the 3-D glasses,
    the Graphic Board and the Game Gear's Gear-to-Gear cable (two consoles in one core). Done, and
-   System E, the arcade board with two VDPs (its wheel, dial and pads); left: its encrypted sets.
+   System E, the arcade board with two VDPs (its wheel, dial and pads, and its encrypted CPUs).
 2. **Mega Drive.** 68000, the VDP (ares's accurate one first, as the reference for a faster one),
    YM2612, PSG, the Z80 side, cartridge boards and their save memory, controllers, the mouse, the
    TMSS, save states; beyond ares, the Team Player and 4-Way Play, the Menacer and Justifier, the

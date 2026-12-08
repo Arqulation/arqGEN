@@ -11,6 +11,7 @@
 #include "md/mcd.h"
 #include "md/md.h"
 #include "ms/ms.h"
+#include "ms/segacrypt.h"
 #include "sg/sg.h"
 
 #include "composite.h"
@@ -2533,12 +2534,16 @@ static bool startLink(int model, int region, const struct MsGame* firstGame) {
 struct SeRom {
 	u32 crc, offset, size;
 };
+// The CPU: a plain Z80, an MC-8123 (with its key, a file of the set, and how much of the ROM it decrypts,
+// all of it on a board that decrypts its banks too), or Sega's 315-5177.
+enum { SE_PLAIN, SE_MC8123, SE_5177 };
 static const struct SeGame {
 	const char* name;
 	const char* parent;
-	u8 kind, start1, dsw2, turned, encrypted;
+	u8 kind, start1, dsw2, turned, cpu;
 	u32 region;
 	struct SeRom roms[5];
+	u32 keyCrc, decrypted;
 } seGames[] = {
 	{"hangonjr", NULL, SE_WHEEL, 0x10, 0xff, 0, 0, 0x30000,
 	 {{0xd63925a7, 0x00000, 0x8000}, {0xee3caab3, 0x10000, 0x8000}, {0xd2ba9bc9, 0x18000, 0x8000}, {0xe14da070, 0x20000, 0x8000}, {0x3810cbf5, 0x28000, 0x8000}}},
@@ -2546,16 +2551,16 @@ static const struct SeGame {
 	 {{0x894adb04, 0x00000, 0x8000}, {0x61c938b6, 0x10000, 0x8000}, {0x8ee2951a, 0x18000, 0x8000}, {0x41482aa0, 0x20000, 0x8000}, {0xc67e1aef, 0x28000, 0x8000}}},
 	{"transfrm", NULL, SE_JOY, 0x40, 0xfc, 0, 0, 0x30000,
 	 {{0xccf1d123, 0x00000, 0x8000}, {0xdf0f639f, 0x10000, 0x8000}, {0x0f38ea96, 0x18000, 0x8000}, {0x9d485df6, 0x20000, 0x8000}, {0x0052165d, 0x28000, 0x8000}}},
-	{"astrofl", "transfrm", SE_JOY, 0x40, 0xfc, 0, 1, 0x30000,
-	 {{0x66061137, 0x00000, 0x8000}, {0xdf0f639f, 0x10000, 0x8000}, {0x0f38ea96, 0x18000, 0x8000}, {0xf8c352d5, 0x20000, 0x8000}, {0x0052165d, 0x28000, 0x8000}}},
+	{"astrofl", "transfrm", SE_JOY, 0x40, 0xfc, 0, SE_5177, 0x30000,
+	 {{0x66061137, 0x00000, 0x8000}, {0xdf0f639f, 0x10000, 0x8000}, {0x0f38ea96, 0x18000, 0x8000}, {0xf8c352d5, 0x20000, 0x8000}, {0x0052165d, 0x28000, 0x8000}}, 0, 0x8000},
 	{"ridleofp", NULL, SE_DIAL, 0x40, 0xfe, 1, 0, 0x30000,
 	 {{0x4404c7e7, 0x00000, 0x8000}, {0x35964109, 0x10000, 0x8000}, {0xfcda1dfa, 0x18000, 0x8000}, {0x0b87244f, 0x20000, 0x8000}, {0x14781e56, 0x28000, 0x8000}}},
-	{"opaopa", NULL, SE_JOY, 0x40, 0xfd, 0, 1, 0x30000,
-	 {{0x024b1244, 0x00000, 0x8000}, {0x6bc41d6e, 0x10000, 0x8000}, {0x395c1d0a, 0x18000, 0x8000}, {0x4ca132a2, 0x20000, 0x8000}, {0xa165e2ef, 0x28000, 0x8000}}},
+	{"opaopa", NULL, SE_JOY, 0x40, 0xfd, 0, SE_MC8123, 0x30000,
+	 {{0x024b1244, 0x00000, 0x8000}, {0x6bc41d6e, 0x10000, 0x8000}, {0x395c1d0a, 0x18000, 0x8000}, {0x4ca132a2, 0x20000, 0x8000}, {0xa165e2ef, 0x28000, 0x8000}}, 0xd6312538, 0x30000},
 	{"opaopan", "opaopa", SE_JOY, 0x40, 0xfd, 0, 0, 0x30000,
 	 {{0x101c5c6a, 0x00000, 0x8000}, {0x15203a42, 0x10000, 0x8000}, {0xb4e83340, 0x18000, 0x8000}, {0xc51aad27, 0x20000, 0x8000}, {0xbd0a6248, 0x28000, 0x8000}}},
-	{"fantzn2", NULL, SE_JOY, 0x40, 0xfd, 0, 1, 0x50000,
-	 {{0x76db7b7b, 0x00000, 0x8000}, {0x57b45681, 0x10000, 0x10000}, {0xa231dc85, 0x20000, 0x10000}, {0x6f7a9f5f, 0x30000, 0x10000}, {0xb14db5af, 0x40000, 0x10000}}},
+	{"fantzn2", NULL, SE_JOY, 0x40, 0xfd, 0, SE_MC8123, 0x50000,
+	 {{0x76db7b7b, 0x00000, 0x8000}, {0x57b45681, 0x10000, 0x10000}, {0xa231dc85, 0x20000, 0x10000}, {0x6f7a9f5f, 0x30000, 0x10000}, {0xb14db5af, 0x40000, 0x10000}}, 0xee43d0f0, 0x8000},
 	{"tetrisse", NULL, SE_JOY, 0x40, 0xfd, 0, 0, 0x30000, {{0xef3c7a38, 0x00000, 0x8000}, {0x28b550bf, 0x10000, 0x8000}, {0x5aa114e9, 0x18000, 0x8000}}},
 	{"megrescu", NULL, SE_DIAL, 0x40, 0xef, 1, 0, 0x30000,
 	 {{0x490d0059, 0x00000, 0x8000}, {0x278caba8, 0x10000, 0x8000}, {0xbda242d1, 0x18000, 0x8000}, {0x56e36f85, 0x20000, 0x8000}, {0x5b74c767, 0x28000, 0x8000}}},
@@ -2581,7 +2586,7 @@ static u32 crc32Of(const u8* data, size_t size) {
 }
 
 // The ROMs of a zip that are a set's, put in its region (found: a bit for each).
-static u32 seFill(const char* path, const struct SeGame* g, u8* region, u32 found) {
+static u32 seFill(const char* path, const struct SeGame* g, u8* region, u8 key[0x2000], u32 found) {
 	struct InPlace* zip = inPlaceOpen(path);
 	if (!zip) {
 		return found;
@@ -2602,6 +2607,10 @@ static u32 seFill(const char* path, const struct SeGame* g, u8* region, u32 foun
 				memcpy(region + g->roms[r].offset, bytes, (size_t) size);
 				found |= 1u << r;
 			}
+		}
+		if (g->keyCrc && g->keyCrc == crc && size == 0x2000) {
+			memcpy(key, bytes, 0x2000);
+			found |= 1u << 5;
 		}
 	}
 	inPlaceClose(zip);
@@ -2634,16 +2643,16 @@ static const struct SeGame* seIdentify(const char* path) {
 }
 
 static bool loadSystemE(const struct SeGame* g) {
-	if (g->encrypted) {
-		loadError("This board's CPU decrypts its code, which isn't emulated yet.");
-		return false;
-	}
 	u8* region = calloc(1, g->region);
-	if (!region) {
+	u8* opcodes = g->cpu != SE_PLAIN ? calloc(1, g->decrypted) : NULL;
+	if (!region || (g->cpu != SE_PLAIN && !opcodes)) {
+		free(region);
+		free(opcodes);
 		return false;
 	}
-	u32 found = seFill(gamePath, g, region, 0);
-	u32 wanted = 0;
+	static u8 key[0x2000];
+	u32 found = seFill(gamePath, g, region, key, 0);
+	u32 wanted = g->keyCrc ? 1u << 5 : 0;
 	for (int r = 0; r < 5; ++r) {
 		wanted |= g->roms[r].size ? 1u << r : 0;
 	}
@@ -2652,20 +2661,28 @@ static bool loadSystemE(const struct SeGame* g) {
 		const char* slash = strrchr(gamePath, '/');
 		int const folder = slash ? (int) (slash - gamePath + 1) : 0;
 		snprintf(parent, sizeof(parent), "%.*s%s.zip", folder, gamePath, g->parent);
-		found = seFill(parent, g, region, found);
+		found = seFill(parent, g, region, key, found);
 	}
 	if (found != wanted) {
 		free(region);
-		loadError("Some of %s's ROMs aren't in its zip%s.", g->name, g->parent ? " or its parent's" : "");
+		free(opcodes);
+		loadError(found == (wanted & ~(1u << 5)) ? "%s's key (its .key file) isn't in its zip%s."
+		                                         : "Some of %s's ROMs aren't in its zip%s.", g->name, g->parent ? " or its parent's" : "");
 		return false;
+	}
+	if (g->cpu == SE_MC8123) {
+		mc8123Decode(key, region, opcodes, g->decrypted);
+	} else if (g->cpu == SE_5177) {
+		sega5177Decode(region, opcodes);
 	}
 	systemKind = SYSTEM_MS;
 	msConsoles[0].psgSample = psgStereo;
 	msConsoles[0].psgRepeat = NULL;
 	msConsoles[1].psgSample = NULL;
 	msConsoles[1].psgRepeat = NULL;
-	bool const ok = systemELoad(region, g->region, NULL, 0, g->kind, 0xff, g->dsw2);
+	bool const ok = systemELoad(region, g->region, opcodes, opcodes ? g->decrypted : 0, g->kind, 0xff, g->dsw2);
 	free(region);
+	free(opcodes);
 	if (ok && g->turned) {
 		unsigned rotation = 3;  // (90 degrees clockwise)
 		environment(RETRO_ENVIRONMENT_SET_ROTATION, &rotation);
