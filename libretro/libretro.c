@@ -103,6 +103,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The console Master System games run on. The Mark III and first Master System have the first VDP, "
 		"with its quirks. Changing it restarts the game.",
 		NULL, "system", { { "Master System", NULL }, { "Master System II", NULL }, { "Mark III", NULL }, { NULL, NULL } }, "Master System" },
+	{ "arq_gen_sg_console", "SG-1000 Console (applies on restart)", NULL,
+		"The console SG-1000 games run on: the SG-1000, or Tsukuda Original's Othello Multivision, with 2 KiB "
+		"of RAM and a keypad (the keyboard's 1 to 0 and A to H). A .omv game always runs on the Multivision.",
+		NULL, "system", { { "SG-1000", NULL }, { "Othello Multivision", NULL }, { NULL, NULL } }, "SG-1000" },
 	{ "arq_gen_bios", "Master System and Game Gear BIOS", NULL,
 		"The console's own startup from the system folder (bios_U.sms, bios_E.sms or bios_J.sms by region, "
 		"bios.sms, bios.gg) before the game. Changing it restarts the game.",
@@ -1317,6 +1321,24 @@ static void readKeyboard(void) {
 	memcpy(sg.keys, keys, sizeof(keys));
 }
 
+// The Othello Multivision's keypad, on the keyboard's 1 to 0 and A to H (or the number pad's digits).
+static void readKeypad(void) {
+	static const unsigned keys[18][2] = {
+		{RETROK_1, RETROK_KP1}, {RETROK_2, RETROK_KP2}, {RETROK_3, RETROK_KP3}, {RETROK_4, RETROK_KP4}, {RETROK_5, RETROK_KP5},
+		{RETROK_6, RETROK_KP6}, {RETROK_7, RETROK_KP7}, {RETROK_8, RETROK_KP8}, {RETROK_9, RETROK_KP9}, {RETROK_0, RETROK_KP0},
+		{RETROK_a}, {RETROK_b}, {RETROK_c}, {RETROK_d}, {RETROK_e}, {RETROK_f}, {RETROK_g}, {RETROK_h},
+	};
+	u32 held = 0;
+	for (unsigned n = 0; n < 18; ++n) {
+		for (int k = 0; k < 2; ++k) {
+			if (keys[n][k] && inputState(0, RETRO_DEVICE_KEYBOARD, 0, keys[n][k])) {
+				held |= 1u << n;
+			}
+		}
+	}
+	sgKeypad = held;
+}
+
 // A Mega Drive light gun: its buttons, and where it points on the picture (the lag the gun's light has,
 // for the Menacer, and the calibration chosen).
 static void readGun(unsigned player, unsigned gun) {
@@ -1600,6 +1622,9 @@ static void readPads(void) {
 	}
 	if (systemKind == SYSTEM_SC) {
 		readKeyboard();
+	}
+	if (systemKind == SYSTEM_SG && sg.model == SG_OMV) {
+		readKeypad();
 	}
 	if (systemKind == SYSTEM_MS) {
 		bool pause = plugged[0] == MS_DEVICE_GAMEPAD || plugged[0] == MS_DEVICE_PADDLE || plugged[0] == MS_DEVICE_SPORTS_PAD
@@ -2174,7 +2199,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqGEN";
 	info->library_version = "1.0";
-	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|zip|7z";
+	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|sf7|omv|zip|7z";
 	info->need_fullpath = true;
 	info->block_extract = true;
 }
@@ -2651,8 +2676,21 @@ static void tapeDeck(void) {
 
 // An SG-1000 or SC-3000 game: a cartridge, or a disk (.sf7) for the SC-3000 with the SF-7000 under it.
 static bool loadSg(void) {
-	systemKind = arqHasExtension(kindPath, "sc") ? SYSTEM_SC : SYSTEM_SG;
-	sgSetModel(systemKind == SYSTEM_SC ? SG_SC3000 : SG_SG1000);
+	bool const disk = arqHasExtension(kindPath, "sf7");
+	systemKind = arqHasExtension(kindPath, "sc") || disk ? SYSTEM_SC : SYSTEM_SG;
+	bool const multivision = arqHasExtension(kindPath, "omv") || optionIs(environment, "arq_gen_sg_console", "Othello Multivision");
+	sgSetModel(systemKind == SYSTEM_SC ? SG_SC3000 : multivision ? SG_OMV : SG_SG1000);
+	sgSetSf7000(NULL, 0);
+	if (disk) {
+		size_t size = 0;
+		u8* ipl = systemFile("sf7000.rom", &size);
+		if (!ipl) {
+			loadError("The SF-7000 needs its IPL ROM as sf7000.rom in the system folder.");
+			return false;
+		}
+		sgSetSf7000(ipl, size);
+		free(ipl);
+	}
 	sg.psgSample = psgMono;
 	sgSetTape(NULL, 0, false);
 	deckDone = -1;
@@ -2766,7 +2804,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
 	if (archiveIs(gamePath)) {
 		// (a .bin last: a disc's tracks are .bin files beside its cue sheet)
-		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", NULL};
+		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", "sf7", "omv", NULL};
 		// (and a cartridge dumped chip by chip, as MAME's software lists have the Pico's)
 		static const char* const binary[] = {"bin", "ic1", "u1", "ic2", "rom", NULL};
 		char name[1024];
@@ -2805,7 +2843,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	bool ok;
 	if (arqHasExtension(kindPath, "sms") || arqHasExtension(kindPath, "gg")) {
 		ok = loadMs();
-	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc")) {
+	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc") || arqHasExtension(kindPath, "sf7") || arqHasExtension(kindPath, "omv")) {
 		ok = loadSg();
 	} else {
 		ok = loadMd();
@@ -3115,13 +3153,16 @@ void* retro_get_memory_data(unsigned id) {
 		if (systemKind == SYSTEM_MD || systemKind == SYSTEM_32X) {
 			return mdSaveMemory(&size);
 		}
+		if (systemKind == SYSTEM_SC) {
+			return sgDisk(&size);  // (the SF-7000's disk, as the computer has written it)
+		}
 	}
 	if (id == RETRO_MEMORY_SYSTEM_RAM) {
 		if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 			return ms.ram;
 		}
 		if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
-			return sg.ram;
+			return sf7000On ? sf7000.ram : sg.ram;
 		}
 		if (systemKind) {
 			return md.cpu.ram;
@@ -3139,6 +3180,8 @@ size_t retro_get_memory_size(unsigned id) {
 			mdBackupRam(&size);
 		} else if (systemKind == SYSTEM_MD || systemKind == SYSTEM_32X) {
 			mdSaveMemory(&size);
+		} else if (systemKind == SYSTEM_SC) {
+			sgDisk(&size);
 		}
 		return size;
 	}
@@ -3147,7 +3190,7 @@ size_t retro_get_memory_size(unsigned id) {
 			return sizeof(ms.ram);
 		}
 		if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
-			return sg.model == SG_SC3000 ? 2048 : 1024;
+			return sf7000On ? sizeof(sf7000.ram) : sg.model != SG_SG1000 ? 2048 : 1024;
 		}
 		if (systemKind) {
 			return sizeof(md.cpu.ram);

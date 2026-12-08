@@ -14,7 +14,9 @@
 // clock and are run when the Z80's passes theirs.
 
 enum { SG_NTSC, SG_PAL };
-enum { SG_SG1000, SG_SC3000 };  // the console, or the computer with its keyboard
+// The console, the computer with its keyboard, or Tsukuda Original's Othello Multivision (an SG-1000 with
+// its stick and a keypad on it, 2 KiB of RAM, and a built-in game where no cartridge is in).
+enum { SG_SG1000, SG_SC3000, SG_OMV };
 enum { SG_UP = 1 << 0, SG_DOWN = 1 << 1, SG_LEFT = 1 << 2, SG_RIGHT = 1 << 3, SG_1 = 1 << 4, SG_2 = 1 << 5 };
 enum { SG_SCREEN_WIDTH = 284, SG_SCREEN_HEIGHT = 243 };
 enum { SG_BOARD_LINEAR, SG_BOARD_TAIWAN_A, SG_BOARD_TAIWAN_B };
@@ -160,6 +162,53 @@ void sgPower(void);
 // Runs to the end of the instruction the frame ended in: sg.picture is it.
 void sgRunFrame(void);
 u32 sgColor(u32 index);  // 0x00rrggbb
+
+// The Othello Multivision's keypad (SG_KEY_* bits), set by the frontend: 1 to 8, 9 (#), 0 (*), and A to H.
+enum {
+	SG_KEY_1 = 1 << 0, SG_KEY_2 = 1 << 1, SG_KEY_3 = 1 << 2, SG_KEY_4 = 1 << 3, SG_KEY_5 = 1 << 4, SG_KEY_6 = 1 << 5,
+	SG_KEY_7 = 1 << 6, SG_KEY_8 = 1 << 7, SG_KEY_9 = 1 << 8, SG_KEY_0 = 1 << 9, SG_KEY_A = 1 << 10, SG_KEY_B = 1 << 11,
+	SG_KEY_C = 1 << 12, SG_KEY_D = 1 << 13, SG_KEY_E = 1 << 14, SG_KEY_F = 1 << 15, SG_KEY_G = 1 << 16, SG_KEY_H = 1 << 17,
+};
+extern u32 sgKeypad;
+
+// sf7000.c: the SF-7000 disk unit under the SC-3000 (not in ares).
+struct Sf7000Fdc {
+	u8 phase;
+	u8 command[9], commandAt;
+	u8 result[7], resultLength, resultAt;
+	u8 cylinder;              // where the head is
+	u8 c, h, r, n, eot;       // the sector the command is at, and the track's last it may go to
+	u32 at, left;             // where in the disk the next byte is, and how many are left of the sector
+	u8 format[4];             // the sector ID being given while a track is formatted
+	bool seekPending;
+	u8 seekStatus;
+	bool ending;              // the last sector moved, waiting for the terminal count until endAt (cycles)
+	u64 endAt;
+};
+struct Sf7000 {
+	u8 ram[65536];
+	u8 portA, portB, portC, ppiControl, ppiOutputs;  // the 8255's (ppiOutputs: a mode has been set)
+	u64 cycles;               // the Z80's, for where the disk is in its turn
+	struct Sf7000Fdc fdc;
+};
+extern struct Sf7000 sf7000;
+extern bool sf7000On;
+// The SF-7000's IPL ROM, for SC-3000 games loaded from now on: their data is then the disk in its drive
+// (.sf7: 40 tracks of 16 sectors of 256 bytes, in order). NULL: none.
+void sgSetSf7000(const u8* rom, size_t size);
+// The disk in the SF-7000's drive and its size, as it is now (written to by the computer); NULL if none.
+u8* sgDisk(size_t* size);
+bool sf7000Wanted(void);
+void sf7000Insert(const u8* image, size_t size);
+void sf7000Unload(void);
+void sf7000Power(void);
+u8 sf7000Read(u16 address);
+void sf7000Write(u16 address, u8 data);
+u8 sf7000In(u16 address);
+void sf7000Out(u16 address, u8 data);
+size_t sf7000StateSize(void);
+void sf7000StateSave(u8* state);
+void sf7000StateLoad(const u8* state);
 
 // vdp.c
 void sgVdpRun(void);
