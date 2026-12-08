@@ -143,6 +143,16 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_gen_gg_extended", "Game Gear Wider Screen", NULL,
 		"The Game Gear's whole picture, 256 by 192, of which its screen shows the middle.",
 		NULL, "video", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_gg_link", "Gear-to-Gear Cable (applies on restart)", NULL,
+		"A second Game Gear on the cable to the first, playing the same game with the frontend's second pad: "
+		"two-player games on one device. (The Two Game Gears subsystem gives it a game of its own.) Its save is "
+		"kept in the save folder's arqGEN/Player 2.",
+		NULL, "link", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_gg_screens", "Linked Screens", NULL,
+		"The two Game Gears' screens side by side (one above the other when two wide ones don't fit), one above "
+		"the other, or one alone, which is then the one heard.",
+		NULL, "link", { { "Side by side", NULL }, { "Top and bottom", NULL }, { "Player 1", "Player 1 only" }, { "Player 2", "Player 2 only" }, { NULL, NULL } },
+		"Side by side" },
 	{ "arq_gen_interlace", "Interlace Mode 2", NULL,
 		"The Mega Drive's double-resolution interlaced mode: both fields woven together, or the one drawn last.",
 		NULL, "video", { { "Double field", NULL }, { "Single field", NULL }, { NULL, NULL } }, "Double field" },
@@ -250,6 +260,7 @@ static struct retro_core_option_v2_category categories[] = {
 	{ "audio_channels", "Audio: Channels", "Each sound chip channel's volume." },
 	{ "input", "Input", "The pads and the paddle." },
 	{ "input_guns", "Input: Light Guns and Mice", "The mouse, and where the light guns' shots land." },
+	{ "link", "Link Cable", "Two Game Gears on the Gear-to-Gear cable." },
 	{ "media", "Media and Saves", "Cartridges plugged in on top, and the Mega CD's save memory." },
 	{ "advanced", "Advanced", "Logging the music." },
 	{ NULL, NULL, NULL },
@@ -279,6 +290,7 @@ static int cpuQuarters = 4;  // the CPU Clock option, in quarters of the console
 static int gunOffsetX, gunOffsetY;
 static int frameskip;  // 0 off, -1 Auto, else frames skipped of each one more
 static int eyeShown;  // the 3-D glasses' eye whose frames are shown (bit 0 of the shutters), or -1: both
+static int linkScreens;  // on the Gear-to-Gear cable: 0 side by side, 1 one above the other, 2 player 1's alone, 3 player 2's
 
 static int percent(const char* key) {
 	return optionChoice(environment, key, percents, sizeof(percents) / sizeof(percents[0]), 100);
@@ -298,6 +310,8 @@ static void readOptions(void) {
 	mdSparseDots = bordersMode < 2;
 	leftBar = optionIs(environment, "arq_gen_left_bar", "Left") ? 1 : optionIs(environment, "arq_gen_left_bar", "Both sides") ? 2 : 0;
 	ggExtended = optionIs(environment, "arq_gen_gg_extended", "On");
+	linkScreens = optionIs(environment, "arq_gen_gg_screens", "Top and bottom") ? 1 : optionIs(environment, "arq_gen_gg_screens", "Player 1") ? 2
+	              : optionIs(environment, "arq_gen_gg_screens", "Player 2") ? 3 : 0;
 	singleField = optionIs(environment, "arq_gen_interlace", "Single field");
 	aspect = optionIs(environment, "arq_gen_aspect", "4:3") ? 1 : optionIs(environment, "arq_gen_aspect", "1:1") ? 2 : 0;
 	lcdGhosting = optionIs(environment, "arq_gen_lcd_ghosting", "On");
@@ -425,8 +439,7 @@ static bool frameskipNow(void) {
 	return skip;
 }
 
-static void streamAdd(int which, double left, double right) {
-	struct Stream* s = &streams[which];
+static void streamPut(struct Stream* s, double left, double right) {
 	if (s->count == s->capacity) {
 		size_t capacity = s->capacity ? s->capacity * 2 : 8192;
 		float* grown = realloc(s->samples, capacity * 2 * sizeof(float));
@@ -438,6 +451,17 @@ static void streamAdd(int which, double left, double right) {
 	s->samples[s->count * 2] = (float) left;
 	s->samples[s->count * 2 + 1] = (float) right;
 	s->count++;
+}
+
+static void streamAdd(int which, double left, double right) {
+	streamPut(&streams[which], left, right);
+}
+
+// Player 2's Game Gear's sound on the cable, mixed with player 1's (not in a state: it starts from silence).
+static struct Stream linkStream;
+
+static void psgStereoTwo(double left, double right) {
+	streamPut(&linkStream, left, right);
 }
 
 static void psgMono(double sample) {
@@ -582,13 +606,20 @@ static void soundFrame(void) {
 	active[STREAM_PCM] |= systemKind == SYSTEM_MD && mdPico;  // (the Pico's speech)
 	active[STREAM_PWM] = systemKind == SYSTEM_32X || (systemKind == SYSTEM_MCD && md.mega32X);
 	active[STREAM_MDPLUS] = systemKind == SYSTEM_MD && md.megasd.disc;
-	const double volumes[STREAMS] = {psgVolume, fmVolume, cdVolume, cdVolume, pwmVolume, cdVolume, fmVolume};
+	// on the cable, the two Game Gears each at half, or the one shown alone
+	double const psgShare = msLinked && linkScreens < 2 ? 0.5 : 1;
+	active[STREAM_PSG] = active[STREAM_PSG] && !(msLinked && linkScreens == 3);
+	const double volumes[STREAMS] = {psgVolume * psgShare, fmVolume, cdVolume, cdVolume, pwmVolume, cdVolume, fmVolume};
 	for (int n = 0; n < STREAMS; ++n) {
 		if (active[n]) {
 			streamMix(&streams[n], mix, out, volumes[n]);
 		}
 		streams[n].count = 0;
 	}
+	if (msLinked && linkScreens != 2) {
+		streamMix(&linkStream, mix, out, psgVolume * psgShare);
+	}
+	linkStream.count = 0;
 	shapeSound(mix, out);
 	for (size_t n = 0; n < out * 2; ++n) {
 		float v = mix[n] * 32768.0f;
@@ -980,6 +1011,51 @@ static struct Shown drawPicture(void) {
 	shown.width = width, shown.height = height;
 	shownWidth = width, shownHeight = height;
 	shown.aspect = (double) width / (double) height * pixelAspect;
+	return shown;
+}
+
+// The two Game Gears' screens on the cable: side by side (one above the other when two wide ones don't
+// fit), one above the other, or one alone. Where one is smaller the other's side is black.
+static u16 linkPicture[OUTPUT_WIDTH * OUTPUT_HEIGHT];
+
+static struct Shown drawLinked(void) {
+	if (linkScreens >= 2) {
+		msNow = &msConsoles[linkScreens - 2];
+		struct Shown shown = drawPicture();
+		msNow = &msConsoles[0];
+		return shown;
+	}
+	msNow = &msConsoles[1];
+	struct Shown two = drawPicture();
+	for (u32 r = 0; r < two.height; ++r) {
+		memcpy(linkPicture + (size_t) r * OUTPUT_WIDTH, output + (size_t) r * OUTPUT_WIDTH, two.width * sizeof(u16));
+	}
+	msNow = &msConsoles[0];
+	struct Shown shown = drawPicture();
+	bool const side = linkScreens == 0 && shown.width + two.width <= OUTPUT_WIDTH;
+	if (!side && shown.height + two.height > OUTPUT_HEIGHT) {
+		return shown;
+	}
+	u32 const x = side ? shown.width : 0, y = side ? 0 : shown.height;
+	u32 const width = side ? shown.width + two.width : shown.width > two.width ? shown.width : two.width;
+	u32 const height = side ? (shown.height > two.height ? shown.height : two.height) : shown.height + two.height;
+	for (u32 r = 0; r < height; ++r) {
+		u16* row = output + (size_t) r * OUTPUT_WIDTH;
+		bool const oneRow = r < shown.height, twoRow = r >= y && r - y < two.height;
+		u32 const oneEnd = oneRow ? shown.width : 0;
+		if (twoRow) {
+			memcpy(row + x, linkPicture + (size_t) (r - y) * OUTPUT_WIDTH, two.width * sizeof(u16));
+		}
+		u32 const twoStart = twoRow ? x : width, twoEnd = twoRow ? x + two.width : width;
+		for (u32 c = oneEnd; c < width; ++c) {
+			if (c < twoStart || c >= twoEnd) {
+				row[c] = 0;
+			}
+		}
+	}
+	double const pixel = shown.aspect / ((double) shown.width / shown.height);
+	shown.width = width, shown.height = height;
+	shown.aspect = (double) width / height * pixel;
 	return shown;
 }
 
@@ -1473,6 +1549,11 @@ static void readPads(void) {
 		ms.console = (u8) ((pause ? MS_PAUSE : 0) | (held(0, RETRO_DEVICE_ID_JOYPAD_SELECT) ? MS_RESET : 0));
 	} else if (systemKind == SYSTEM_GG) {
 		ms.console = held(0, RETRO_DEVICE_ID_JOYPAD_START) ? MS_START : 0;  // the console's, as the core reads it
+		if (msLinked) {
+			// player 2's Game Gear, with the frontend's second pad
+			msConsoles[1].pad[0] = msConsoles[0].pad[1];
+			msConsoles[1].console = held(1, RETRO_DEVICE_ID_JOYPAD_START) ? MS_START : 0;
+		}
 	}
 }
 
@@ -1522,6 +1603,7 @@ static const struct retro_input_descriptor msDescriptors[] = {
 	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Pause (Start on a Game Gear)" },
 	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "Pause (with a Mega Drive pad)" },
 	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Reset" },
+	{ 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start (player 2's Game Gear on the cable)" },
 	{ 0, 0, 0, 0, NULL },
 };
 
@@ -1959,6 +2041,9 @@ unsigned retro_api_version(void) {
 	return RETRO_API_VERSION;
 }
 
+// The subsystem: two Game Gears on the cable, each with its own game.
+enum { SUBSYSTEM_GG_LINK = 1 };
+
 void retro_set_environment(retro_environment_t cb) {
 	environment = cb;
 	struct retro_log_callback log;
@@ -1978,6 +2063,15 @@ void retro_set_environment(retro_environment_t cb) {
 	// RetroArch 1.22.2 extracts archives despite block_extract unless asked for their path
 	static const struct retro_system_content_info_override archives[] = {{"zip|7z", true, false}, {NULL, false, false}};
 	cb(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void*) archives);
+	static const struct retro_subsystem_rom_info linkGames[] = {
+		{ "Player 1's Game", "gg|zip|7z", true, true, true, NULL, 0 },
+		{ "Player 2's Game", "gg|zip|7z", true, true, true, NULL, 0 },
+	};
+	static const struct retro_subsystem_info subsystems[] = {
+		{ "Two Game Gears (Gear-to-Gear Cable)", "gglink", linkGames, 2, SUBSYSTEM_GG_LINK },
+		{ NULL, NULL, NULL, 0, 0 },
+	};
+	cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*) subsystems);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t cb) {
@@ -2230,6 +2324,113 @@ static bool loadMd(void) {
 	return true;
 }
 
+// Player 2's Game Gear on the cable: the subsystem's second game (linkGame), or player 1's. Its save is
+// the core's own, in the save folder's arqGEN/Player 2, written when it changes: now and then while
+// playing, and at the end.
+static char linkGame[4096];
+static char twoSavePath[4096];
+static u64 twoSaveHash;
+static unsigned twoSaveCheck;
+
+static u64 hashBytes(const u8* bytes, size_t size) {
+	u64 hash = 14695981039346656037ull;
+	for (size_t n = 0; n < size; ++n) {
+		hash = (hash ^ bytes[n]) * 1099511628211ull;
+	}
+	return hash;
+}
+
+static void twoSaveName(const char* gameFile) {
+	const char* folder = NULL;
+	twoSavePath[0] = 0;
+	if (!environment(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) || !folder) {
+		return;
+	}
+	const char* slash = strrchr(gameFile, '/');
+	const char* name = slash ? slash + 1 : gameFile;
+	const char* dot = strrchr(name, '.');
+	int length = dot ? (int) (dot - name) : (int) strlen(name);
+	length = length > 255 ? 255 : length;
+	snprintf(twoSavePath, sizeof(twoSavePath), "%.3000s/arqGEN/Player 2/%.*s.srm", folder, length, name);
+}
+
+// The folders of a file's path made where they aren't.
+static void makeFolders(const char* path) {
+	char folder[4096];
+	snprintf(folder, sizeof(folder), "%s", path);
+	for (char* at = folder + 1; *at; ++at) {
+		if (*at == '/') {
+			*at = 0;
+			mkdir(folder, 0755);
+			*at = '/';
+		}
+	}
+}
+
+static void twoSaveWrite(void) {
+	const struct Ms* two = &msConsoles[1];
+	if (!msLinked || !twoSavePath[0] || !two->cart.ram) {
+		return;
+	}
+	u64 const hash = hashBytes(two->cart.ram, two->cart.ramSize);
+	if (hash == twoSaveHash) {
+		return;
+	}
+	makeFolders(twoSavePath);
+	FILE* file = fopen(twoSavePath, "wb");
+	if (!file) {
+		return;
+	}
+	bool const written = fwrite(two->cart.ram, 1, two->cart.ramSize, file) == two->cart.ramSize;
+	if (fclose(file) == 0 && written) {
+		twoSaveHash = hash;
+	}
+}
+
+static bool startLink(int model, int region, const struct MsGame* firstGame) {
+	const u8* rom = game;
+	size_t size = gameSize;
+	u8* own = NULL;
+	struct MsGame identity = *firstGame;
+	if (linkGame[0]) {
+		if (archiveIs(linkGame)) {
+			static const char* const cartridges[] = {"gg", "sms", NULL};
+			char name[1024];
+			own = unpackFile(linkGame, cartridges, name, sizeof(name), &size);
+		} else {
+			own = arqReadFile(linkGame, &size);
+		}
+		if (!own) {
+			loadError("Can't read player 2's game.");
+			return false;
+		}
+		rom = own;
+		msIdentify(own, size, true, false, &identity);
+	}
+	twoSaveName(linkGame[0] ? linkGame : gamePath);
+	size_t saveSize = 0;
+	u8* save = twoSavePath[0] ? arqReadFile(twoSavePath, &saveSize) : NULL;
+	msNow = &msConsoles[1];
+	ms.psgSample = psgStereoTwo;
+	ms.opllSample = NULL;
+	bool const ok = msLoad(model, region, rom, size, &identity, save, saveSize);
+	if (!ok) {
+		msUnload();
+	}
+	msNow = &msConsoles[0];
+	free(save);
+	free(own);
+	if (!ok) {
+		loadError("Can't load player 2's game.");
+		return false;
+	}
+	twoSaveHash = msConsoles[1].cart.ram ? hashBytes(msConsoles[1].cart.ram, msConsoles[1].cart.ramSize) : 0;
+	twoSaveCheck = 0;
+	linkStream.count = 0;
+	msLinkStart();
+	return true;
+}
+
 static bool loadMs(void) {
 	bool gg = arqHasExtension(kindPath, "gg");
 	systemKind = gg ? SYSTEM_GG : SYSTEM_MS;
@@ -2265,7 +2466,14 @@ static bool loadMs(void) {
 	paddlePosition[0] = paddlePosition[1] = 0;
 	ms.psgSample = psgStereo;
 	ms.opllSample = opllMono;
-	return msLoad(model, region, game, gameSize, &identity, NULL, 0);
+	if (!msLoad(model, region, game, gameSize, &identity, NULL, 0)) {
+		return false;
+	}
+	// a second Game Gear on the cable: the subsystem's must start; the option's is left out if it can't
+	if (gg && (linkGame[0] || optionIs(environment, "arq_gen_gg_link", "On"))) {
+		return startLink(model, region, &identity) || !linkGame[0];
+	}
+	return true;
 }
 
 static bool loadSg(void) {
@@ -2451,8 +2659,15 @@ bool retro_load_game(const struct retro_game_info* info) {
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t count) {
-	(void) type, (void) info, (void) count;
-	return false;
+	if (type != SUBSYSTEM_GG_LINK || count != 2 || !info || !info[0].path || !info[1].path) {
+		return false;
+	}
+	snprintf(linkGame, sizeof(linkGame), "%s", info[1].path);
+	bool const ok = retro_load_game(&info[0]);
+	if (!ok) {
+		linkGame[0] = 0;
+	}
+	return ok;
 }
 
 void retro_unload_game(void) {
@@ -2471,6 +2686,9 @@ void retro_unload_game(void) {
 	archiveClose(archive);
 	archive = NULL;
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
+		twoSaveWrite();
+		msLinkStop();
+		linkGame[0] = 0;
 		msUnload();
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		sgUnload();
@@ -2517,7 +2735,14 @@ void retro_run(void) {
 	// a 3-D game's frame is for the eye its shutters were open for as it began
 	bool otherEye = systemKind == SYSTEM_MS && eyeShown >= 0 && (ms.glasses & 0x80) && (ms.glasses & 1) != eyeShown;
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
-		msRunFrame();
+		if (msLinked) {
+			msLinkRunFrame();
+			if (++twoSaveCheck % 600 == 0) {
+				twoSaveWrite();
+			}
+		} else {
+			msRunFrame();
+		}
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		sgRunFrame();
 	} else {
@@ -2537,7 +2762,7 @@ void retro_run(void) {
 		soundFrame();
 		return;
 	}
-	struct Shown shown = drawPicture();
+	struct Shown shown = msLinked ? drawLinked() : drawPicture();
 	// (the frame's sound mixed while the drawing thread makes the picture)
 	bool soundDone = pictureLater;
 	if (soundDone) {
@@ -2564,7 +2789,11 @@ void retro_run(void) {
 
 void retro_reset(void) {
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
-		msPower();
+		if (msLinked) {
+			msLinkPower();
+		} else {
+			msPower();
+		}
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		sgPower();
 	} else {

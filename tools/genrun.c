@@ -835,7 +835,7 @@ int main(int argc, char** argv) {
 			snprintf(regions + strlen(regions), sizeof(regions) - strlen(regions), "%s%s", regions[0] ? ", " : "", regionNames[n]);
 		}
 	}
-	printf("board=%s region=%s (of %s) ms=%s\n", boardNames[game.board], regionNames[region], regions, gg ? game.ms ? "true" : "false" : "");
+	printf("board=%s region=%s (of %s) ms=%s\n", boardNames[game.board], regionNames[region], regions, gg ? game.msMode ? "true" : "false" : "");
 
 	stereo = gg;
 	ms.psgSample = psgSample;

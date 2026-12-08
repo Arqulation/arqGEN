@@ -4,8 +4,9 @@ Each step ends with its part matching ares in `tools/gate.sh` or a test of its o
 
 1. **Master System and Game Gear.** Z80, VDP, PSG, FM unit, the cartridge boards, mia's table of
    games, the BIOS, the paddle, Sports Pad, Light Phaser, Mega Drive pads and mouse, save RAM and
-   save states; beyond ares, the Light Phaser seeing the screen, the Master Tap, the 3-D glasses and
-   the Graphic Board. Done; left: the Game Gear link cable, System E.
+   save states; beyond ares, the Light Phaser seeing the screen, the Master Tap, the 3-D glasses,
+   the Graphic Board and the Game Gear's Gear-to-Gear cable (two consoles in one core). Done; left:
+   System E.
 2. **Mega Drive.** 68000, the VDP (ares's accurate one first, as the reference for a faster one),
    YM2612, PSG, the Z80 side, cartridge boards and their save memory, controllers, the mouse, the
    TMSS, save states; beyond ares, the Team Player and 4-Way Play, the Menacer and Justifier, the

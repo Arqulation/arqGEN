@@ -15,7 +15,9 @@
 // The console: its Z80, memory, ports, controls and sound chips, and the order its parts run in
 // (ares/ms/system, cpu, psg, opll, controller).
 
-struct Ms ms;
+struct Ms msConsoles[2];
+struct Ms* msNow = &msConsoles[0];
+bool msLinked;
 
 static bool deviceGameGear(void) {
 	return ms.model == MS_GAME_GEAR;
@@ -23,6 +25,60 @@ static bool deviceGameGear(void) {
 
 static bool modeGameGear(void) {
 	return ms.model == MS_GAME_GEAR && !ms.gameGearMs;
+}
+
+// The Gear-to-Gear cable (not in ares). Its parallel lines cross: what one console writes on PC0-PC6
+// the other reads on PC2, PC3, PC0, PC1, PC5, PC4 and PC6. In serial mode PC4 sends and PC5 receives,
+// 8 bits with a start and a stop bit, at 4800, 2400, 1200 or 300 bits a second.
+
+static struct Ms* other(void) {
+	return msNow == &msConsoles[0] ? &msConsoles[1] : &msConsoles[0];
+}
+
+static u64 linkByteTime(u8 baudRate) {
+	static const u64 rates[4] = {4800, 2400, 1200, 300};
+	return THREAD_SECOND / rates[baudRate & 3] * 10;
+}
+
+// A line of the other console's port as this one reads it across the cable: high unless the other
+// drives it low (its serial transmitter keeps PC4 high between bytes).
+static unsigned linkLine(int n) {
+	static const u8 crossed[7] = {2, 3, 0, 1, 5, 4, 6};
+	const struct Ms* o = other();
+	int const from = crossed[n];
+	if (BIT(o->sio.dataDirection, from) || (from == 4 && BIT(o->sio.unknown, 1)) || o->model != MS_GAME_GEAR || o->gameGearMs) {
+		return 1;
+	}
+	return BIT(o->sio.parallelData, from);
+}
+
+// The bytes due by now come in: each to the receive register, when the receiver is on, with an NMI
+// if it's asked for.
+static NOINLINE void linkArrive(void) {
+	while (ms.link.coming && ms.link.due[0] <= ms.link.time) {
+		if (BIT(ms.sio.unknown, 2)) {
+			ms.sio.receiveData = ms.link.byte[0];
+			ms.sio.receiveFull = 1;
+			if (BIT(ms.sio.unknown, 0)) {
+				ms.state.nmiLine = 1;
+			}
+		}
+		--ms.link.coming;
+		memmove(ms.link.due, ms.link.due + 1, sizeof(ms.link.due[0]) * ms.link.coming);
+		memmove(ms.link.byte, ms.link.byte + 1, ms.link.coming);
+	}
+}
+
+// A byte written to send: on its way to the other console, there as its last bit is.
+static void linkSend(u8 data) {
+	u64 const start = ms.link.sentAt > ms.link.time ? ms.link.sentAt : ms.link.time;
+	ms.link.sentAt = start + linkByteTime(ms.sio.baudRate);
+	struct Ms* o = other();
+	if (o->link.coming < 4) {
+		o->link.due[o->link.coming] = ms.link.sentAt;
+		o->link.byte[o->link.coming] = data;
+		++o->link.coming;
+	}
 }
 
 // The sound chips, each a thread of ares's: a sample, then on by one of its clocks, until it is ahead
@@ -85,6 +141,12 @@ static void deviceRun(int n);
 // The CPU's clock moved on, and every other part caught up, in the order ares's scheduler has them.
 static inline void cpuStep(u32 clocks) {
 	ms.cpuThread.clock += ms.cpuThread.scalar * clocks;
+	if (msLinked) {
+		ms.link.time += ms.cpuThread.scalar * clocks;
+		if (ms.link.coming && ms.link.due[0] <= ms.link.time) {
+			linkArrive();
+		}
+	}
 	for (int n = 0; n < 2; ++n) {
 		if (deviceTimed(ms.device[n].type) && ms.deviceThread[n].clock < ms.cpuThread.clock) {
 			deviceRun(n);
@@ -418,9 +480,13 @@ static void cpuWrite(u16 address, u8 data) {
 	}
 }
 
-// A line of the Game Gear's parallel port: high as an input, else what was written.
+// A line of the Game Gear's parallel port: as an input high, or on the cable what the other console
+// drives it to; else what was written.
 static unsigned sioLine(int n) {
-	return BIT(ms.sio.dataDirection, n) ? 1 : BIT(ms.sio.parallelData, n);
+	if (BIT(ms.sio.dataDirection, n)) {
+		return msLinked && modeGameGear() ? linkLine(n) : 1;
+	}
+	return BIT(ms.sio.parallelData, n);
 }
 
 // Note (ares's): the Japanese Mark III and Master System supposedly decode a0-a7 fully for I/O.
@@ -440,7 +506,13 @@ static u8 cpuIn(u16 address) {
 		data = ms.sio.transmitData;
 	} else if (port == 0x04 && gg) {
 		data = ms.sio.receiveData;
+		if (msLinked) {
+			ms.sio.receiveFull = 0;  // taken: the next byte can come in
+		}
 	} else if (port == 0x05 && gg) {
+		if (msLinked) {
+			ms.sio.transmitFull = ms.link.sentAt > ms.link.time;
+		}
 		data = (u8) (ms.sio.transmitFull | ms.sio.receiveFull << 1 | ms.sio.framingError << 2 | ms.sio.unknown << 3 | ms.sio.baudRate << 6);
 	} else if (port == 0x06 && lcd) {
 		data = mdr();
@@ -507,10 +579,16 @@ static void cpuOut(u16 address, u8 data) {
 			break;
 		case 0x03:
 			ms.sio.transmitData = data;
+			if (msLinked && modeGameGear() && BIT(ms.sio.unknown, 1)) {
+				linkSend(data);
+			}
 			break;
 		case 0x05:
-			ms.sio.transmitFull = 0;
-			ms.sio.receiveFull = 0;
+			// (on the cable, a byte going out or come in stays)
+			if (!msLinked) {
+				ms.sio.transmitFull = 0;
+				ms.sio.receiveFull = 0;
+			}
 			ms.sio.framingError = 0;
 			ms.sio.unknown = BITS(data, 3, 5);
 			ms.sio.baudRate = BITS(data, 6, 7);
@@ -610,18 +688,93 @@ void msFrameEvent(void) {
 	}
 }
 
+static inline void instruction(void) {
+	if (ms.state.nmiLine) {
+		ms.state.nmiLine = 0;  // edge-sensitive
+		z80Nmi();
+	}
+	if (ms.state.irqLine) {
+		z80Irq(0xff);  // level-sensitive
+	}
+	z80Instruction();
+}
+
 void msRunFrame(void) {
 	ms.frame = false;
 	do {
-		if (ms.state.nmiLine) {
-			ms.state.nmiLine = 0;  // edge-sensitive
-			z80Nmi();
-		}
-		if (ms.state.irqLine) {
-			z80Irq(0xff);  // level-sensitive
-		}
-		z80Instruction();
+		instruction();
 	} while (!ms.frame);
+}
+
+// The console running now, until its time on the cable reaches until (or player 1's frame ends).
+static void runUntil(u64 until, bool toFrame) {
+	while (ms.link.time < until && !(toFrame && ms.frame)) {
+		instruction();
+	}
+}
+
+// The consoles take turns a bit's time at 4800 bits a second, a tenth of the least a byte takes to
+// cross: neither is ever as far ahead of the other as a byte it sends, which lands on time.
+void msLinkRunFrame(void) {
+	struct Ms* const one = &msConsoles[0];
+	struct Ms* const two = &msConsoles[1];
+	u64 const slice = THREAD_SECOND / 4800;
+	// (player 2's sound chips' writes aren't logged)
+	void (*logging)(int, u8, u8) = soundWrite;
+	one->frame = false;
+	while (!one->frame) {
+		msNow = one;
+		runUntil(one->link.time + slice, true);
+		msNow = two;
+		soundWrite = NULL;
+		runUntil(one->link.time, false);
+		soundWrite = logging;
+	}
+	msNow = one;
+	// Each frame's times from its start, so they never run out.
+	u64 const base = one->link.time < two->link.time ? one->link.time : two->link.time;
+	for (int n = 0; n < 2; ++n) {
+		struct Ms* c = &msConsoles[n];
+		c->link.time -= base;
+		c->link.sentAt = c->link.sentAt > base ? c->link.sentAt - base : 0;
+		for (int k = 0; k < c->link.coming; ++k) {
+			c->link.due[k] = c->link.due[k] > base ? c->link.due[k] - base : 0;
+		}
+	}
+}
+
+// Player 2's console run half a frame on, its time then the same as player 1's.
+static void linkOffset(void) {
+	msNow = &msConsoles[1];
+	memset(&ms.link, 0, sizeof(ms.link));
+	double const frame = 228.0 * (ms.region == MS_PAL ? 313 : 262) / ms.colorburst;
+	runUntil((u64) ((double) THREAD_SECOND * (frame / 2)), false);
+	memset(&ms.link, 0, sizeof(ms.link));
+	msNow = &msConsoles[0];
+	memset(&ms.link, 0, sizeof(ms.link));
+}
+
+void msLinkStart(void) {
+	msLinked = true;
+	linkOffset();
+}
+
+void msLinkStop(void) {
+	if (msLinked) {
+		msLinked = false;
+		msNow = &msConsoles[1];
+		msUnload();
+		msNow = &msConsoles[0];
+	}
+	memset(&ms.link, 0, sizeof(ms.link));
+}
+
+void msLinkPower(void) {
+	msNow = &msConsoles[1];
+	msPower();
+	msNow = &msConsoles[0];
+	msPower();
+	linkOffset();
 }
 
 int msScreenHeight(void) {
@@ -704,7 +857,7 @@ struct KnownGame {
 	u8 hash[32];
 	u8 regions, board;
 	i32 ram;
-	u8 paddle, sportsPad, ms;
+	u8 paddle, sportsPad, msMode;
 };
 #include "games.inc"
 
@@ -735,7 +888,7 @@ void msIdentify(const u8* rom, size_t size, bool gameGear, bool smsExtension, st
 	size_t const count = gameGear ? sizeof(gameGearGames) / sizeof(*gameGearGames) : sizeof(masterSystemGames) / sizeof(*masterSystemGames);
 	if (gameGear) {
 		game->regions = 1 << MS_NTSC_J | 1 << MS_NTSC_U;
-		game->ms = smsExtension;
+		game->msMode = smsExtension;
 	} else {
 		// Games without "TMR SEGA" and a correct region code only run on Japanese systems.
 		game->regions = validHeader(rom, size) ? 1 << MS_NTSC_J | 1 << MS_NTSC_U | 1 << MS_PAL : 1 << MS_NTSC_J;
@@ -753,7 +906,7 @@ void msIdentify(const u8* rom, size_t size, bool gameGear, bool smsExtension, st
 		game->ram = known->ram >= 0 ? (u32) known->ram : game->ram;
 		game->paddle |= known->paddle;
 		game->sportsPad |= known->sportsPad;
-		game->ms |= known->ms;
+		game->msMode |= known->msMode;
 	}
 }
 
@@ -783,14 +936,14 @@ static u32 drawnRows(u32 first, u32 last) {
 	return first <= last ? last - first + 1 : 0;
 }
 
-size_t msStateSize(void) {
+static size_t stateSize(void) {
 	return sizeof(struct StateHeader) + sizeof(ms) - sizeof(ms.screens) + (ms.cart.ram ? ms.cart.ramSize : 0) +
 	       (size_t) drawnRows(ms.drawnFirst, ms.drawnLast) * MS_SCREEN_WIDTH * sizeof(u32);
 }
 
-void msStateSave(u8* state) {
+static void stateSave(u8* state) {
 	u32 rows = drawnRows(ms.drawnFirst, ms.drawnLast);
-	struct StateHeader h = {"armGEN", (u32) msStateSize(), ms.cart.ram ? ms.cart.ramSize : 0, rows,
+	struct StateHeader h = {"armGEN", (u32) stateSize(), ms.cart.ram ? ms.cart.ramSize : 0, rows,
 	                        ms.vdp.dac.output ? (u32) (ms.vdp.dac.output - ms.canvas) : ~0u};
 	size_t before = offsetof(struct Ms, screens), after = before + sizeof(ms.screens);
 	u8* at = state;
@@ -805,7 +958,7 @@ void msStateSave(u8* state) {
 	memcpy(at, ms.canvas + (size_t) ms.drawnFirst * MS_SCREEN_WIDTH, (size_t) rows * MS_SCREEN_WIDTH * sizeof(u32));
 }
 
-bool msStateLoad(const u8* state, size_t size) {
+static bool stateLoad(const u8* state, size_t size) {
 	struct StateHeader h;
 	if (size < sizeof(h)) {
 		return false;
@@ -843,6 +996,45 @@ bool msStateLoad(const u8* state, size_t size) {
 		memcpy(ms.canvas + (size_t) ms.drawnFirst * MS_SCREEN_WIDTH, at, (size_t) h.rows * MS_SCREEN_WIDTH * sizeof(u32));
 	}
 	return true;
+}
+
+// On the cable, player 1's console's state and then player 2's.
+size_t msStateSize(void) {
+	size_t size = stateSize();
+	if (msLinked) {
+		msNow = &msConsoles[1];
+		size += stateSize();
+		msNow = &msConsoles[0];
+	}
+	return size;
+}
+
+void msStateSave(u8* state) {
+	size_t const first = stateSize();
+	stateSave(state);
+	if (msLinked) {
+		msNow = &msConsoles[1];
+		stateSave(state + first);
+		msNow = &msConsoles[0];
+	}
+}
+
+bool msStateLoad(const u8* state, size_t size) {
+	if (!msLinked) {
+		return stateLoad(state, size);
+	}
+	struct StateHeader h;
+	if (size < sizeof(h)) {
+		return false;
+	}
+	memcpy(&h, state, sizeof(h));
+	if (h.size >= size || !stateLoad(state, h.size)) {
+		return false;
+	}
+	msNow = &msConsoles[1];
+	bool const ok = stateLoad(state + h.size, size - h.size);
+	msNow = &msConsoles[0];
+	return ok;
 }
 
 static int deviceTypes[2] = {MS_DEVICE_GAMEPAD, MS_DEVICE_GAMEPAD};
@@ -884,8 +1076,11 @@ static void deviceThreads(void) {
 }
 
 void msSetCpuClock(int quarters) {
-	ms.cpuClock = (u8) (quarters < 1 ? 1 : quarters > 16 ? 16 : quarters);
-	threadCpuClock(&ms.cpuThread, ms.colorburst, ms.cpuClock);
+	for (int n = 0; n < (msLinked ? 2 : 1); ++n) {
+		struct Ms* c = &msConsoles[n];
+		c->cpuClock = (u8) (quarters < 1 ? 1 : quarters > 16 ? 16 : quarters);
+		threadCpuClock(&c->cpuThread, c->colorburst, c->cpuClock);
+	}
 }
 
 void msPlug(int port, int device) {
@@ -930,7 +1125,7 @@ bool msLoad(int model, int region, const u8* rom, size_t size, const struct MsGa
 	ms.model = (u8) model;
 	ms.region = (u8) region;
 	ms.colorburst = region == MS_PAL ? (283.75 * 15625.0 + 25.0) * 4.0 / 5.0 : 315.0 / 88.0 * 1000000.0;
-	ms.gameGearMs = model == MS_GAME_GEAR && game->ms;
+	ms.gameGearMs = model == MS_GAME_GEAR && game->msMode;
 	// The FM unit is in Japanese consoles (the Mark III's goes in its expansion port).
 	ms.hasOpll = model != MS_GAME_GEAR && region == MS_NTSC_J;
 	ms.vdp.revision = (model == MS_MARK_III || model == MS_MASTER_SYSTEM_I) && region == MS_NTSC_J ? 1 : 2;

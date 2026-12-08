@@ -136,10 +136,20 @@ struct Ms {
 	struct {
 		u8 ioEnable, biosEnable, ramEnable, cardEnable, cartridgeEnable, expansionEnable, mdr, pullup, pulldown;
 	} bus;
-	// The Game Gear's serial port.
+	// The Game Gear's serial port. unknown is port $05's bits 3-5: an NMI as a byte comes in, and
+	// the serial transmitter and receiver on PC4 and PC5 in place of the parallel lines.
 	struct {
 		u8 parallelData, dataDirection, nmiEnable, transmitData, receiveData, transmitFull, receiveFull, framingError, unknown, baudRate;
 	} sio;
+	// On the Gear-to-Gear cable (not in ares): the time this console has run since the frame began
+	// (THREAD_SECOND a second, the same for both), when the byte it sends has gone out, and the bytes
+	// on their way to it, each due as its last bit arrives.
+	struct {
+		u64 time, sentAt;
+		u64 due[4];
+		u8 byte[4];
+		u8 coming;
+	} link;
 	struct {
 		u8* rom;
 		u32 mask;
@@ -203,14 +213,30 @@ struct Ms {
 	void (*opllSample)(double sample);
 };
 
-extern struct Ms ms;
+// The consoles: player 1's, and player 2's Game Gear on the Gear-to-Gear cable (not in ares). ms is the
+// one running now, which is player 1's but while player 2's runs; everything here works on it.
+extern struct Ms msConsoles[2];
+extern struct Ms* msNow;
+#define ms (*msNow)
+
+// Whether the two Game Gears are on the cable: msLinkStart, once both games are loaded (msNow set to
+// each in turn for msLoad), puts player 2's half a frame on from player 1's, as the two consoles would
+// never be in step, and joins them; msLinkStop takes player 2's away and unloads it.
+extern bool msLinked;
+void msLinkStart(void);
+void msLinkStop(void);
+// Both consoles restarted, player 2's half a frame on again.
+void msLinkPower(void);
+// Player 1's frame, with player 2's console running alongside it: player 2's picture is its last
+// finished, as it is half a frame on.
+void msLinkRunFrame(void);
 
 // What mia knows of a game by its SHA-256: the regions it runs on (bits 1 << MS_NTSC_J ...), its
 // board, save RAM and controllers.
 struct MsGame {
 	u8 regions, board;
 	u32 ram;
-	bool paddle, sportsPad, ms;
+	bool paddle, sportsPad, msMode;  // msMode: run on a Game Gear in its Master System mode
 	bool graphicBoard;  // Sega's drawing software, for the Graphic Board
 };
 void msIdentify(const u8* rom, size_t size, bool gameGear, bool smsExtension, struct MsGame* game);
@@ -229,7 +255,7 @@ void msPlug(int port, int device);
 // The Z80 at quarters (1 to 16) of its clock from now on, for the game running (see cpuClock).
 void msSetCpuClock(int quarters);
 // A save state of the game running now, taken between frames, and loaded into the same game with the same
-// devices in this build (false if it isn't one).
+// devices in this build (false if it isn't one). On the cable, both consoles'.
 size_t msStateSize(void);
 void msStateSave(u8* state);
 bool msStateLoad(const u8* state, size_t size);
