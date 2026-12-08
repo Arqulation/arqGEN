@@ -1363,10 +1363,18 @@ static void makePages(void) {
 static void jit68Lost(void);
 static void jit68BankSwitched(void);
 
+// Exact: whether that was done with nothing made since (Exact makes no pages and compiles nothing, and a
+// change of mode comes here): a Mega CD's 68000 writes its program RAM all the time.
+static bool pagesGone;
+
 void mdPagesLost(void) {
-	memset(readPages, 0, sizeof(readPages));
 	pagesMade = false;
+	if (pagesGone && arq_genMode == MODE_EXACT) {
+		return;
+	}
+	memset(readPages, 0, sizeof(readPages));
 	jit68Lost();
+	pagesGone = arq_genMode == MODE_EXACT;
 }
 
 // The 32X's ROM bank switched: only its pages made again, and only the code from them gone.
