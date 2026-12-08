@@ -788,6 +788,28 @@ static u8 xe1apRead(struct MdPort* port, unsigned n) {
 	return data;
 }
 
+// Sega's Activator: while the game drives D0 (and TH) it talks in packets, else it is a three-button pad.
+// TH and D0 low start one, answered by its ID (4); each change of D0 after that gives the next nibble on
+// D2-D5 (the low beams 0-3, 4-7, then the high beams 0-3, 4-7), D1 following D0 as it is ready. TH high
+// ends it. (A game may write the heights the beams look at back to it in a packet: those go unheard.)
+static u8 activatorRead(struct MdPort* port, unsigned n) {
+	u8 out = port->dataLatch & port->control;
+	bool th = BIT(out, 6), d0 = BIT(out, 0);
+	if (th) {
+		port->th = 1;
+		return 0;
+	}
+	if (port->th) {
+		port->th = 0, port->index = 0, port->tr = d0;
+	} else if (d0 != port->tr) {
+		port->tr = d0;
+		port->index += port->index < 4;
+	}
+	u32 beams = md.pads[n] >> MD_ACTIVATOR_LOW;
+	u8 nibble = port->index ? (u8) (beams >> 4 * (port->index - 1) & 15) : 1;
+	return (u8) (nibble << 2 | d0 << 1);
+}
+
 static void portUpdate(unsigned n) {
 	struct MdPort* port = &md.ports[n];
 	u8 inputData = 0x7f, inputMask = 0x7f;
@@ -806,6 +828,9 @@ static void portUpdate(unsigned n) {
 	} else if (port->device == MD_PAD_XE1AP) {
 		inputData = port->status[0];
 		inputMask = 0x3f;
+	} else if (port->device == MD_PAD_ACTIVATOR && (port->control & 1)) {
+		inputData = activatorRead(port, n);
+		inputMask = 0x3e;
 	} else if (port->device == MD_PAD_JUSTIFIER) {
 		// with TH high, the 0x30 that says it is there; else the chosen gun's trigger and start, low when held
 		u32 held = md.pads[n + 4 * md.justifierGun];
@@ -848,7 +873,7 @@ static void portUpdate(unsigned n) {
 }
 
 static u8 portReadData(unsigned n) {
-	if (md.ports[n].device == MD_PAD_CONTROL || md.ports[n].device == MD_PAD_FIGHTING) {
+	if (md.ports[n].device == MD_PAD_CONTROL || md.ports[n].device == MD_PAD_FIGHTING || (md.ports[n].device == MD_PAD_ACTIVATOR && !(md.ports[n].control & 1))) {
 		padPoll(&md.ports[n], md.pads[n]);
 	} else if (md.ports[n].device == MD_PAD_4WAY_PLAY && !n) {
 		padPoll(&md.taps[md.wayLatch & 3], md.pads[md.wayLatch & 3]);

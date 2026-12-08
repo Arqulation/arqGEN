@@ -198,6 +198,26 @@ static u8 deviceRead(int n) {
 	case MS_DEVICE_MOUSE:
 		data = ms.device[n].th ? ms.device[n].status[0] : ms.device[n].status[ms.device[n].index];
 		return (u8) (data | ms.device[n].tl << 4 | ms.device[n].tr << 5 | 1 << 6);
+	case MS_DEVICE_GRAPHIC_BOARD: {
+		// TL low: ready. While TR is high, 0 (how the software knows the board is there); after TR falls, the
+		// buttons (low when pressed: 1, 2 and the pen); then each edge of TH gives the next nibble, high first,
+		// of three bytes: the pen's state (from $fd up while it is over the board, which the software takes as
+		// there; less, not), its X and its Y.
+		u8 index = ms.device[n].index;
+		if (index == 0) {
+			data = 0;
+		} else if (index == 1) {
+			data = (u8) (~((held & MS_1 ? 1 : 0) | (held & MS_2 ? 2 : 0) | (held & MS_PEN ? 4 : 0)) & 15);
+		} else {
+			bool on = ms.gunOn[n];
+			// (the software puts the pen 2 dots right of X's reading and 36 lines above Y's)
+			i32 x = ms.gunX[n] - 2, y = ms.gunY[n] + 36;
+			x = x < 0 ? 0 : x > 255 ? 255 : x, y = y < 0 ? 0 : y > 255 ? 255 : y;
+			u8 value = index <= 3 ? (on ? 0xfe : 0) : index <= 5 ? (u8) x : index <= 7 ? (u8) y : 0xff;
+			data = index & 1 ? value & 15 : value >> 4;
+		}
+		return (u8) (data | 0 << 4 | 1 << 5 | ms.device[n].th << 6);
+	}
 	}
 	return 0x7f;
 }
@@ -223,6 +243,18 @@ static void deviceWrite(int n, u8 data) {
 		return;
 	case MS_DEVICE_MD_CONTROL_PAD:
 		ms.device[n].th = BIT(data, 3);
+		return;
+	case MS_DEVICE_GRAPHIC_BOARD:
+		// TR high starts it over; while it is low each edge of TH moves on a nibble
+		// (a line set as an input is pulled high)
+		if (BIT(data, 0) || BIT(data, 2)) {
+			ms.device[n].index = 0;
+		} else if (!ms.device[n].index) {
+			ms.device[n].index = 1;
+		} else if (ms.device[n].th != (BIT(data, 1) | BIT(data, 3)) && ms.device[n].index < 8) {
+			ms.device[n].index++;
+		}
+		ms.device[n].th = BIT(data, 1) | BIT(data, 3);
 		return;
 	case MS_DEVICE_MD_FIGHTING_PAD:
 		if (!ms.device[n].select && BIT(data, 3) && ++ms.device[n].counter == 5) {
@@ -708,6 +740,9 @@ void msIdentify(const u8* rom, size_t size, bool gameGear, bool smsExtension, st
 		// Games without "TMR SEGA" and a correct region code only run on Japanese systems.
 		game->regions = validHeader(rom, size) ? 1 << MS_NTSC_J | 1 << MS_NTSC_U | 1 << MS_PAL : 1 << MS_NTSC_J;
 	}
+	static const u8 graphicBoard[32] = {0x20, 0x8f, 0x39, 0xae, 0x99, 0xb6, 0x91, 0xe8, 0x77, 0x77, 0x66, 0x1e, 0xba, 0xfa, 0x85, 0x32,
+	                                    0x93, 0x94, 0x16, 0xda, 0x7b, 0x88, 0x93, 0xfd, 0x3e, 0x66, 0x38, 0xf3, 0x89, 0xb0, 0x72, 0x79};
+	game->graphicBoard = !gameGear && !memcmp(digest, graphicBoard, 32);
 	for (size_t n = 0; n < count; ++n) {
 		const struct KnownGame* known = &table[n];
 		if (memcmp(known->hash, digest, 32)) {

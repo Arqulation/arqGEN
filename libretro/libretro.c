@@ -1048,6 +1048,7 @@ enum {
 	DEVICE_TEAM_PLAYER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 5),
 	DEVICE_4WAY_PLAY = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 6),
 	DEVICE_MASTER_TAP = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 7),
+	DEVICE_ACTIVATOR = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 8),
 	DEVICE_MOUSE = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_MOUSE, 0),
 	DEVICE_PADDLE = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 0),
 	DEVICE_SPORTS_PAD = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1),
@@ -1055,11 +1056,12 @@ enum {
 	DEVICE_PHASER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 0),
 	DEVICE_MENACER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 1),
 	DEVICE_JUSTIFIER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 2),
+	DEVICE_GRAPHIC_BOARD = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_POINTER, 0),
 };
 
 static unsigned portDevice[2] = {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD};
 static int plugged[2];      // what each port has, as the system names it
-static bool gamePaddle, gameSportsPad;
+static bool gamePaddle, gameSportsPad, gameGraphicBoard;
 static double paddlePosition[2];
 
 // What the frontend's device for a port is on this system.
@@ -1074,6 +1076,7 @@ static int deviceFor(unsigned port) {
 		       : device == DEVICE_MOUSE ? MD_PAD_MOUSE : device == DEVICE_TEAM_PLAYER ? MD_PAD_TEAM_PLAYER
 		       : device == DEVICE_MENACER ? MD_PAD_MENACER : device == DEVICE_JUSTIFIER ? MD_PAD_JUSTIFIER
 		       : device == DEVICE_XE1AP ? MD_PAD_XE1AP
+		       : device == DEVICE_ACTIVATOR ? MD_PAD_ACTIVATOR
 		       : sixButtons ? MD_PAD_FIGHTING : MD_PAD_CONTROL;
 	}
 	switch (device) {
@@ -1086,8 +1089,10 @@ static int deviceFor(unsigned port) {
 	case DEVICE_SPORTS_PAD: return MS_DEVICE_SPORTS_PAD;
 	case DEVICE_PHASER: return MS_DEVICE_LIGHT_PHASER;
 	case DEVICE_MASTER_TAP: return MS_DEVICE_MASTER_TAP;
+	case DEVICE_GRAPHIC_BOARD: return MS_DEVICE_GRAPHIC_BOARD;
 	}
-	return port == 0 && gamePaddle ? MS_DEVICE_PADDLE : port == 0 && gameSportsPad ? MS_DEVICE_SPORTS_PAD : MS_DEVICE_GAMEPAD;
+	return port == 0 && gamePaddle ? MS_DEVICE_PADDLE : port == 0 && gameSportsPad ? MS_DEVICE_SPORTS_PAD
+	       : port == 0 && gameGraphicBoard ? MS_DEVICE_GRAPHIC_BOARD : MS_DEVICE_GAMEPAD;
 }
 
 // The devices chosen, into the game running (the SG-1000 has pads only).
@@ -1303,10 +1308,46 @@ static void readMdPorts(void) {
 			md.xeAxis[port][1] = (u8) ((stick(player, RETRO_DEVICE_ID_ANALOG_Y) + 32768) >> 8);
 			md.xeAxis[port][2] = (u8) ((32767 - inputState(player, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y)) >> 8);
 			++player;
+		} else if (plugged[port] == MD_PAD_ACTIVATOR) {
+			// The eight panels' beams: Up, Right, Down, Left, then Y, X, B and A; low ones alone, high ones
+			// with R held, both with L. As a pad (for a game that doesn't ask it for its beams) it is the pad.
+			static const unsigned panels[8] = {RETRO_DEVICE_ID_JOYPAD_UP, RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_LEFT,
+			                                   RETRO_DEVICE_ID_JOYPAD_Y, RETRO_DEVICE_ID_JOYPAD_X, RETRO_DEVICE_ID_JOYPAD_B, RETRO_DEVICE_ID_JOYPAD_A};
+			bool high = held(player, RETRO_DEVICE_ID_JOYPAD_R), both = held(player, RETRO_DEVICE_ID_JOYPAD_L);
+			u32 beams = 0;
+			for (unsigned n = 0; n < 8; ++n) {
+				if (held(player, panels[n])) {
+					beams |= (high && !both ? 0u : 1u) << (MD_ACTIVATOR_LOW + n) | (high || both ? 1u : 0u) << (MD_ACTIVATOR_HIGH + n);
+				}
+			}
+			md.pads[port] = (mdButtons(player++) & 0xff) | beams;
 		} else if (plugged[port] != MD_PAD_4WAY_PLAY) {
 			md.pads[port] = mdButtons(player++);
 		}
 	}
+}
+
+// A drawing tablet's pen (the Graphic Board's, the Terebi Oekaki's), in the 8-bit picture's pixels: put
+// down where the screen is touched, or moved by the mouse or the left stick; pressed by the touch, the
+// mouse's left button or R. True while it is pressed.
+static float tabletX[2] = {128, 128}, tabletY[2] = {96, 96};
+
+static bool readTablet(unsigned port, unsigned player, i16* x, i16* y) {
+	i32 ax = stick(player, RETRO_DEVICE_ID_ANALOG_X), ay = stick(player, RETRO_DEVICE_ID_ANALOG_Y);
+	tabletX[port] += (abs(ax) > 4000 ? ax : 0) / 32768.0f * 3.0f + (float) inputState(player, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+	tabletY[port] += (abs(ay) > 4000 ? ay : 0) / 32768.0f * 3.0f + (float) inputState(player, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
+	bool press = held(player, RETRO_DEVICE_ID_JOYPAD_R) || inputState(player, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
+	if (inputState(player, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED)) {
+		i32 px = inputState(player, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X) + 32768;
+		i32 py = inputState(player, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y) + 32768;
+		tabletX[port] = (float) (shownLeft + px * (int) shownWidth / 65536 - 13);
+		tabletY[port] = (float) (shownTop + py * (int) shownHeight / 65536 - (systemKind == SYSTEM_MS && ms.region == MS_PAL ? 48 : 27));
+		press = true;
+	}
+	tabletX[port] = tabletX[port] < 0 ? 0 : tabletX[port] > 255 ? 255 : tabletX[port];
+	tabletY[port] = tabletY[port] < 0 ? 0 : tabletY[port] > 191 ? 191 : tabletY[port];
+	*x = (i16) tabletX[port], *y = (i16) tabletY[port];
+	return press;
 }
 
 static void readMsPort(unsigned port, unsigned player) {
@@ -1358,6 +1399,12 @@ static void readMsPort(unsigned port, unsigned player) {
 		pad &= MS_1 | MS_2;
 		break;
 	}
+	case MS_DEVICE_GRAPHIC_BOARD: {
+		bool press = readTablet(port, player, &ms.gunX[port], &ms.gunY[port]);
+		ms.gunOn[port] = 1;
+		pad = (pad & (MS_1 | MS_2)) | (press ? MS_PEN : 0);
+		break;
+	}
 	case MS_DEVICE_LIGHT_PHASER: {
 		bool offscreen = inputState(player, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN) != 0;
 		pad = inputState(player, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER) ? MS_1 : 0;
@@ -1398,6 +1445,9 @@ static void readPads(void) {
 			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_B) ? SG_1 : 0;
 			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_A) ? SG_2 : 0;
 			sg.pads[port] = pad;
+			if (port == 0 && sg.cart.oekaki) {
+				sg.pen.down = readTablet(0, 0, &sg.pen.x, &sg.pen.y);
+			}
 		} else if (plugged[port] == MS_DEVICE_MASTER_TAP) {
 			for (int n = 0; n < 4; ++n) {
 				u32 pad = 0;
@@ -1498,6 +1548,7 @@ static void giveControllerInfo(void) {
 		{ "Menacer", DEVICE_MENACER },
 		{ "Justifier", DEVICE_JUSTIFIER },
 		{ "XE-1AP", DEVICE_XE1AP },
+		{ "Activator", DEVICE_ACTIVATOR },
 		{ "None", RETRO_DEVICE_NONE },
 	};
 	static const struct retro_controller_description msDevices[] = {
@@ -1510,6 +1561,7 @@ static void giveControllerInfo(void) {
 		{ "Mega Drive 6-Button Pad", DEVICE_MS_MD6 },
 		{ "Mega Mouse", DEVICE_MOUSE },
 		{ "Master Tap", DEVICE_MASTER_TAP },
+		{ "Graphic Board", DEVICE_GRAPHIC_BOARD },
 		{ "None", RETRO_DEVICE_NONE },
 	};
 	static const struct retro_controller_description padOnly[] = {
@@ -1521,10 +1573,10 @@ static void giveControllerInfo(void) {
 		for (int n = 2; n < 8; ++n) {
 			ports[n] = (struct retro_controller_info) {padOnly, 1};
 		}
-		ports[0] = ports[1] = (struct retro_controller_info) {mdDevices, 10};
+		ports[0] = ports[1] = (struct retro_controller_info) {mdDevices, 11};
 		ports[8] = (struct retro_controller_info) {NULL, 0};
 	} else {
-		ports[0] = ports[1] = systemKind == SYSTEM_MS ? (struct retro_controller_info) {msDevices, 10} : (struct retro_controller_info) {padOnly, 1};
+		ports[0] = ports[1] = systemKind == SYSTEM_MS ? (struct retro_controller_info) {msDevices, 11} : (struct retro_controller_info) {padOnly, 1};
 		ports[2] = (struct retro_controller_info) {NULL, 0};
 		if (systemKind == SYSTEM_MS) {
 			// players 3 to 8, on a Master Tap
@@ -2204,7 +2256,7 @@ static bool loadMs(void) {
 	}
 	msSetBios(bios, size);
 	free(bios);
-	gamePaddle = identity.paddle, gameSportsPad = identity.sportsPad;
+	gamePaddle = identity.paddle, gameSportsPad = identity.sportsPad, gameGraphicBoard = identity.graphicBoard;
 	plugged[0] = plugged[1] = MS_DEVICE_GAMEPAD;
 	if (!gg) {
 		plugged[0] = deviceFor(0), plugged[1] = deviceFor(1);

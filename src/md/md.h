@@ -34,8 +34,13 @@ enum { MD_SCREEN_WIDTH = 1495 };
 // Three buttons; six; the Mega Mouse; Sega's Team Player (four six-button pads in one port); EA's 4-Way
 // Play (four three-button pads, in both ports at once). The last two aren't in ares.
 // The light guns: Sega's Menacer and Konami's Justifier (two guns on one plug); not in ares either.
-// Dempa's XE-1AP analog pad comes after them (MD_PAD_XE1AP: not a light gun, despite where it is).
-enum { MD_PAD_NONE, MD_PAD_CONTROL, MD_PAD_FIGHTING, MD_PAD_MOUSE, MD_PAD_TEAM_PLAYER, MD_PAD_4WAY_PLAY, MD_PAD_MENACER, MD_PAD_JUSTIFIER, MD_PAD_XE1AP };
+// Dempa's XE-1AP analog pad comes after them (MD_PAD_XE1AP: not a light gun, despite where it is), and
+// Sega's Activator ring (not in ares either).
+enum { MD_PAD_NONE, MD_PAD_CONTROL, MD_PAD_FIGHTING, MD_PAD_MOUSE, MD_PAD_TEAM_PLAYER, MD_PAD_4WAY_PLAY, MD_PAD_MENACER, MD_PAD_JUSTIFIER, MD_PAD_XE1AP,
+       MD_PAD_ACTIVATOR };
+// The Activator's beams broken, in pads[port] above a three-button pad's buttons: the low beams of its eight
+// panels from bit 16, the high ones from bit 24.
+enum { MD_ACTIVATOR_LOW = 16, MD_ACTIVATOR_HIGH = 24 };
 // The XE-1AP's buttons (A' and B' are a second pair beside A and B), in pads[port].
 enum {
 	MD_XE_A = 1 << 0, MD_XE_B = 1 << 1, MD_XE_C = 1 << 2, MD_XE_D = 1 << 3, MD_XE_A2 = 1 << 4, MD_XE_B2 = 1 << 5,

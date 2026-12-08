@@ -29,7 +29,10 @@ enum {
 	MS_DEVICE_NONE, MS_DEVICE_GAMEPAD, MS_DEVICE_LIGHT_PHASER, MS_DEVICE_PADDLE, MS_DEVICE_SPORTS_PAD,
 	MS_DEVICE_MD_CONTROL_PAD, MS_DEVICE_MD_FIGHTING_PAD, MS_DEVICE_MOUSE,
 	MS_DEVICE_MASTER_TAP,  // a homebrew adapter for four pads (not in ares)
+	MS_DEVICE_GRAPHIC_BOARD,  // Sega's drawing tablet (not in ares): the pen where gunX and gunY say, on it when gunOn
 };
+// The Graphic Board's pen pressed down (its two buttons are MS_1 and MS_2).
+enum { MS_PEN = MS_MIDDLE };
 enum { MS_SCREEN_WIDTH = 284, MS_SCREEN_HEIGHT_NTSC = 243, MS_SCREEN_HEIGHT_PAL = 288 };
 
 // A pad's or the Game Gear's D-pad: opposite directions held together give the one pressed last.
@@ -208,6 +211,7 @@ struct MsGame {
 	u8 regions, board;
 	u32 ram;
 	bool paddle, sportsPad, ms;
+	bool graphicBoard;  // Sega's drawing software, for the Graphic Board
 };
 void msIdentify(const u8* rom, size_t size, bool gameGear, bool smsExtension, struct MsGame* game);
 // The region ares's frontend picks by default: NTSC-U when the game runs there, else the first of
