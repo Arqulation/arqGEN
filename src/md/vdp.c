@@ -3033,7 +3033,16 @@ void mdVdpPower(bool reset) {
 	v.dac.active = -1;
 }
 
-bool mdVdpRefreshing(void) {
+// Whether at (in the threads' time) is on a refresh slot. The line engine has no slots: at is placed in
+// its line as linePlace does, and the slots are line()'s refresh slots.
+bool mdVdpRefreshing(u64 at) {
 	mdVdpSync();
-	return v.vram.refreshing;
+	if (!lineEngine() || (v.pc != 1 && v.pc != 2)) {
+		return v.vram.refreshing;
+	}
+	bool wide = v.latch.displayWidth;
+	u64 len = (u64) lineClocks(wide) * md.vdpThread.scalar, start = lineStart();
+	u64 into = at >= start ? (at - start) % len : len - 1 - (start - at - 1) % len;
+	u32 steps = wide ? 210 : 171, slot = (u32) (into / md.vdpThread.scalar * steps / lineClocks(wide));
+	return (slot < (wide ? 160u : 128u) && (slot & 31) == 25) || (slot == steps - 7 && !displayEnable());
 }

@@ -370,28 +370,15 @@ static void subTraceCall(u32 pc, u32 extra) {
 	}
 }
 
-// 32x: BIOSDIR has 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN. SHLOG: a line per frame for the two
-// SH-2s, as PCLOG's; SHTRACE with PCFRAME: every unit of theirs in that frame.
+// 32x: BIOSDIR has 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN.
 static FILE* pwmOut;
 static uint64_t pwmSamples;
-static FILE* shLog;
-static FILE* shTrace;
-static uint64_t shCount, shHash = 14695981039346656037ull;
 
 static void m32xPwmSample(double left, double right) {
 	lockChip = 5;
 	sample(pwmOut, left);
 	sample(pwmOut, right);
 	++pwmSamples;
-}
-
-static void shTraceCall(int slave, u32 pc, u32 extra) {
-	shCount++;
-	shHash = (shHash ^ pc ^ (u32) slave << 31) * 1099511628211ull;
-	shHash = (shHash ^ extra) * 1099511628211ull;
-	if (pcTracing && shTrace) {
-		fprintf(shTrace, "%c %08x %08x\n", slave ? 's' : 'm', pc, extra);
-	}
 }
 
 static bool readFile(const char* directory, const char* name, u8* data, size_t size) {
@@ -477,11 +464,6 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 			return 1;
 		}
 		m32x.pwmSample = m32xPwmSample;
-		shLog = getenv("SHLOG") ? fopen(getenv("SHLOG"), "w") : NULL;
-		shTrace = getenv("SHTRACE") ? fopen(getenv("SHTRACE"), "w") : NULL;
-		if (shLog || shTrace) {
-			m32x.trace = shTraceCall;
-		}
 		if (getenv("AUDIOOUT")) {
 			char out[4096];
 			snprintf(out, sizeof(out), "%s.PWM", getenv("AUDIOOUT"));
@@ -596,9 +578,6 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 		pcCount = 0, pcHash = 14695981039346656037ull;
 		if (subLog) {
 			fprintf(subLog, "%llu %llu %016llx\n", (unsigned long long) (frame + 1), (unsigned long long) subCount, (unsigned long long) subHash);
-		}
-		if (shLog) {
-			fprintf(shLog, "%llu %llu %016llx\n", (unsigned long long) (frame + 1), (unsigned long long) shCount, (unsigned long long) shHash);
 		}
 		subCount = 0, subHash = 14695981039346656037ull;
 		videoHash = fnv(14695981039346656037ull, md.shown, pixels * sizeof(u32));

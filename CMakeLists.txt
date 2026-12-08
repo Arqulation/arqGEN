@@ -23,10 +23,14 @@ add_library(arq_gen STATIC src/memory.c src/sound.c src/sn76489.c src/m24c.c src
 target_include_directories(arq_gen PUBLIC src)
 # The recompilers' code generators, the 68000 (cpu/m68k: the Mega Drive's and the Mega CD's), and the disc
 # reader (CHDs, cue sheets with their audio files, ISOs...).
-target_link_libraries(arq_gen arqulators-emit arqulators-common arqulators-m68k arqulators-disc m)
-target_link_libraries(arq_gen m)
+target_link_libraries(arq_gen PUBLIC arqulators-emit arqulators-common arqulators-m68k arqulators-disc m)
+# The 32X's SH-2s (cpu/sh2, set up by src/sh2config.h), built into arq_gen alone.
+target_link_libraries(arq_gen PRIVATE arqulators-sh2)
+target_include_directories(arq_gen PRIVATE arqulators/cpu/sh2)
+set_source_files_properties(arqulators/deps/libco/libco.c PROPERTIES COMPILE_OPTIONS -Wno-parentheses)
+target_link_libraries(arq_gen PUBLIC m)
 find_package(Threads REQUIRED)
-target_link_libraries(arq_gen Threads::Threads)
+target_link_libraries(arq_gen PUBLIC Threads::Threads)
 
 # genrun, the headless runner the checks against ares use.
 add_executable(genrun tools/genrun.c)
@@ -37,7 +41,6 @@ target_link_libraries(genrun arq_gen)
 add_executable(z80fuzz tests/z80fuzz.c)
 add_executable(m68kfuzz arqulators/tests/m68kfuzz.c)
 target_link_libraries(m68kfuzz arqulators-m68k)
-add_executable(sh2fuzz tests/sh2fuzz.c)
 add_executable(ymfuzz tests/ymfuzz.c src/ym2413.c src/sound.c)
 target_link_libraries(ymfuzz m)
 add_executable(opnfuzz tests/opnfuzz.c src/ym2612.c src/sound.c)

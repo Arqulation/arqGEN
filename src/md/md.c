@@ -1556,13 +1556,11 @@ static void idleWatch(u32 from) {
 
 // A point play may go on from twice (a state saved that may be loaded again, or loaded): what isn't saved
 // that runs depend on, put the same way at both: the idle loop watched, and the recompilers' links and
-// what decides them (jit68Replay, m32xJitReplay), so the code compiled before changes nothing.
+// what decides them (jit68Replay), so the code compiled before changes nothing.
 static void replayPoint(bool loaded) {
+	(void) loaded;
 	idle.watching = false;
 	jit68Replay();
-	if (md.mega32X) {
-		m32xJitReplay(loaded);
-	}
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -1773,8 +1771,7 @@ void mdPower(bool reset) {
 		md.threads[md.threadCount++] = NULL;
 	}
 	if (md.mega32X) {
-		md.threads[md.threadCount++] = &m32x.shm.thread;
-		md.threads[md.threadCount++] = &m32x.shs.thread;
+		md.threads[md.threadCount++] = &m32x.thread;
 		md.threads[md.threadCount++] = &m32x.pwm.thread;
 	}
 	if (md.megaCD) {
@@ -2268,7 +2265,7 @@ size_t mdStateSize(void) {
 		size += sizeof(mcd);
 	}
 	if (md.mega32X) {
-		size += sizeof(m32x) + 2;
+		size += m32xStateSize();
 	}
 	if (mdPico) {
 		size += sizeof(pico);
@@ -2277,10 +2274,6 @@ size_t mdStateSize(void) {
 		size += sizeof(picoKeyboard);
 	}
 	return size;
-}
-
-static u8 waitingIndex(const struct Thread* waiting) {
-	return !waiting ? 0 : waiting == &md.cpuThread ? 1 : waiting == &m32x.shm.thread ? 2 : 3;
 }
 
 bool mdSavesReplay = true;
@@ -2300,10 +2293,8 @@ void mdStateSave(u8* state) {
 		at += sizeof(mcd);
 	}
 	if (md.mega32X) {
-		memcpy(at, &m32x, sizeof(m32x));
-		at += sizeof(m32x);
-		*at++ = waitingIndex(m32x.shm.waiting);
-		*at++ = waitingIndex(m32x.shs.waiting);
+		m32xStateSave(at);
+		at += m32xStateSize();
 	}
 	if (mdPico) {
 		memcpy(at, &pico, sizeof(pico));
@@ -2357,7 +2348,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 	size_t const picture = (size_t) MD_SCREEN_WIDTH * md.rows * sizeof(u32);
 	u32 const pictures = heldAt <= heldCount ? waitingPictures(pending, heldCount, heldAt) : 0;
 	if (heldAt > heldCount || pictures > 64 ||
-	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? sizeof(m32x) + 2 : 0) + (mdPico ? sizeof(pico) : 0) + (mdPicoKeyboard ? sizeof(picoKeyboard) : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
+	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? m32xStateSize() : 0) + (mdPico ? sizeof(pico) : 0) + (mdPicoKeyboard ? sizeof(picoKeyboard) : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
 	    || (rows && (u64) last * MD_SCREEN_WIDTH >= (u64) MD_SCREEN_WIDTH * md.rows)) {
 		return false;
 	}
@@ -2390,15 +2381,8 @@ bool mdStateLoad(const u8* state, size_t size) {
 		mcd.disc = disc, mcd.trace = trace, mcd.pcmSample = pcmSample, mcd.cddSample = cddSample;
 	}
 	if (md.mega32X) {
-		void (*trace)(int, u32, u32) = m32x.trace;
-		void (*pwmSample)(double, double) = m32x.pwmSample;
-		memcpy(&m32x, at, sizeof(m32x));
-		at += sizeof(m32x);
-		m32x.trace = trace, m32x.pwmSample = pwmSample;
-		m32x.shm.sh.link = &m32x.shs.sh, m32x.shs.sh.link = &m32x.shm.sh;
-		struct Thread* const threads[] = {NULL, &md.cpuThread, &m32x.shm.thread, &m32x.shs.thread};
-		m32x.shm.waiting = threads[*at++ & 3];
-		m32x.shs.waiting = threads[*at++ & 3];
+		m32xStateLoad(at);
+		at += m32xStateSize();
 	}
 	if (mdPico) {
 		u8 buttons = pico.buttons;

@@ -1,0 +1,69 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * The 32X's side of the SH-2 core (Arqulators cpu/sh2): what the core calls, and where it finds the
+ * machine's state (md/m32x.c). */
+#ifndef SH2CONFIG_H
+#define SH2CONFIG_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// The bus controller's three areas (A: the external address; DB: the data bus in and out): the boot
+// ROMs and the 32X's registers, the cartridge and the frame buffer, and SDRAM.
+void m32xBusCs0(unsigned which, uint32_t A, uint32_t* DB, unsigned size, bool write, int32_t* dmaHax);
+void m32xBusCs12(unsigned which, uint32_t A, uint32_t* DB, unsigned size, bool write, int32_t* dmaHax);
+void m32xBusCs3(uint32_t A, uint32_t* DB, unsigned size, bool write, int32_t* dmaHax);
+#define SH2_BUS_CS0(c, A, DB, size, write, burstHax, dmaHax) ((void) (burstHax), m32xBusCs0((c)->which, (A), (DB), (size), (write), (dmaHax)))
+#define SH2_BUS_CS12(c, A, DB, size, write, burstHax, dmaHax) ((void) (burstHax), m32xBusCs12((c)->which, (A), (DB), (size), (write), (dmaHax)))
+#define SH2_BUS_CS3(c, A, DB, size, write, burstHax, dmaHax) ((void) (burstHax), m32xBusCs3((A), (DB), (size), (write), (dmaHax)))
+
+#define SH2_TS_DISABLED 0x7FFFFFFF
+void m32xDmaEvent(unsigned which, int32_t ts);
+#define SH2_DMA_EVENT(c, ts) m32xDmaEvent((c)->which, (ts))
+
+// The DMA request lines: the 68000's queue (channel 0) and the sound's timer (1, a transfer a tick).
+bool m32xDreq(unsigned which, unsigned ch);
+void m32xDack(unsigned which, unsigned ch);
+#define SH2_DREQ(c, ch) m32xDreq((c)->which, (ch))
+#define SH2_DACK(c, ch) m32xDack((c)->which, (ch))
+
+#define SH2_SCI_LINK
+
+extern int m32xSh2Mode;
+#define SH2_MODE m32xSh2Mode
+#define SH2_TURN() (m32xSh2Mode <= SH2_MODE_FAST ? 256 : m32xSh2Mode == SH2_MODE_BALANCED ? 64 : 0)
+#define SH2_NO_DMA_PENALTY 0
+
+// SDRAM, 256 KiB (2^18) at 0x06000000.
+extern uint16_t m32xSdram[0x20000];
+#define SH2_JIT_RAM m32xSdram
+#define SH2_JIT_RAM_BITS 18
+// Plain memory (A: the low 27 bits): SDRAM, and the cartridge's ROM up to its end or its save RAM.
+extern uint32_t m32xRomPlain;
+#define SH2_PLAIN(A) (((A) & 0x07FC0000) == 0x06000000 || ((A) >= 0x02000000 && (A) < 0x02000000 + m32xRomPlain))
+// Each CPU's own boot ROM over the first 64 KiB (code up to 0x3fff).
+extern uintptr_t m32xBootMap[2];
+#define SH2_FETCH_MAP(c, A) (((A) & 0x1FFF0000) ? SH7095_FastMap[(A) >> SH7095_EXT_MAP_GRAN_BITS] : m32xBootMap[(c)->which] - ((A) & 0xE0000000))
+#define SH2_FETCH_OWN 0x1FFF0000
+#define SH2_CODE(A) (SH2_PLAIN(A) || (A) < 0x4000)
+// The communication ports, which only a write changes.
+#define SH2_POLL_PORTS 0x20004020u
+// SDRAM (cached and cache-through), which only the SH-2s write while a slice runs (their DMA runs
+// between slices).
+#define SH2_POLL_RAM_MASK 0xDFFC0000u
+#define SH2_POLL_RAM_BASE 0x06000000u
+
+static inline __attribute__((format(printf, 1, 2))) void m32xSh2Dbg(const char* format, ...) {
+	(void) format;
+}
+#define SH2_DBG(...) m32xSh2Dbg(__VA_ARGS__)
+
+struct M32xState;
+void m32xStateBytes(struct M32xState* sm, bool load, void* p, size_t n);
+#define SH2_STATE struct M32xState
+#define SH2_STATE_BYTES(sm, load, p, n) m32xStateBytes((sm), (load), (p), (n))
+
+#endif

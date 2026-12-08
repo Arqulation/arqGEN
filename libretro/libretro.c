@@ -2985,13 +2985,13 @@ static void giveMemoryMaps(void) {
 		descriptors[0] = (struct retro_memory_descriptor) {flags, md.cpu.ram, 0, 0xff0000, 0, 0, sizeof(md.cpu.ram), "68KRAM"};
 		descriptors[1] = (struct retro_memory_descriptor) {flags, mcd.pram, 0, 0x80020000, 0, 0, sizeof(mcd.pram), "PRGRAM"};
 		descriptors[2] = (struct retro_memory_descriptor) {flags, mcd.wram, 0, 0x200000, 0, 0, sizeof(mcd.wram), "WORDRAM"};
-		descriptors[3] = (struct retro_memory_descriptor) {flags, m32x.sdram, 0, 0x06000000, 0, 0, sizeof(m32x.sdram), "SDRAM"};
+		descriptors[3] = (struct retro_memory_descriptor) {flags, m32xSdram, 0, 0x06000000, 0, 0, sizeof(m32xSdram), "SDRAM"};
 		struct retro_memory_map map = {descriptors, md.mega32X ? 4 : 3};
 		environment(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
 	} else if (systemKind == SYSTEM_32X) {
 		static struct retro_memory_descriptor descriptors[2];
 		descriptors[0] = (struct retro_memory_descriptor) {flags, md.cpu.ram, 0, 0xff0000, 0, 0, sizeof(md.cpu.ram), "68KRAM"};
-		descriptors[1] = (struct retro_memory_descriptor) {flags, m32x.sdram, 0, 0x06000000, 0, 0, sizeof(m32x.sdram), "SDRAM"};
+		descriptors[1] = (struct retro_memory_descriptor) {flags, m32xSdram, 0, 0x06000000, 0, 0, sizeof(m32xSdram), "SDRAM"};
 		struct retro_memory_map map = {descriptors, 2};
 		environment(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
 	}

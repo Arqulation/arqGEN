@@ -31,16 +31,13 @@ Each step ends with its part matching ares in `tools/gate.sh` or a test of its o
    vertical scroll, and each layer hidden or shown. Left: the Arqulators app.
 6. **Speed.** Line and span renderers checked against the pixel ones, the sound chips batched,
    recompilers for the SH-2s, and Balanced and Fast modes as in the other Arqulators cores.
-   Started on Exact: the VDPs are left behind the CPU while nothing could see them, the SH-2s run
-   instructions that touch only their registers without the log and hand over to each other in
-   place, a column's pixels are mixed in one pass, the Mega Drive VDP's quiet slots go by with only
-   their clocks, the 68000 reads its RAM and a plain cartridge's ROM straight, and the Master
-   System's VDP draws a stretch of a line at a time (each tile row read once), a tile at a time, and on
-   a Game Gear only its own screen; its PSG catches up only when written and as the frame ends, and
-   its CPU reads plain memory through a table of pages. Balanced (the Mode
+   Started on Exact: the VDPs are left behind the CPU while nothing could see them, a column's
+   pixels are mixed in one pass, the Mega Drive VDP's quiet slots go by with only their clocks, the
+   68000 reads its RAM and a plain cartridge's ROM straight, and the Master System's VDP draws a
+   stretch of a line at a time (each tile row read once), a tile at a time, and on a Game Gear only
+   its own screen; its PSG catches up only when written and as the frame ends, and its CPU reads
+   plain memory through a table of pages. Balanced (the Mode
    option) is started on the Mega Drive: the YM2612, the PSG and the VDP are brought up to the 68000
    only when it reaches them or the VDP's next line event comes; `genrun` with `LOCK=1` compares it
-   with Exact frame by frame, and so far its output is Exact's. The SH-2s' countdown loops and waits
-   on an interrupt go by in whole turns in every mode; in Fast, an SH-2 waiting on the other parts
-   runs on ahead and is put back if anything could end its wait, and the SH-2s are recompiled
-   (src/md/m32xjit.inc, AArch64 and x86-64 code from arqSAT's emitter).
+   with Exact frame by frame, and so far its output is Exact's. The SH-2s are Arqulators' (cpu/sh2,
+   shared with arqSAT): its recompiler, and its wait-loop skipping, in every mode.
