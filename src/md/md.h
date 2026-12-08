@@ -610,7 +610,7 @@ void mdClocksReduced(u64 reduce);
 u16 mdVdpRead(unsigned upper, unsigned lower, u32 address, u16 data);
 void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data);
 void mdVdpIrqAcknowledge(unsigned level);
-bool mdVdpRefreshing(void);
+bool mdVdpRefreshing(u64 at);
 // The data port in the steps the Z80 takes them in (it can stop while it waits).
 void mdVdpReadDataBegin(void);
 bool mdVdpPrefetchFull(void);

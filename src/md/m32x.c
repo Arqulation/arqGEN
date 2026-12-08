@@ -6,76 +6,81 @@
 #include "m32x.h"
 
 #include "md.h"
+#include "sh2.h"
+#include "sh2jit.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Sega 32X (ares/md/m32x).
+// Sega 32X (ares/md/m32x), with Arqulators' SH-2s (cpu/sh2).
 //
-// In ares the two SH-2s are threads that hand over to each other every ten clocks or more and to the
-// 68000 every fifty or more, wherever in an instruction that falls. Here the 68000 runs the show
-// (m32xSync), and an SH-2 that has to hand over jumps out. When it is next run, the unit it was
-// in (an instruction with what follows it, or an interrupt) starts again with the registers it began
-// with: what it already did to the world isn't done again, what it already saw of the world is read back
-// from a log, and the clock step it stopped in carries on from where it stopped. So everything outside
-// the registers is reached through SH2_OBSERVE (seen once) and SH2_ONCE (done once), here and in the
-// processor's own code (sh2.inc).
+// The 68000 runs the show: when it reaches the 32X, and every so often, the SH-2s run up to its clock
+// (m32xSync), in pieces that end where the sound's timer asks them for samples. What only the 68000's
+// side ends (a palette or cartridge access while it has them) waits to the end of the piece.
 
 struct M32x m32x;
+u16 m32xSdram[0x20000];
+u32 m32xRomPlain;
+uintptr_t m32xBootMap[2];
+int m32xSh2Mode = SH2_MODE_EXACT;
+bool m32xJitOn = true;
 
-#define CPU(S) ((struct M32xCpu*) (S))
+static u16 boot[2][0x8000];  // each CPU's boot ROM, mirrored over 0x0000-0x3fff, and the registers' zeros
+static u16 nothing[0x8000];  // the fast map's page where there's no plain memory
+static i32 shNext;           // the SH-2s' next event: the piece's end, or a DMA's
+static i32 shEnd;            // the piece's end
+static bool shRunning;
+static int setUp = -2;       // the mode the recompiler was set up for
 
-static inline u64 logged(struct M32xCpu* c, u64 value) {
-	if (c->at >= M32X_LOG) {
-		abort();
-	}
-	c->log[c->at] = value;
-	c->done = ++c->at;
-	return value;
+// The SH-2s' time: on their bus while they run, else where they stopped.
+static inline i32 shNow(void) {
+	return shRunning ? SH7095_mem_timestamp : m32x.shTs;
 }
 
-static inline void step(struct M32xCpu* c, u32 clocks);
-static u32 busReadByte(struct M32xCpu* c, u32 address);
-static u32 busReadWord(struct M32xCpu* c, u32 address);
-static u32 busReadLong(struct M32xCpu* c, u32 address);
-static void busWriteByte(struct M32xCpu* c, u32 address, u32 data);
-static void busWriteWord(struct M32xCpu* c, u32 address, u32 data);
-static void busWriteLong(struct M32xCpu* c, u32 address, u32 data);
-static void wake(struct M32xCpu* c, u64 t);
-static void wakeAt(struct M32xCpu* c, u64 t, u32 address, bool always);
-static void parkCountTo(struct M32xCpu* c, u32 turns);
-static unsigned irqPending(const struct M32xCpu* c);
-static bool jitFlush;  // all compiled code dropped before the next block (m32xjit.inc)
-static void wakeBoth(u64 t);
+// The threads' time at an SH-2 timestamp in the piece under way.
+static inline u64 threadAt(i32 ts) {
+	return m32x.thread.clock + (u64) (ts - m32x.shTs) * m32x.thread.scalar;
+}
 
-#define SH2_OBSERVE(S, expression) (CPU(S)->at < CPU(S)->done ? CPU(S)->log[CPU(S)->at++] : logged(CPU(S), (u64) (expression)))
-#define SH2_ONCE(S, statement) \
-	do { \
-		if (CPU(S)->at < CPU(S)->done) { \
-			CPU(S)->at++; \
-		} else { \
-			statement; \
-			CPU(S)->done = ++CPU(S)->at; \
-		} \
-	} while (0)
-#define SH2_STEP(S, clocks) step(CPU(S), clocks)
-#define SH2_BUS_READ_BYTE(S, address) busReadByte(CPU(S), address)
-#define SH2_BUS_READ_WORD(S, address) busReadWord(CPU(S), address)
-#define SH2_BUS_READ_LONG(S, address) busReadLong(CPU(S), address)
-#define SH2_BUS_WRITE_BYTE(S, address, data) busWriteByte(CPU(S), address, data)
-#define SH2_BUS_WRITE_WORD(S, address, data) busWriteWord(CPU(S), address, data)
-#define SH2_BUS_WRITE_LONG(S, address, data) busWriteLong(CPU(S), address, data)
-// A cache line changed that holds code blocks are linked to (m32xjit.inc): they are unlinked.
-static u8 m32xDataCode[2][256];
-static void m32xDataCodeWritten(struct SH2* S, u32 index);
-#define SH2_LINE_CHANGED(S, index) \
-	do { \
-		if (m32xDataCode[CPU(S) == &m32x.shs][(index)]) { \
-			m32xDataCodeWritten((S), (index)); \
-		} \
-	} while (0)
-#include "../sh2.inc"
+// The 32X's interrupts by level: VRES 14, VINT 12, HINT 10, CMD 8, PWM 6.
+static void irqUpdate(unsigned n) {
+	const struct M32xCpu* c = &m32x.cpu[n];
+	unsigned level = c->vres.active && c->vres.enable ? 14
+	                 : c->vint.active && c->vint.enable ? 12
+	                 : c->hint.active && c->hint.enable ? 10
+	                 : c->cmd.active && c->cmd.enable   ? 8
+	                 : c->pwm.active && c->pwm.enable   ? 6
+	                                                    : 0;
+	sh2SetIRL(&CPU[n], level);
+}
+
+// With ICR's vector mode set, the vector as the auto-vector would have it.
+static uint8_t vectorMaster(void) {
+	return (uint8_t) (64 + (CPU[0].IRL >> 1));
+}
+
+static uint8_t vectorSlave(void) {
+	return (uint8_t) (64 + (CPU[1].IRL >> 1));
+}
+
+bool m32xDreq(unsigned which, unsigned ch) {
+	return ch ? m32x.cpu[which].pwmDreq : m32x.dreq.fifoCount != 0;
+}
+
+void m32xDack(unsigned which, unsigned ch) {
+	if (ch) {
+		m32x.cpu[which].pwmDreq = 0;
+	}
+}
+
+void m32xDmaEvent(unsigned which, i32 ts) {
+	m32x.dmaAt[which] = ts;
+	if (shRunning) {
+		shNext = shEnd < m32x.dmaAt[0] ? shEnd : m32x.dmaAt[0];
+		shNext = shNext < m32x.dmaAt[1] ? shNext : m32x.dmaAt[1];
+	}
+}
 
 #define SET(data, lo, hi, value) ((data) = (u16) (((data) & ~(((1u << ((hi) - (lo) + 1)) - 1) << (lo))) | ((u32) (value) & ((1u << ((hi) - (lo) + 1)) - 1)) << (lo)))
 
@@ -132,7 +137,7 @@ static void selectFramebuffer(unsigned select) {
 
 // The one drawn on can't be reached while a swap is waiting for the vertical blank or a fill is going.
 static bool framebufferEngaged(void) {
-	return (m32x.vdp.latch.mode != 0 && m32x.vdp.framebufferSelect != m32x.vdp.framebufferActive) || m32x.vdp.framebufferWait > 0;
+	return (m32x.vdp.latch.mode != 0 && m32x.vdp.framebufferSelect != m32x.vdp.framebufferActive) || shNow() < m32x.fillUntil;
 }
 
 static bool paletteEngaged(void) {
@@ -140,10 +145,11 @@ static bool paletteEngaged(void) {
 }
 
 static void fill(void) {
-	if (m32x.vdp.framebufferWait > 0) {
+	const i32 now = shNow();
+	if (now < m32x.fillUntil) {
 		return;
 	}
-	m32x.vdp.framebufferWait = 7 + 3 * (m32x.vdp.autofillLength + 1);
+	m32x.fillUntil = now + 7 + 3 * (m32x.vdp.autofillLength + 1);
 	for (u32 repeat = 0; repeat < 1u + m32x.vdp.autofillLength; ++repeat) {
 		m32x.vdp.dram[m32x.vdp.bbram + m32x.vdp.autofillAddress] = m32x.vdp.autofillData;
 		m32x.vdp.autofillAddress = (u16) ((m32x.vdp.autofillAddress & 0xff00) | ((m32x.vdp.autofillAddress + 1) & 0xff));
@@ -220,9 +226,10 @@ void m32xScanline(u32* pixels, u32 y, int dots) {
 
 void m32xVblank(bool line) {
 	m32x.vdp.vblank = line;
-	m32x.shm.vint.active = line;
-	m32x.shs.vint.active = line;
-	wakeBoth(md.cpuThread.clock);  // (the interrupt, and the VDP's status as a poll sees it)
+	m32x.cpu[0].vint.active = line;
+	m32x.cpu[1].vint.active = line;
+	irqUpdate(0);
+	irqUpdate(1);
 	if (line) {
 		selectFramebuffer(m32x.vdp.framebufferSelect);
 	}
@@ -236,18 +243,17 @@ void m32xHblank(bool line) {
 		m32x.vdp.latch.dotshift = m32x.vdp.dotshift;
 	}
 	m32x.vdp.hblank = line;
-	m32x.shm.hint.active = 0;
-	m32x.shs.hint.active = 0;
+	m32x.cpu[0].hint.active = 0;
+	m32x.cpu[1].hint.active = 0;
 	if (line && (!m32x.vdp.vblank || m32x.io.hintVblank)) {
 		if (m32x.io.hcounter++ >= m32x.io.hperiod) {
 			m32x.io.hcounter = 0;
-			m32x.shm.hint.active = 1;
-			m32x.shs.hint.active = 1;
+			m32x.cpu[0].hint.active = 1;
+			m32x.cpu[1].hint.active = 1;
 		}
 	}
-	// (a wait ends if it reads the VDP's status, with the blank bit, or the interrupt is taken)
-	wakeAt(&m32x.shm, md.cpuThread.clock, 0x410a, irqPending(&m32x.shm));
-	wakeAt(&m32x.shs, md.cpuThread.clock, 0x410a, irqPending(&m32x.shs));
+	irqUpdate(0);
+	irqUpdate(1);
 }
 
 // The sound: a sample from each queue every "cycle" clocks.
@@ -256,12 +262,6 @@ static double dcRemoval(double* filter, double in) {
 	filter[0] = 0.999 * filter[0] + in - filter[1];
 	filter[1] = in;
 	return filter[0];
-}
-
-static void pwmRunTo(u64 until);
-
-static void pwmRun(void) {
-	pwmRunTo(md.cpuThread.clock);
 }
 
 // The PWM up to a clock (past it by part of a cycle at most).
@@ -273,25 +273,18 @@ static void pwmRunTo(u64 until) {
 		}
 		// (A cycle of 1 stops it, and so do the two modes that aren't one.)
 		if (m32x.pwm.cycle != 1 && (((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
-			u32 l = m32x.pwm.lfifo.count, r = m32x.pwm.rfifo.count;
-			if (l == 3 || l == 1 || r == 3 || r == 1) {
-				// (a queue no longer full, or now empty: a parked poll of them looks again from then)
-				if (m32x.shm.parked && m32x.shm.parkPwm) {
-					wake(&m32x.shm, m32x.pwm.thread.clock);
-				}
-				if (m32x.shs.parked && m32x.shs.parkPwm) {
-					wake(&m32x.shs, m32x.pwm.thread.clock);
-				}
-			}
 			m32x.pwm.lsample = pwmRead(&m32x.pwm.lfifo);
 			m32x.pwm.rsample = pwmRead(&m32x.pwm.rfifo);
 			if (m32x.pwm.periods++ == ((m32x.pwm.timer - 1u) & 15)) {
 				m32x.pwm.periods = 0;
-				m32x.shm.pwm.active = 1;
-				m32x.shs.pwm.active = 1;
-				wakeBoth(m32x.pwm.thread.clock);
-				m32x.shm.sh.dmac.dreq[1] = m32x.pwm.dreqIRQ;
-				m32x.shs.sh.dmac.dreq[1] = m32x.pwm.dreqIRQ;
+				for (unsigned n = 0; n < 2; ++n) {
+					m32x.cpu[n].pwm.active = 1;
+					irqUpdate(n);
+					if (m32x.pwm.dreqIRQ) {
+						m32x.cpu[n].pwmDreq = 1;
+						sh2DmaRequest(&CPU[n]);
+					}
+				}
 			}
 		}
 		i32 outL = m32x.pwm.lmode == 1 ? m32x.pwm.lsample : m32x.pwm.lmode == 2 ? m32x.pwm.rsample : 0;
@@ -313,130 +306,21 @@ static void pwmRunTo(u64 until) {
 	} while (!(until < m32x.pwm.thread.clock));
 }
 
-// An SH-2's clock moves on, and it hands over to the other one or to the 68000 if they are behind and it
-// is time to look. The stages are where it can stop.
-// An SH-2's whole clocks in a span of the threads' time: a multiply by the scalar's reciprocal and a
-// correction, not a division (several each unit of Fast's).
-static inline u64 shClocks(const struct M32xCpu* c, u64 span) {
-	static u64 scalar, reciprocal;
-	if (scalar != c->thread.scalar) {
-		scalar = c->thread.scalar;
-		reciprocal = ~0ull / scalar;
+// When the PWM next asks the SH-2s for samples (its timer's interrupt), or ~0 if it won't.
+static inline __attribute__((always_inline)) u64 pwmNextInterrupt(void) {
+	if (m32x.pwm.cycle == 1 || !(((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
+		return ~0ull;
 	}
-	#if defined(__SIZEOF_INT128__)
-	u64 q = (u64) (((unsigned __int128) span * reciprocal) >> 64);
-	#else
-	u64 q = span / scalar;
-	#endif
-	while (span - q * scalar >= scalar) {
-		q++;  // (it may come out up to two short)
-	}
-	return q;
-}
-
-static inline void advance(struct M32xCpu* c, u32 clocks) {
-	shFrtRun(&c->sh, clocks);
-	shWdtRun(&c->sh, clocks);
-	c->thread.clock += c->thread.scalar * clocks;
-	c->cyclesUntilSh2Sync -= (i32) clocks;
-	c->cyclesUntilM68kSync -= (i32) clocks;
-	m32x.vdp.framebufferWait -= (i32) clocks < m32x.vdp.framebufferWait ? (i32) clocks : m32x.vdp.framebufferWait;
-}
-
-enum { STEP_DONE, STEP_TO_OTHER, STEP_TO_M68K };
-
-static bool catchUp(struct M32xCpu* o, struct M32xCpu* c);
-
-// What the clock step comes to: done, or a handover to the other SH-2 or to the 68000, for which the
-// caller leaves.
-static int stepTry(struct M32xCpu* c, u32 clocks) {
-	if (c->stage == 0) {
-		advance(c, clocks);
-		c->stage = 2;
-		if (c->cyclesUntilSh2Sync <= 0) {
-			c->cyclesUntilSh2Sync = arq_genMode != MODE_EXACT ? 1024 : 10;  // (Balanced and Fast: coarser, as in md.c)
-			c->stage = 1;
-		}
-	}
-	if (c->stage == 1) {
-		// (A parked one is done up to its clock, unless a wake puts it back: it waits for the 68000, as in
-		// fastHandover, and handing over to it would come straight back here.)
-		struct M32xCpu* other = c == &m32x.shm ? &m32x.shs : &m32x.shm;
-		if (other->thread.clock < c->thread.clock && !other->parked) {
-			if (c->nested) {
-				c->waiting = &other->thread;
-				return STEP_TO_OTHER;
-			}
-			if (!catchUp(other, c)) {
-				c->waiting = &other->thread;
-				c->handedOver = true;
-				return STEP_TO_OTHER;
-			}
-		}
-		c->stage = 2;
-	}
-	if (c->stage == 2) {
-		c->stage = 4;
-		if (c->cyclesUntilM68kSync <= 0) {
-			c->cyclesUntilM68kSync = arq_genMode != MODE_EXACT ? 256 : 50;
-			c->stage = 3;
-		}
-	}
-	if (c->stage == 3 && md.cpuThread.clock < c->thread.clock) {
-		c->waiting = &md.cpuThread;
-		return STEP_TO_M68K;
-	}
-	c->stage = 0;
-	return STEP_DONE;
-}
-
-static void stepNow(struct M32xCpu* c, u32 clocks) {
-	if (stepTry(c, clocks)) {
-		YIELD_JUMP(c->yield);
-	}
-}
-
-static inline void step(struct M32xCpu* c, u32 clocks) {
-	if (c->at < c->done) {
-		c->at++;
-		return;
-	}
-	// no handover can come of it (Fast hands over only between units: see run)
-	if ((c->stage == 0 && c->cyclesUntilSh2Sync > (i32) clocks && c->cyclesUntilM68kSync > (i32) clocks) || (arq_genMode != MODE_EXACT && c->stage == 0)) {
-		advance(c, clocks);
-	} else {
-		stepNow(c, clocks);
-	}
-	c->done = ++c->at;
-}
-
-// A clock at a time for as long as something is in the way: the ROM while the 68000 has it for a DMA
-// (palette false), or the palette while the picture is being drawn (true).
-static void stall(struct M32xCpu* c, bool palette) {
-	if (c->at < c->done) {
-		c->at++;
-		return;
-	}
-	while (c->stage != 0 || (palette ? paletteEngaged() : m32x.dreq.vram)) {
-		u32 clocks = 1;
-		if (arq_genMode != MODE_EXACT && c->stage == 0) {
-			// (Balanced and Fast: only the 68000's side ends it, its write or the VDP's line, so on to the
-			// 68000's clock at once, then over to it)
-			if (md.cpuThread.clock > c->thread.clock) {
-				u64 ahead = shClocks(c, md.cpuThread.clock - c->thread.clock);
-				clocks = ahead > 1 ? (ahead < 0x10000 ? (u32) ahead : 0x10000) : 1;
-			} else {
-				c->cyclesUntilM68kSync = 0;
-			}
-		}
-		stepNow(c, clocks);
-	}
-	c->done = ++c->at;
+	u32 clocks = (m32x.pwm.cycle - 1u) & 0xfff;
+	clocks += !clocks;
+	u32 steps = (((m32x.pwm.timer - 1u) & 15) - m32x.pwm.periods) & 15;
+	return m32x.pwm.thread.clock + m32x.pwm.thread.scalar * clocks * steps;
 }
 
 // The SH-2s' registers at $4000-$43ff.
 
-static u16 readInternalRegister(struct M32xCpu* c, u32 address, u16 data) {
+static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
+	const struct M32xCpu* c = &m32x.cpu[which];
 	if (address == 0x4000) {
 		SET(data, 0, 0, c->pwm.enable);
 		SET(data, 1, 1, c->cmd.enable);
@@ -478,8 +362,6 @@ static u16 readInternalRegister(struct M32xCpu* c, u32 address, u16 data) {
 			m32x.dreq.fifoAt = (m32x.dreq.fifoAt + 1) & 7;
 			m32x.dreq.fifoCount--;
 		}
-		m32x.shm.sh.dmac.dreq[0] = !dreqEmpty();
-		m32x.shs.sh.dmac.dreq[0] = !dreqEmpty();
 	}
 	if (address >= 0x4020 && address <= 0x402f) {
 		data = m32x.communication[address >> 1 & 7];
@@ -529,7 +411,7 @@ static u16 readInternalRegister(struct M32xCpu* c, u32 address, u16 data) {
 	}
 	if (address == 0x410a) {
 		SET(data, 0, 0, m32x.vdp.framebufferActive);
-		SET(data, 1, 1, mdVdpRefreshing() || framebufferEngaged());
+		SET(data, 1, 1, mdVdpRefreshing(threadAt(shNow())) || framebufferEngaged());
 		SET(data, 13, 13, !paletteEngaged());
 		SET(data, 14, 14, m32x.vdp.hblank);
 		SET(data, 15, 15, m32x.vdp.vblank);
@@ -537,21 +419,8 @@ static u16 readInternalRegister(struct M32xCpu* c, u32 address, u16 data) {
 	return data;
 }
 
-static u16 readInternalIO(struct M32xCpu* c, u32 address, u16 data) {
-	struct SH2* S = &c->sh;
-	step(c, 1);
-	if (address >= 0x4200 && address <= 0x43ff) {
-		if (!SH2_OBSERVE(S, m32x.vdp.framebufferAccess)) {
-			return data;
-		}
-		stall(c, true);
-		step(c, 4);
-		return (u16) SH2_OBSERVE(S, m32x.vdp.cram[address >> 1 & 0xff]);
-	}
-	return (u16) SH2_OBSERVE(S, readInternalRegister(c, address, data));
-}
-
-static void writeInternalRegister(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address, u16 data) {
+static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower, u32 address, u16 data) {
+	struct M32xCpu* c = &m32x.cpu[which];
 	if (address == 0x4000) {
 		if (lower) {
 			c->pwm.enable = BIT(data, 0);
@@ -584,6 +453,9 @@ static void writeInternalRegister(struct M32xCpu* c, unsigned upper, unsigned lo
 	if (address == 0x401c) {
 		c->pwm.active = 0;
 	}
+	if (address == 0x4000 || (address >= 0x4014 && address <= 0x401c)) {
+		irqUpdate(which);
+	}
 	if (address >= 0x4020 && address <= 0x402f) {
 		u16* word = &m32x.communication[address >> 1 & 7];
 		if (upper) {
@@ -600,8 +472,7 @@ static void writeInternalRegister(struct M32xCpu* c, unsigned upper, unsigned lo
 			m32x.pwm.mono = BIT(data, 4);
 			m32x.pwm.dreqIRQ = BIT(data, 7);
 			if (!m32x.pwm.dreqIRQ) {
-				m32x.shm.sh.dmac.dreq[1] = 0;
-				m32x.shs.sh.dmac.dreq[1] = 0;
+				m32x.cpu[0].pwmDreq = m32x.cpu[1].pwmDreq = 0;
 			}
 		}
 		if (upper) {
@@ -692,23 +563,6 @@ static void writePalette(unsigned upper, unsigned lower, u32 address, u16 data) 
 	}
 }
 
-static void writeInternalIO(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address, u16 data) {
-	struct SH2* S = &c->sh;
-	step(c, 1);
-	if (address >= 0x4200 && address <= 0x43ff) {
-		if (!SH2_OBSERVE(S, m32x.vdp.framebufferAccess)) {
-			return;
-		}
-		stall(c, true);
-		step(c, 4);
-		SH2_ONCE(S, writePalette(upper, lower, address, data));
-		return;
-	}
-	SH2_ONCE(S, writeInternalRegister(c, upper, lower, address, data));
-}
-
-// The SH-2s' bus.
-
 static inline __attribute__((always_inline)) void writeFramebuffer(unsigned upper, unsigned lower, u32 address, u16 data, bool overwrite) {
 	u16* word = &m32x.vdp.dram[m32x.vdp.bbram + (address >> 1 & 0xffff)];
 	// (In the overwrite image a zero byte leaves what is there.)
@@ -720,915 +574,354 @@ static inline __attribute__((always_inline)) void writeFramebuffer(unsigned uppe
 	}
 }
 
-u32 m32xSdramWrites[1024];
-u16 m32xSdramCode[1024];
+// The SH-2s' bus. A wait goes on the CPU's bus time, or its DMA's.
 
-static inline __attribute__((always_inline)) void writeSdram(unsigned upper, unsigned lower, u32 address, u16 data) {
-	u16* word = &m32x.sdram[address >> 1 & 0x1ffff];
-	m32xSdramWrites[address >> 8 & 1023]++;
-	if (m32xSdramCode[address >> 8 & 1023] >> (address >> 4 & 15) & 1) {
-		m32xSdramCodeWritten(address);
-	}
-	if (upper) {
-		*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
-	}
-	if (lower) {
-		*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
+static inline void wait(i32* dmaHax, i32 clocks) {
+	if (dmaHax) {
+		*dmaHax += clocks;
+	} else {
+		SH7095_mem_timestamp += clocks;
 	}
 }
 
-// Balanced and Fast: a word a poll reads, so that only the other CPU's writes to it end its wait (see wake).
-static inline void pollRead(struct M32xCpu* c, u32 address) {
-	if (c->pollReadCount < 9) {
-		u32 word = address >> 1;
-		u32 k = 0;
-		while (k < c->pollReadCount && c->pollReads[k] != word) {
-			k++;
-		}
-		if (k == c->pollReadCount) {
-			if (k < 8) {
-				c->pollReads[k] = word;
-			}
-			c->pollReadCount++;
-		}
+// Held up by what only the 68000's side ends (the cartridge while it has it for a DMA, the palette
+// while the picture is drawn): to the piece's end.
+static void stall(i32* dmaHax) {
+	i32* t = dmaHax ? dmaHax : &SH7095_mem_timestamp;
+	if (*t < shEnd) {
+		*t = shEnd;
 	}
 }
 
-static u16 readInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address) {
-	struct SH2* S = &c->sh;
-	// (The VDP's status changes only at the 68000's line events, which wake a parked poll, and in Balanced and
-	// Fast when a fill counting down ends, which a parked poll of it is held short of: see park. The H count
-	// changes only by an SH-2's write, which wakes it: Chaotix's slave waits on a command byte there. The
-	// PWM's queues change at its writes and as it takes samples, which wake a poll of them: pwmRunTo.)
-	bool pwm = address >= 0x4034 && address <= 0x4038;
-	bool polled = arq_genMode != MODE_EXACT && (address == 0x410a || address == 0x4004 || pwm);
-	c->pollPwm |= pwm;
-	if (address > 0x3fff && (address < 0x4020 || address > 0x402f) && (address < 0x06000000 || address > 0x0603ffff)
-	    && (address != 0x410a || m32x.vdp.framebufferWait) && !polled) {
-		c->touches++;
-	} else if (arq_genMode != MODE_EXACT && address > 0x3fff) {
-		pollRead(c, address);
+// The sound up to the SH-2s' time, short of its timer's next request (where the piece ends).
+static void pwmCatchUp(i32* dmaHax) {
+	u64 t = threadAt(dmaHax ? *dmaHax : SH7095_mem_timestamp);
+	const u64 next = pwmNextInterrupt();
+	if (t >= next) {
+		t = next - 1;
 	}
-	if (address <= 0x00003fff) {
-		step(c, 1);
-		return c->boot[address >> 1 & c->bootMask];
+	if (m32x.pwm.thread.clock <= t) {
+		pwmRunTo(t);
 	}
-	if (address >= 0x00004000 && address <= 0x000043ff) {
-		return readInternalIO(c, address, 0);
-	}
-	if (address >= 0x02000000 && address <= 0x03ffffff) {
-		stall(c, false);
-		step(c, 6);
-		return (u16) SH2_OBSERVE(S, mdCartStandardRead(upper, lower, address & 0xffffff, 0));
-	}
-	if (address >= 0x04000000 && address <= 0x05ffffff) {
-		if (SH2_OBSERVE(S, !m32x.vdp.framebufferAccess || framebufferEngaged())) {
+}
+
+static u16 readInternal(unsigned which, u32 address, i32* dmaHax) {
+	wait(dmaHax, 1);
+	if (address >= 0x4200) {
+		if (!m32x.vdp.framebufferAccess) {
 			return 0;
 		}
-		step(c, 5);
-		return (u16) SH2_OBSERVE(S, m32x.vdp.dram[m32x.vdp.bbram + (address >> 1 & 0xffff)]);
+		if (paletteEngaged()) {
+			stall(dmaHax);
+		}
+		wait(dmaHax, 4);
+		return m32x.vdp.cram[address >> 1 & 0xff];
 	}
-	if (address >= 0x06000000 && address <= 0x0603ffff) {
-		return (u16) SH2_OBSERVE(S, m32x.sdram[address >> 1 & 0x1ffff]);
+	if (address >= 0x4030 && address <= 0x4038) {
+		pwmCatchUp(dmaHax);
 	}
+	return readInternalRegister(which, address, 0);
+}
+
+static void writeInternal(unsigned which, unsigned upper, unsigned lower, u32 address, u16 data, i32* dmaHax) {
+	wait(dmaHax, 1);
+	if (address >= 0x4200) {
+		if (!m32x.vdp.framebufferAccess) {
+			return;
+		}
+		if (paletteEngaged()) {
+			stall(dmaHax);
+		}
+		wait(dmaHax, 4);
+		writePalette(upper, lower, address, data);
+		return;
+	}
+	if (address >= 0x4030 && address <= 0x4038) {
+		pwmCatchUp(dmaHax);
+	}
+	writeInternalRegister(which, upper, lower, address, data);
+}
+
+// CS0, 16 bits: the boot ROMs and the registers.
+void m32xBusCs0(unsigned which, u32 A, u32* DB, unsigned size, bool write, i32* dmaHax) {
+	const u32 address = A & 0x07fffffe;
+	if (address <= 0x3fff) {
+		wait(dmaHax, 1);
+		if (!write) {
+			*DB = (*DB & 0xffff0000) | boot[which][address >> 1];
+		}
+	} else if (address <= 0x43ff) {
+		if (write) {
+			writeInternal(which, size == 2 || !(A & 1), size == 2 || (A & 1), address, (u16) *DB, dmaHax);
+		} else {
+			*DB = (*DB & 0xffff0000) | readInternal(which, address, dmaHax);
+		}
+	} else if (!write) {
+		*DB &= 0xffff0000;
+	}
+}
+
+// A word of CS1 (the cartridge, as the 68000 sees it at $000000) or CS2 (the frame buffer drawn on, and
+// its overwrite image at 0x04020000), both 16 bits wide.
+static u16 busWord(u32 address, unsigned upper, unsigned lower, u16 data, bool write, i32* dmaHax) {
+	if (address < 0x04000000) {
+		if (write) {
+			return 0;
+		}
+		if (m32x.dreq.vram) {
+			stall(dmaHax);
+		}
+		wait(dmaHax, 6);
+		return mdCartStandardRead(upper, lower, address & 0xffffff, 0);
+	}
+	if (!m32x.vdp.framebufferAccess || framebufferEngaged()) {
+		return 0;
+	}
+	if (!write) {
+		wait(dmaHax, 5);
+		return m32x.vdp.dram[m32x.vdp.bbram + (address >> 1 & 0xffff)];
+	}
+	address &= 0x0403ffff;
+	bool overwrite = address >= 0x04020000;
+	if (!overwrite && !data && (!upper || !lower)) {
+		return 0;  // a zero byte doesn't go through
+	}
+	wait(dmaHax, 4);
+	writeFramebuffer(upper, lower, address, data, overwrite);
 	return 0;
 }
 
-static bool quietWrite;  // (see sdramSame)
-
-static void writeInternal(struct M32xCpu* c, unsigned upper, unsigned lower, u32 address, u16 data) {
-	struct SH2* S = &c->sh;
-	if (!quietWrite) {
-		c->touches++;
-		wakeAt(c == &m32x.shm ? &m32x.shs : &m32x.shm, c->thread.clock, address, false);
-	}
-	if (address >= 0x00004000 && address <= 0x000043ff) {
-		writeInternalIO(c, upper, lower, address, data);
+// CS1 and CS2, which the bus controller takes for 32 bits wide: a long is two words.
+void m32xBusCs12(unsigned which, u32 A, u32* DB, unsigned size, bool write, i32* dmaHax) {
+	(void) which;
+	A &= 0x07ffffff;
+	if (size == 4) {
+		const u32 address = A & ~3u;
+		const u32 high = busWord(address, 1, 1, (u16) (*DB >> 16), write, dmaHax);
+		const u32 low = busWord(address | 2, 1, 1, (u16) *DB, write, dmaHax);
+		if (!write) {
+			*DB = high << 16 | low;
+		}
 		return;
 	}
-	if (address >= 0x04000000 && address <= 0x05ffffff) {
-		address &= 0x0403ffff;
-		bool overwrite = address >= 0x04020000;
-		if (SH2_OBSERVE(S, !m32x.vdp.framebufferAccess || framebufferEngaged())) {
-			return;
+	const unsigned shift = A & 2 ? 0 : 16;
+	const u16 v = busWord(A & ~1u, size == 2 || !(A & 1), size == 2 || (A & 1), (u16) (*DB >> shift), write, dmaHax);
+	if (!write) {
+		*DB = (*DB & ~(0xffffu << shift)) | (u32) v << shift;
+	}
+}
+
+// CS3: SDRAM, 256 KiB at 0x06000000. Its timing is in the SH-2's bus controller.
+void m32xBusCs3(u32 A, u32* DB, unsigned size, bool write, i32* dmaHax) {
+	if ((A & 0x07fc0000) != 0x06000000) {
+		if (!write) {
+			*DB = 0;
 		}
-		if (!overwrite && !data && (!upper || !lower)) {
-			return;  // a zero byte doesn't go through
-		}
-		step(c, 4);
-		SH2_ONCE(S, writeFramebuffer(upper, lower, address, data, overwrite));
 		return;
 	}
-	if (address >= 0x06000000 && address <= 0x0603ffff) {
-		SH2_ONCE(S, writeSdram(upper, lower, address, data));
-	}
-}
-
-static u32 busReadByte(struct M32xCpu* c, u32 address) {
-	if (address & 1) {
-		return readInternal(c, 0, 1, address & ~1u) & 0xff;
-	}
-	return readInternal(c, 1, 0, address & ~1u) >> 8;
-}
-
-static u32 busReadWord(struct M32xCpu* c, u32 address) {
-	return readInternal(c, 1, 1, address & ~1u);
-}
-
-static u32 busReadLong(struct M32xCpu* c, u32 address) {
-	u32 data = (u32) readInternal(c, 1, 1, (address & ~3u) | 0) << 16;
-	return data | readInternal(c, 1, 1, (address & ~3u) | 2);
-}
-
-// Balanced and Fast: whether a write leaves SDRAM as it was (a stack pushed again with what it held, as a
-// poll that calls a function does each turn). Nothing another part or a poll could see changes, so it isn't
-// counted (see pollSkip) and doesn't wake the other CPU's wait. (The writer's cache, if it held older
-// data, is brought to SDRAM's, which it would be by the next such write anyway.)
-static bool sdramSame(struct M32xCpu* c, u32 address, u32 data, unsigned bytes) {
-	if (arq_genMode == MODE_EXACT || address < 0x06000000 || address > 0x0603ffff) {
-		return false;
-	}
-	const u16* word = &m32x.sdram[address >> 1 & 0x1ffff];
-	bool same = bytes == 4 ? word[0] == (u16) (data >> 16) && word[1] == (u16) data
-	            : bytes == 2 ? *word == (u16) data
-	                         : (u8) (address & 1 ? *word : *word >> 8) == (u8) data;
-	if (same) {
-		c->sh.accesses--;  // (shWrite counted it)
-		quietWrite = true;
-	}
-	return same;
-}
-
-static void busWriteByte(struct M32xCpu* c, u32 address, u32 data) {
-	sdramSame(c, address, data, 1);
-	writeInternal(c, !(address & 1), address & 1, address & ~1u, (u16) (data << 8 | (u8) data));
-	quietWrite = false;
-}
-
-static void busWriteWord(struct M32xCpu* c, u32 address, u32 data) {
-	sdramSame(c, address & ~1u, data, 2);
-	writeInternal(c, 1, 1, address & ~1u, (u16) data);
-	quietWrite = false;
-}
-
-static void busWriteLong(struct M32xCpu* c, u32 address, u32 data) {
-	sdramSame(c, address & ~3u, data, 4);
-	writeInternal(c, 1, 1, (address & ~3u) | 0, (u16) (data >> 16));
-	writeInternal(c, 1, 1, (address & ~3u) | 2, (u16) data);
-	quietWrite = false;
-}
-
-// The 32X's own interrupt asking now: 1 VRES, 2 VINT, 3 HINT, 4 CMD, 5 PWM.
-static unsigned irqPending(const struct M32xCpu* c) {
-	u32 mask = c->sh.regs.SR.I;
-	if (c->vres.active && c->vres.enable) {
-		return 1;
-	}
-	if (c->vint.active && c->vint.enable && mask < 12) {
-		return 2;
-	}
-	if (c->hint.active && c->hint.enable && mask < 10) {
-		return 3;
-	}
-	if (c->cmd.active && c->cmd.enable && mask < 8) {
-		return 4;
-	}
-	if (c->pwm.active && c->pwm.enable && mask < 6) {
-		return 5;
-	}
-	return 0;
-}
-
-// A unit: an interrupt taken, or an instruction with the built-in peripherals' turn after it.
-static void unit(struct M32xCpu* c) {
-	struct SH2* S = &c->sh;
-	if (!SH2_OBSERVE(S, m32x.io.adapterReset)) {
-		step(c, 1000);
-		return;
-	}
-	if (!S->regs.ID) {
-		static const u8 levels[] = { 0, 14, 12, 10, 8, 6 }, vectors[] = { 0, 71, 70, 69, 68, 67 };
-		unsigned irq = (unsigned) SH2_OBSERVE(S, irqPending(c));
-		if (irq && S->regs.PPM == SH2_BRANCH_STEP) {
-			if (irq == 1) {
-				SH2_ONCE(S, c->vres.active = 0);
-			}
-			S->regs.ET = 1;
-			shInterrupt(S, levels[irq], vectors[irq]);
-			return;
-		}
-	}
-	shInstruction(S);
-	shIntcRun(S);
-	shDmacRun(S);
-	SH2_ONCE(S, S->dmac.dreq[1] = 0);
-}
-
-static u8 kinds[65536];
-
-// The rest of a lean unit after its clock.
-static inline void leanFinish(struct SH2* S, unsigned way, u16 opcode) {
-	u32 entry = (S->regs.PC - 4) >> 4 & 63;
-	S->regs.ID = 0;
-	S->cache.lrus[entry] = S->cache.lruUpdate[way][S->cache.lrus[entry]];
-	shExecute(S, opcode);
-	shNextPC(S);
-	S->dmac.dreq[1] = 0;
-}
-
-// Whether the timers' next clock, if they count in it, gives them no interrupt to ask for: what shFrtRun
-// and shWdtRun would find for a single count.
-static inline bool timersQuiet(const struct SH2* S) {
-	static const u8 frtShifts[4] = { 3, 5, 7, 0 }, wdtShifts[8] = { 1, 6, 7, 8, 9, 10, 12, 13 };
-	u32 counts = (S->frt.counter + 1) >> frtShifts[S->frt.tcr.cks];
-	if (counts > 1) {
-		return false;
-	}
-	if (counts) {
-		u32 next = (u32) S->frt.frc + 1;
-		if ((S->frt.tier.ovie & (S->frt.ftcsr.ovf | (next == 0x10000))) | (S->frt.tier.ociae & (S->frt.ftcsr.ocfa | (S->frt.ocra == next)))
-		    | (S->frt.tier.ocibe & (S->frt.ftcsr.ocfb | (S->frt.ocrb == next)))) {
-			return false;
-		}
-	}
-	if (S->wdt.wtcsr.tme && !S->wdt.wtcsr.wtit) {
-		counts = (S->wdt.counter + 1) >> wdtShifts[S->wdt.wtcsr.cks];
-		if (counts > 1 || (counts && S->wdt.wtcnt == 0xff)) {
-			return false;
-		}
-	}
-	return true;
-}
-
-// How many clocks can pass before one leads to a handover, or the timers count to anything more than
-// their counts (a flag, an interrupt or a cleared counter, as shFrtRun and shWdtRun have it).
-// (frt false: the free-running timer left out.)
-static inline u32 timerBudget(const struct M32xCpu* c, u32 budget, bool frt) {
-	static const u8 frtShifts[4] = { 3, 5, 7, 0 }, wdtShifts[8] = { 1, 6, 7, 8, 9, 10, 12, 13 };
-	const struct SH2* S = &c->sh;
-	i64 clocks;
-	if (!frt) {
-		goto wdt;
-	}
-	u32 frc = S->frt.frc, counts = 0x10000 - frc; // the counts before the next one that does more
-	if ((S->frt.tier.ovie & S->frt.ftcsr.ovf) | (S->frt.tier.ociae & S->frt.ftcsr.ocfa) | (S->frt.tier.ocibe & S->frt.ftcsr.ocfb)
-	    | (S->frt.ftcsr.cclra & S->frt.ftcsr.ocfa)) {
-		counts = 1;
-	}
-	if (S->frt.ocra > frc && S->frt.ocra - frc < counts) {
-		counts = S->frt.ocra - frc;
-	}
-	if (S->frt.ocrb > frc && S->frt.ocrb - frc < counts) {
-		counts = S->frt.ocrb - frc;
-	}
-	// (a counter may be past a count if the rate was changed)
-	clocks = ((i64) counts << frtShifts[S->frt.tcr.cks]) - S->frt.counter - 1;
-	budget = clocks < budget ? (clocks > 0 ? (u32) clocks : 0) : budget;
-wdt:
-	if (S->wdt.wtcsr.tme && !S->wdt.wtcsr.wtit) {
-		clocks = ((i64) (0x100 - S->wdt.wtcnt) << wdtShifts[S->wdt.wtcsr.cks]) - S->wdt.counter - 1;
-		budget = clocks < budget ? (clocks > 0 ? (u32) clocks : 0) : budget;
-	}
-	return budget;
-}
-
-static inline u32 leanBudget(const struct M32xCpu* c) {
-	if (arq_genMode != MODE_EXACT) {
-		// (Fast: up to the 68000's clock, at which it hands back: see fastHandover)
-		u64 m68k = md.cpuThread.clock > c->thread.clock ? shClocks(c, md.cpuThread.clock - c->thread.clock) : 0;
-		u32 sync = c->cyclesUntilSh2Sync > 1 ? (u32) c->cyclesUntilSh2Sync - 1 : 0;
-		return timerBudget(c, m68k < sync ? (u32) m68k : sync, true);
-	}
-	i32 sync = c->cyclesUntilSh2Sync < c->cyclesUntilM68kSync ? c->cyclesUntilSh2Sync : c->cyclesUntilM68kSync;
-	return timerBudget(c, sync > 1 ? (u32) sync - 1 : 0, true);
-}
-
-// Fast: a wait that turns every per clocks with nothing changing, parked: on in whole turns, short of its
-// timers' events and about a frame at most, then over to the part behind. Anything that could end the wait
-// (wake: the other one's writes, the 68000's to the 32X, an interrupt asked for) puts it back to its first
-// turn after. False if no turn fits.
-static inline u64 pwmNextInterrupt(void);
-
-static bool park(struct M32xCpu* c, u32 per, u32 turns, u32 reg, bool poll) {
-	struct SH2* S = &c->sh;
-	// (Only the timers' interrupts end the wait: their counts and flags aren't looked at in it.)
-	u32 limit = timerBudget(c, 1 << 19, S->frt.tier.ovie | S->frt.tier.ociae | S->frt.tier.ocibe);
-	if (arq_genMode != MODE_EXACT) {
-		// (Balanced and Fast bring the PWM up only now and then: it is brought up to this CPU when its next
-		// interrupt is due, which then ends the wait, and else the wait goes no further than that interrupt)
-		u64 pwm = pwmNextInterrupt();
-		if (pwm != ~0ull && pwm <= c->thread.clock && m32x.pwm.thread.clock <= c->thread.clock) {
-			pwmRunTo(c->thread.clock);
-			if (irqPending(c)) {
-				return false;
-			}
-			pwm = pwmNextInterrupt();
-		}
-		if (pwm != ~0ull && pwm > c->thread.clock) {
-			u64 until = shClocks(c, pwm - c->thread.clock) + 1;
-			limit = until < limit ? (u32) until : limit;
-		}
-	}
-	if (poll && m32x.vdp.framebufferWait > 0) {
-		// (A fill counting down ends in its own time, not at a write: a poll of the VDP's status is parked up
-		// to the turn that sees it end.)
-		bool status = c->pollReadCount > 8;
-		for (u32 k = 0; k < c->pollReadCount && k < 8; k++) {
-			status |= c->pollReads[k] == 0x410a >> 1;
-		}
-		if (status) {
-			u32 end = (u32) m32x.vdp.framebufferWait + per - 1;
-			limit = end < limit ? end : limit;
-		}
-	}
-	u32 fit = limit / per;
-	u32 clocks = (turns < fit ? turns : fit) * per;
-	if (!clocks) {
-		return false;
-	}
-	c->parked = true;
-	c->parkPer = per;
-	c->parkTurns = clocks / per;
-	c->parkReg = reg;
-	// (a poll's reads, from its last turn; a countdown or a wait for an interrupt reads nothing, so no write
-	// ends it: only an interrupt, whose wake is always)
-	c->parkReadCount = poll ? c->pollReadCount : 0;
-	c->parkPwm = poll && c->pollPwm;
-	memcpy(c->parkReads, c->pollReads, sizeof(c->parkReads));
-	c->parkCounts = poll && c->pollCountStep && c->pollWrites;
-	if (c->parkCounts) {
-		c->parkCountAt = c->pollCountAt, c->parkCountSize = c->pollCountSize;
-		c->parkCountData = c->pollCountData, c->parkCountStep = c->pollCountStep;
-		parkCountTo(c, c->parkTurns);  // (as all its turns leave it: see wake)
-	}
-	if (reg < 16) {
-		c->parkCount = S->regs.R[reg];
-		S->regs.R[reg] -= clocks / per;
-	}
-	c->parkClock = c->thread.clock;
-	c->parkSh2Sync = c->cyclesUntilSh2Sync;
-	c->parkFrt = S->frt;
-	c->parkWdt = S->wdt;
-	advance(c, clocks);
-	c->cyclesUntilSh2Sync = 0;
-	return true;
-}
-
-// A poll that counts its turns: its word as the turns parked over so far leave it, written as its own
-// write would be (through its cache), without waking anything.
-static void parkCountTo(struct M32xCpu* c, u32 turns) {
-	u32 size = c->parkCountSize, at = c->parkCountAt;
-	u32 data = c->parkCountData + turns * c->parkCountStep;
-	data &= size == SH2_BYTE ? 0xffu : size == SH2_WORD ? 0xffffu : ~0u;
-	if (at >> 29 == SH2_AREA_CACHED) {
-		shCacheWrite(&c->sh, size, at, data);
-	}
-	at &= 0x1fffffff;
-	if (size == SH2_BYTE) {
-		writeSdram(!(at & 1), at & 1, at & ~1u, (u16) (data << 8 | data));
-	} else if (size == SH2_WORD) {
-		writeSdram(1, 1, at & ~1u, (u16) data);
-	} else {
-		writeSdram(1, 1, (at & ~3u) | 0, (u16) (data >> 16));
-		writeSdram(1, 1, (at & ~3u) | 2, (u16) data);
-	}
-}
-
-// Something at clock t that could end a parked CPU's wait.
-static void wake(struct M32xCpu* c, u64 t) {
-	if (!c->parked) {
-		return;
-	}
-	c->parked = false;
-	if (c->thread.clock <= t) {
-		return;
-	}
-	u64 per = (u64) c->parkPer * c->thread.scalar;
-	u64 turns = t > c->parkClock ? (t - c->parkClock + per - 1) / per : 0;
-	if (turns >= c->parkTurns) {
-		return;  // (after the turns parked over)
-	}
-	c->thread.clock = c->parkClock;
-	c->cyclesUntilSh2Sync = c->parkSh2Sync;
-	c->sh.frt = c->parkFrt;
-	c->sh.wdt = c->parkWdt;
-	if (c->parkReg < 16) {
-		c->sh.regs.R[c->parkReg] = c->parkCount - (u32) turns;
-	}
-	if (c->parkCounts) {
-		parkCountTo(c, (u32) turns);
-	}
-	advance(c, (u32) turns * c->parkPer);
-}
-
-// A change at clock t to a word of the bus (the other CPU's write, the VDP's status): it ends a parked poll
-// only if the poll reads it, or always. (A poll sees SDRAM it has cached as its cache holds it, which the
-// other's write doesn't change.)
-static void wakeAt(struct M32xCpu* c, u64 t, u32 address, bool always) {
-	if (c->parked && !always && c->parkReadCount <= 8) {
-		u32 word = address >> 1;
-		bool read = false;
-		for (u32 k = 0; k < c->parkReadCount; k++) {
-			read |= c->parkReads[k] == word;
-		}
-		if (!read) {
-			return;
-		}
-	}
-	wake(c, t);
-}
-
-static void wakeBoth(u64 t) {
-	wake(&m32x.shm, t);
-	wake(&m32x.shs, t);
-}
-
-void m32xClocksReduced(u64 reduce) {
-	struct M32xCpu* const cpus[] = { &m32x.shm, &m32x.shs };
-	for (int n = 0; n < 2; n++) {
-		struct M32xCpu* c = cpus[n];
-		u64 per = (u64) c->parkPer * c->thread.scalar;
-		u64 turns = c->parked && c->parkClock < reduce ? (reduce - c->parkClock + per - 1) / per : 0;
-		if (turns >= c->parkTurns) {
-			c->parked = false;  // (the frame began after the turns parked over)
-		} else if (turns) {
-			// Still parked: from its first turn in the new frame instead.
-			struct SH2* S = &c->sh;
-			c->parkTurns -= (u32) turns;
-			u32 clocks = (u32) turns * c->parkPer;
-			struct FRT frt = S->frt;
-			struct WDT wdt = S->wdt;
-			S->frt = c->parkFrt;
-			S->wdt = c->parkWdt;
-			shFrtRun(S, clocks);
-			shWdtRun(S, clocks);
-			c->parkFrt = S->frt;
-			c->parkWdt = S->wdt;
-			S->frt = frt;
-			S->wdt = wdt;
-			c->parkClock += turns * per;
-			c->parkCount -= (u32) turns;
-			c->parkCountData += (u32) turns * c->parkCountStep;
-			c->parkSh2Sync -= (i32) clocks;
-		}
-		c->parkClock = c->parkClock >= reduce ? c->parkClock - reduce : 0;
-		if (c->pollClock < reduce) {
-			c->pollLeft = 0;
-		}
-		c->pollClock = c->pollClock >= reduce ? c->pollClock - reduce : 0;
-	}
-}
-
-// Whether the rest of a lean unit after its clock would be lean still: nothing for the exception handler,
-// the interrupt controller or the DMA controller.
-static inline bool leanResumable(const struct SH2* S) {
-	return !S->exceptions && !shDmacReady(S, 0) && !shDmacReady(S, 1)
-	       && !(S->frt.pendingOutputIRQ | S->dmac.pendingIRQ | S->wdt.pendingIRQ | S->sci.pendingTransmitEmptyIRQ | S->sci.pendingReceiveFullIRQ);
-}
-
-// A countdown loop about to branch back (at its bf or bf/s, T clear): "dt Rn; bf" after nops, or
-// "tst Rn,Rn; bf/s; add #-1,Rn", all in one cache line. Each turn (per clocks, one an instruction) only
-// counts Rn down by one: turns that leave it above zero can be done at once.
-static bool countdown(const struct SH2* S, const union SH2CacheLine* l, u32 address, u16 opcode, u32* n, u32* per) {
-	if (S->regs.SR.T || !(opcode & 0x80) || m32x.trace) {
-		return false;
-	}
-	u32 head = address + 4 + (u32) (i32) (s8) opcode * 2;
-	if ((head & ~15u) != (address & ~15u)) {
-		return false;
-	}
-	*per = (address - head) / 2 + 1;
-	if ((opcode >> 8) == 0x8b) {
-		u16 dt = (u16) shLineRead(l, SH2_WORD, address - 2);
-		if (head == address || (dt & 0xf0ff) != 0x4010) {
-			return false;
-		}
-		for (u32 a = head; a < address - 2; a += 2) {
-			if (shLineRead(l, SH2_WORD, a) != 0x0009) {
-				return false;
-			}
-		}
-		*n = dt >> 8 & 15;
-		return true;
-	}
-	u16 tst = (u16) shLineRead(l, SH2_WORD, head);
-	if (head + 2 != address || ((address + 2) & 15) == 0 || (tst & 0xf00f) != 0x2008 || (tst >> 4 & 15) != (tst >> 8 & 15)) {
-		return false;
-	}
-	*n = tst >> 8 & 15;
-	*per = 3;
-	return shLineRead(l, SH2_WORD, address + 2) == (0x70ff | *n << 8);
-}
-
-// Waiting on an interrupt: "bra" to itself and a nop.
-static bool braToItself(const union SH2CacheLine* l, u32 address, u16 opcode) {
-	return opcode == 0xaffe && (address & 15) != 14 && !m32x.trace && shLineRead(l, SH2_WORD, address + 2) == 0x0009;
-}
-
-static int leanRun(struct M32xCpu* c);
-
-// The other SH-2 (o), stopped in a lean unit's clock to let this one (c) catch up, now behind it: run
-// here while c waits in its own clock step, for as long as it does only lean units, which nothing outside
-// it sees. That is what switching to it would come to, without the switch. True when it hands back to
-// c; false when it comes to more than lean units (it stops where it would have, and is run as itself).
-static bool catchUp(struct M32xCpu* o, struct M32xCpu* c) {
-	struct SH2* S = &o->sh;
-	if (o->waiting != &c->thread || !o->running || !o->leanStep || !leanResumable(S)) {
-		return false;
-	}
-	o->waiting = NULL;
-	o->nested = true;
-	u32 address = S->regs.PC - 4;
-	int way = shCachePeek(S, address);
-	u16 opcode = (u16) shLineRead(&S->cache.lines[(u32) way << 6 | (address >> 4 & 63)], SH2_WORD, address);
-	int r = stepTry(o, 1);
-	if (!r) {
-		o->leanStep = false;
-		o->running = false;
-		leanFinish(S, (unsigned) way, opcode);
-		r = leanRun(o);
-	}
-	o->nested = false;
-	return r == STEP_TO_OTHER;
-}
-
-// Units that can't stop partway, done without the log, for as long as they come: instructions from the
-// cache that touch only the registers, in clocks that lead to no handover, with no interrupt to take
-// before them and nothing for the interrupt or DMA controllers to do after them. What else a unit looks
-// at can't change while only these run. It comes to a unit that isn't lean (STEP_DONE), or, when it is
-// run by the other SH-2 (nested), to a handover.
-static int leanRun(struct M32xCpu* c) {
-	struct SH2* S = &c->sh;
-	if (!m32x.io.adapterReset || !leanResumable(S)) {
-		return STEP_DONE;
-	}
-	u32 line = 1; // the cache line found last, and its way
-	int way = -1;
-	u32 mask = 16; // the interrupt mask irq was found for
-	unsigned irq = 0;
-	while (true) {
-		// As many as the budget allows, with their clocks and the timers' counts all at once after.
-		u32 budget = leanBudget(c), used = 0;
-		for (; used < budget; ++used) {
-			if (!S->regs.ID && S->regs.PPM == SH2_BRANCH_STEP) {
-				if (S->regs.SR.I != mask) {
-					mask = S->regs.SR.I;
-					irq = irqPending(c);
-				}
-				if (irq) {
-					break;
-				}
-			}
-			u32 address = S->regs.PC - 4;
-			if ((address & ~15u) != line) {
-				way = address >> 29 == SH2_AREA_CACHED ? shCachePeek(S, address) : -1;
-				if (way < 0) {
-					break;
-				}
-				line = address & ~15u;
-			}
-			u16 opcode = (u16) shLineRead(&S->cache.lines[(u32) way << 6 | (address >> 4 & 63)], SH2_WORD, address);
-			if (kinds[opcode] != SH2_KIND_REGISTERS && (kinds[opcode] != SH2_KIND_REGISTERS_OUTSIDE_SLOT || S->regs.PPM != SH2_BRANCH_STEP)) {
-				break;
-			}
-			if (m32x.trace) {
-				m32x.trace(c == &m32x.shs, S->regs.PC, S->regs.R[0] ^ S->regs.R[15] ^ S->regs.PR);
-			}
-			if ((opcode & 0xfb00) == 0x8b00 || opcode == 0xaffe) {
-				const union SH2CacheLine* l = &S->cache.lines[(u32) way << 6 | (address >> 4 & 63)];
-				u32 n = 16, per = 2;
-				if (opcode == 0xaffe ? braToItself(l, address, opcode) : countdown(S, l, address, opcode, &n, &per)) {
-					u32 turns = n < 16 ? S->regs.R[n] - 1 : ~0u;
-					if (arq_genMode != MODE_EXACT && !c->nested && turns) {
-						// (Fast: parked instead, on past the others)
-						advance(c, used);
-						used = 0;
-						if (park(c, per, turns, n, false)) {
-							return STEP_DONE;
-						}
-						budget = leanBudget(c);
-						if (!budget) {
-							return STEP_DONE;
-						}
-					}
-					u32 fit = (budget - used - 1) / per;
-					turns = turns < fit ? turns : fit;
-					if (n < 16) {
-						S->regs.R[n] -= turns;
-					}
-					used += turns * per;
-				}
-			}
-			leanFinish(S, (unsigned) way, opcode);
-		}
-		if (used) {
-			advance(c, used);
-		}
-		if (used < budget || (arq_genMode != MODE_EXACT && !budget)) {
-			return STEP_DONE;
-		}
-		if (arq_genMode != MODE_EXACT) {
-			continue;
-		}
-		// Then one at a time, the timers counting or a handover coming in its clock.
-		if (!S->regs.ID && S->regs.PPM == SH2_BRANCH_STEP) {
-			if (S->regs.SR.I != mask) {
-				mask = S->regs.SR.I;
-				irq = irqPending(c);
-			}
-			if (irq) {
-				return STEP_DONE;
-			}
-		}
-		if (!timersQuiet(S)) {
-			return STEP_DONE;
-		}
-		u32 address = S->regs.PC - 4;
-		if ((address & ~15u) != line) {
-			way = address >> 29 == SH2_AREA_CACHED ? shCachePeek(S, address) : -1;
-			if (way < 0) {
-				return STEP_DONE;
-			}
-			line = address & ~15u;
-		}
-		u32 entry = address >> 4 & 63;
-		u16 opcode = (u16) shLineRead(&S->cache.lines[(u32) way << 6 | entry], SH2_WORD, address);
-		if (kinds[opcode] != SH2_KIND_REGISTERS && (kinds[opcode] != SH2_KIND_REGISTERS_OUTSIDE_SLOT || S->regs.PPM != SH2_BRANCH_STEP)) {
-			return STEP_DONE;
-		}
-		if (m32x.trace) {
-			m32x.trace(c == &m32x.shs, S->regs.PC, S->regs.R[0] ^ S->regs.R[15] ^ S->regs.PR);
-		}
-		if (c->cyclesUntilSh2Sync > 1 && c->cyclesUntilM68kSync > 1) {
-			advance(c, 1);
-		} else if (arq_genMode != MODE_EXACT) {
-			return STEP_DONE;  // the handover, between units (run)
+	if (!write) {
+		*DB = ne16_rbo_be32(m32xSdram, A & 0x3fffc);
+	} else if (size == 4) {
+		if (dmaHax) {
+			sh2CodeWrite(A & ~3u, 4);
 		} else {
-			// A handover may come of the clock: the unit as run would leave it, with what it looked at.
-			c->start = S->regs;
-			c->startExceptions = S->exceptions;
-			c->running = true;
-			c->at = 0;
-			logged(c, 1);
-			if (!S->regs.ID) {
-				logged(c, irqPending(c));
-			}
-			c->leanStep = true;
-			int r = stepTry(c, 1);
-			if (r) {
-				if (c->nested) {
-					return r;
-				}
-				YIELD_JUMP(c->yield);
-			}
-			c->leanStep = false;
-			c->running = false;
+			sh2CodeWriteCpu(A & ~3u, 4);
 		}
-		leanFinish(S, (unsigned) way, opcode);
-	}
-}
-
-// Fast: the handovers stepTry would have made in the unit's clocks, made after it, where nothing is left
-// to run again.
-static void fastHandover(struct M32xCpu* c) {
-	// The 68000 first, as soon as it is passed: running on ahead of it, the SH-2s see its writes late (and
-	// handing over to each other first, two of them could go on ahead of it for ever).
-	if (md.cpuThread.clock < c->thread.clock) {
-		c->waiting = &md.cpuThread;
-		c->touches++;
-		YIELD_JUMP(c->yield);
-	}
-	if (c->cyclesUntilSh2Sync <= 0) {
-		c->cyclesUntilSh2Sync = 1024;
-		struct M32xCpu* other = c == &m32x.shm ? &m32x.shs : &m32x.shm;
-		if (other->thread.clock < c->thread.clock && !other->parked) {  // (a parked one waits for the 68000)
-			c->waiting = &other->thread;
-			c->handedOver = true;
-			c->touches++;  // (what it polls may change meanwhile)
-			YIELD_JUMP(c->yield);
+		ne16_wbo_be32(m32xSdram, A & 0x3fffc, *DB);
+	} else {
+		const u32 v = *DB >> (((A & 3) ^ (4 - size)) << 3);
+		if (dmaHax) {
+			sh2CodeWrite(A, size);
+		} else {
+			sh2CodeWriteCpu(A, size);
+		}
+		if (size == 1) {
+			ne16_wbo_be8(m32xSdram, A & 0x3ffff, (u8) v);
+		} else {
+			ne16_wbo_be16(m32xSdram, A & 0x3fffe, (u16) v);
 		}
 	}
-	c->parked = false;  // (it runs on: what it parked over is done)
 }
 
-// Fast: whether nothing between units has work for the CPU, so a block can run or a poll be parked.
-// (As leanResumable, but a DMA channel armed for a request that hasn't come, which moves nothing, doesn't
-// count: the request comes between runs, from the PWM, whose next one ends a run or a wait, or the 68000,
-// which wakes a wait.)
-static bool fastResumable(const struct SH2* S) {
-	return !S->exceptions && shDmacReady(S, 0) != 1 && shDmacReady(S, 1) != 1
-	       && !(S->frt.pendingOutputIRQ | S->dmac.pendingIRQ | S->wdt.pendingIRQ | S->sci.pendingTransmitEmptyIRQ | S->sci.pendingReceiveFullIRQ);
-}
+// Running them.
 
-// Whether two register files are alike (inline: a call of memcmp costs more than the compare).
-static inline bool sameRegisters(const struct SH2Registers* a, const struct SH2Registers* b) {
-	_Static_assert(sizeof(*a) % 8 == 0, "registers in words of 8 bytes");
-	u64 differ = 0;
-	for (size_t n = 0; n < sizeof(*a); n += 8) {
-		u64 x, y;
-		memcpy(&x, (const u8*) a + n, 8);
-		memcpy(&y, (const u8*) b + n, 8);
-		differ |= x ^ y;
-	}
-	return !differ;
-}
-
-// Fast: a poll of what only another part can change (the comm registers, SDRAM, the cache) reads the same
-// until another part runs. A CPU back at a unit within 16 of it with the same registers, no other bus
-// access or handover in between and nothing to take is in such a loop: it is parked, or hands over now to
-// the part behind it.
-static void pollSkip(struct M32xCpu* c) {
-	struct SH2* S = &c->sh;
-	if (S->regs.PC != c->pollHead) {
-		if (c->pollLeft && --c->pollLeft) {
+// Their DMA events due by eff (as sat.c's handlers take them).
+static void dmaEvents(i32 eff) {
+	while (true) {
+		const unsigned n = m32x.dmaAt[1] < m32x.dmaAt[0];
+		const i32 et = m32x.dmaAt[n];
+		if (et > eff) {
 			return;
 		}
-	} else if (c->pollLeft && !m32x.trace && sameRegisters(&S->regs, &c->pollRegs) && fastResumable(S) && !irqPending(c)) {
-		// (nothing touched in its turn, or only the word it counts its turns in: writes to one word of SDRAM,
-		// the last of what it wrote the turn before by the same step as then, which no poll of the other CPU
-		// reads)
-		u32 moved = c->touches + S->accesses - c->pollTouches;
-		bool counts = false;
-		if (moved && c->pollWriteSize < 3 && moved == c->pollWrites * (c->pollWriteSize == SH2_LONG ? 3u : 2u) && c->pollCountStep
-		    && c->pollWriteAt == c->pollCountAt && c->pollWriteSize == c->pollCountSize) {
-			u32 mask = c->pollWriteSize == SH2_BYTE ? 0xffu : c->pollWriteSize == SH2_WORD ? 0xffffu : ~0u;
-			struct M32xCpu* o = c == &m32x.shm ? &m32x.shs : &m32x.shm;
-			bool read = o->parked && o->parkReadCount > 8;
-			for (u32 k = 0; o->parked && k < o->parkReadCount && k < 8; k++) {
-				read |= o->parkReads[k] >> 1 == (c->pollWriteAt & 0x1fffffff) >> 2;
-			}
-			counts = ((c->pollWriteData - c->pollCountData) & mask) == c->pollCountStep && !read;
-			if (counts) {
-				c->pollCountData = c->pollWriteData;
-			}
-		}
-		u64 per = shClocks(c, c->thread.clock - c->pollClock);
-		if ((moved && !counts) || !per || per > 256 || !park(c, (u32) per, ~0u, 16, true)) {
-			if (!moved || counts) {
-				c->cyclesUntilSh2Sync = 0;  // over to the one behind after this unit
-			}
-		}
-	}
-	// (the word its turn wrote, if one: the step from the turn before's)
-	bool one = c->pollWrites && c->pollWriteSize < 3;
-	if (one && c->pollWriteAt == c->pollCountAt && c->pollWriteSize == c->pollCountSize) {
-		u32 mask = c->pollWriteSize == SH2_BYTE ? 0xffu : c->pollWriteSize == SH2_WORD ? 0xffffu : ~0u;
-		c->pollCountStep = (c->pollWriteData - c->pollCountData) & mask;
-	} else {
-		c->pollCountStep = 0;
-	}
-	c->pollCountAt = one ? c->pollWriteAt : ~0u;
-	c->pollCountSize = c->pollWriteSize;
-	c->pollCountData = c->pollWriteData;
-	c->pollWrites = 0;
-	c->pollHead = S->regs.PC;
-	c->pollLeft = 16;
-	c->pollTouches = c->touches + S->accesses;
-	c->pollClock = c->thread.clock;
-	c->pollRegs = S->regs;
-	c->pollReadCount = 0;
-	c->pollPwm = false;
-}
-
-#include "m32xjit.inc"
-
-// Units for ever: it leaves by a jump out, and comes back to the unit it left.
-static NOINLINE void run(struct M32xCpu* c) {
-	c->parked = false;
-	while (true) {
-		if (c->running && c->leanStep) {
-			// Back to a lean unit's clock: the rest of it is lean too, unless what it looks at after the
-			// clock changed while it was away.
-			struct SH2* S = &c->sh;
-			c->leanStep = false;
-			if (leanResumable(S)) {
-				int way = shCachePeek(S, S->regs.PC - 4);
-				u16 opcode = (u16) shLineRead(&S->cache.lines[(u32) way << 6 | ((S->regs.PC - 4) >> 4 & 63)], SH2_WORD, S->regs.PC - 4);
-				c->leanStep = true;
-				stepNow(c, 1);
-				c->leanStep = false;
-				c->running = false;
-				leanFinish(S, (unsigned) way, opcode);
-				continue;
-			}
-		}
-		if (c->running) {
-			c->sh.regs = c->start;
-			c->sh.exceptions = c->startExceptions;
-		} else {
-			if (arq_genMode != MODE_EXACT && fastUnits(c)) {
-				fastHandover(c);
-				continue;
-			}
-			leanRun(c);
-			if (m32x.trace) {
-				m32x.trace(c == &m32x.shs, c->sh.regs.PC, c->sh.regs.R[0] ^ c->sh.regs.R[15] ^ c->sh.regs.PR);
-			}
-			c->start = c->sh.regs;
-			c->startExceptions = c->sh.exceptions;
-			c->running = true;
-			c->done = 0;
-		}
-		c->at = 0;
-		unit(c);
-		c->running = false;
-		if (arq_genMode != MODE_EXACT) {
-			fastHandover(c);
-		}
+		m32x.dmaAt[n] = et < SH7095_mem_timestamp ? SH7095_mem_timestamp : SH7095_BusLock ? et + 1 : sh2DmaUpdate(&CPU[n], et);
 	}
 }
 
-// What ares's scheduler does when the 68000 switches to an SH-2: it runs, perhaps the other one runs in
-// its turn, and so on until one of them hands back to the 68000.
-static void resume(struct M32xCpu* volatile c) {
-	while (true) {
-		if (c->waiting == &md.cpuThread) {
-			if (md.cpuThread.clock < c->thread.clock) {
-				return;
-			}
-		} else if (c->waiting) {
-			struct M32xCpu* other = c == &m32x.shm ? &m32x.shs : &m32x.shm;
-			if (!other->parked && (c->handedOver || other->thread.clock < c->thread.clock)) {
-				c->handedOver = false;
-				c = other;
-				continue;
-			}
-		}
-		c->waiting = NULL;
-		if (!YIELD_SET(c->yield)) {
-			run(c);
-		}
+// A piece: on to a time of the threads' (an instruction may take them a little past it).
+static void run(u64 until) {
+	if (until <= m32x.thread.clock) {
+		return;
 	}
+	const u64 scalar = m32x.thread.scalar;
+	u64 span = (until - m32x.thread.clock + scalar - 1) / scalar;
+	shEnd = m32x.shTs + (i32) (span < 0x1000000 ? span : 0x1000000);
+	shRunning = true;
+	i32 eff;
+	do {
+		shNext = shEnd < m32x.dmaAt[0] ? shEnd : m32x.dmaAt[0];
+		shNext = shNext < m32x.dmaAt[1] ? shNext : m32x.dmaAt[1];
+		eff = sh2RunSlice(&shNext);
+		dmaEvents(eff);
+	} while (eff < shEnd);
+	shRunning = false;
+	m32x.thread.clock += (u64) (eff - m32x.shTs) * scalar;
+	m32x.shTs = eff;
+	shEnd = eff;
 }
 
-// When the PWM next asks the SH-2s for samples (its timer's interrupt), or ~0 if it won't.
-static inline __attribute__((always_inline)) u64 pwmNextInterrupt(void) {
-	if (m32x.pwm.cycle == 1 || !(((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
-		return ~0ull;
-	}
-	u32 clocks = (m32x.pwm.cycle - 1u) & 0xfff;
-	clocks += !clocks;
-	u32 steps = (((m32x.pwm.timer - 1u) & 15) - m32x.pwm.periods) & 15;
-	return m32x.pwm.thread.clock + m32x.pwm.thread.scalar * clocks * steps;
+// The mode, and the recompiler set up for it.
+static void modeSet(void) {
+	m32xSh2Mode = arq_genMode == MODE_EXACT ? SH2_MODE_EXACT : arq_genMode == MODE_BALANCED ? SH2_MODE_BALANCED : SH2_MODE_FAST;
+	sh2JitInit(&shNext);
+	sh2JitEnable(m32xJitOn);
+	setUp = arq_genMode;
 }
 
-static void sync(void) {
-	while (m32x.shm.thread.clock < md.cpuThread.clock) {
-		resume(&m32x.shm);
+// The SH-2s' timestamps from 0 again, where they are (m32x.thread's clock was put back with the rest).
+static void rebase(void) {
+	sh2ParkSync();
+	const i32 shift = m32x.shTs;
+	SH7095_mem_timestamp -= shift;
+	for (unsigned n = 0; n < 2; ++n) {
+		sh2AdjustTS(&CPU[n], -shift);
+		if (m32x.dmaAt[n] != SH2_TS_DISABLED) {
+			m32x.dmaAt[n] -= shift;
+		}
 	}
-	while (m32x.shs.thread.clock < md.cpuThread.clock) {
-		resume(&m32x.shs);
-	}
-	if (m32x.pwm.thread.clock < md.cpuThread.clock) {
-		pwmRun();
-	}
+	m32x.fillUntil = m32x.fillUntil > shift ? m32x.fillUntil - shift : 0;
+	m32x.shTs = shEnd = 0;
+	sh2SlaveSettle();  // (as a state saved here has it)
 }
+
+// The clocks put back at frames' ends while the SH-2s ran (a status read of theirs ran the VDP to one).
+static u64 putBack;
 
 void m32xSync(void) {
-	sync();
+	if (shRunning) {
+		return;
+	}
+	if (setUp != arq_genMode) {
+		sh2SlaveSettle();
+		sh2CachePurge(&CPU[0]);
+		sh2CachePurge(&CPU[1]);
+		modeSet();
+	}
+	while (m32x.thread.clock < md.cpuThread.clock) {
+		const u64 now = md.cpuThread.clock;
+		const u64 irq = pwmNextInterrupt();
+		u64 until = irq < now ? irq : now;
+		const bool atIrq = until == irq;
+		if (m32x.io.adapterReset) {
+			putBack = 0;
+			run(until);
+			if (putBack) {
+				until -= putBack;
+				rebase();
+			}
+		} else if (until > m32x.thread.clock) {
+			m32x.thread.clock = until;  // held in reset: their time stands still
+		}
+		if (m32x.pwm.thread.clock < until || (atIrq && m32x.pwm.thread.clock == until)) {
+			pwmRunTo(until);
+		}
+	}
+	if (m32x.pwm.thread.clock < md.cpuThread.clock) {
+		pwmRunTo(md.cpuThread.clock);
+	}
 }
 
-static void cpuReset(struct M32xCpu* c, bool reset) {
-	shPower(&c->sh, reset);
-	memset(&c->pwm, 0, sizeof(c->pwm));
-	memset(&c->cmd, 0, sizeof(c->cmd));
-	memset(&c->hint, 0, sizeof(c->hint));
-	memset(&c->vint, 0, sizeof(c->vint));
-	memset(&c->vres, 0, sizeof(c->vres));
-	c->vres.enable = 1;
-	// Whatever it was in the middle of is dropped.
-	c->running = false;
-	c->leanStep = false;
-	c->nested = false;
-	c->handedOver = false;
-	c->stage = 0;
-	c->waiting = NULL;
+// Every clock was put back at a frame's end (m32x.thread and the sound's among them): the SH-2s'
+// timestamps start again from where they are, once they've stopped.
+void m32xClocksReduced(u64 reduce) {
+	if (shRunning) {
+		putBack += reduce;
+		return;
+	}
+	rebase();
+}
+
+// Power and reset.
+
+// In each of the eight areas: a fetch reads through the map whatever the address (one with bit 31 set
+// takes its word from the cache after).
+static void mapPages(u32 start, u32 end, u16* memory, u32 length) {
+	for (u64 base = 0; base < 0x100000000; base += 0x20000000) {
+		for (u64 a = start; a <= end; a += 0x10000) {
+			SH7095_FastMap[(base + a) >> 16] = (uintptr_t) memory + (a - start) % length - (base + a);
+		}
+	}
+}
+
+// The cartridge's ROM the SH-2s read as plain memory: up to its end or its save memory, 4 MiB at most.
+static u32 romPlain(void) {
+	const struct MdCart* c = &md.cart;
+	if (!c->rom || c->board != MD_BOARD_STANDARD) {
+		return 0;
+	}
+	u32 end = c->romSize * 2 < 0x400000 ? c->romSize * 2 : 0x400000;
+	if ((c->ramMode || c->m24c) && c->sramAddr < end) {
+		end = c->sramAddr;
+	}
+	return end & ~0xffffu;
+}
+
+static void cpuReset(bool powerOn) {
+	sh2SlaveSettle();
+	for (unsigned n = 0; n < 2; ++n) {
+		memset(&m32x.cpu[n], 0, sizeof(m32x.cpu[n]));
+		m32x.cpu[n].vres.enable = 1;
+		sh2Reset(&CPU[n], powerOn, false);
+		irqUpdate(n);
+	}
 }
 
 void m32xLoad(const u8* vectors, const u8* master, const u8* slave) {
-	for (u32 opcode = 0; opcode < 65536; ++opcode) {
-		kinds[opcode] = shKind((u16) opcode);
-	}
 	for (int n = 0; n < 128; ++n) {
 		m32x.vectors[n] = (u16) (vectors[n * 2] << 8 | vectors[n * 2 + 1]);
 	}
-	for (int n = 0; n < 1024; ++n) {
-		m32x.shm.boot[n] = (u16) (master[n * 2] << 8 | master[n * 2 + 1]);
+	memset(boot, 0, sizeof(boot));
+	for (int n = 0; n < 0x2000; ++n) {
+		boot[0][n] = (u16) (master[(n & 1023) * 2] << 8 | master[(n & 1023) * 2 + 1]);
+		boot[1][n] = (u16) (slave[(n & 511) * 2] << 8 | slave[(n & 511) * 2 + 1]);
 	}
-	for (int n = 0; n < 512; ++n) {
-		m32x.shs.boot[n] = (u16) (slave[n * 2] << 8 | slave[n * 2 + 1]);
-	}
-	m32x.shm.bootMask = 1023;
-	m32x.shs.bootMask = 511;
+	m32xBootMap[0] = (uintptr_t) boot[0];
+	m32xBootMap[1] = (uintptr_t) boot[1];
 }
 
 void m32xPower(bool reset) {
-	m32xJitFlush();
-	memset(m32x.sdram, 0, sizeof(m32x.sdram));
-	threadFrequency(&m32x.shm.thread, md.frequency / 7.0 * 3.0);
-	threadFrequency(&m32x.shs.thread, md.frequency / 7.0 * 3.0);
-	cpuReset(&m32x.shm, reset);
-	cpuReset(&m32x.shs, reset);
+	threadFrequency(&m32x.thread, md.frequency / 7.0 * 3.0);
+	if (!reset) {
+		sh2SlaveSettle();
+		memset(m32xSdram, 0, sizeof(m32xSdram));
+		m32xRomPlain = romPlain();
+		mapPages(0, 0x1fffffff, nothing, sizeof(nothing));
+		if (m32xRomPlain) {
+			mapPages(0x02000000, 0x02000000 + m32xRomPlain - 1, md.cart.rom, m32xRomPlain);
+		}
+		mapPages(0x06000000, 0x0603ffff, m32xSdram, sizeof(m32xSdram));
+		SH7095_mem_timestamp = 0;
+		SH7095_DB = 0;
+		SH7095_BusLock = 0;
+		sh2Init(&CPU[0], 0, 0, vectorMaster);
+		sh2Init(&CPU[1], 1, 1, vectorSlave);
+		sh2SetMD5(&CPU[1], true);
+		m32x.thread.clock = md.cpuThread.clock;
+		m32x.shTs = shEnd = 0;
+		m32x.dmaAt[0] = m32x.dmaAt[1] = SH2_TS_DISABLED;
+		m32x.fillUntil = 0;
+	}
+	cpuReset(!reset);
+	modeSet();
 
 	memset(m32x.vdp.dram, 0, sizeof(m32x.vdp.dram));
 	memset(m32x.vdp.cram, 0, sizeof(m32x.vdp.cram));
@@ -1637,7 +930,6 @@ void m32xPower(bool reset) {
 	m32x.vdp.autofillLength = 0;
 	m32x.vdp.autofillAddress = m32x.vdp.autofillData = 0;
 	m32x.vdp.framebufferAccess = m32x.vdp.framebufferActive = m32x.vdp.framebufferSelect = 0;
-	m32x.vdp.framebufferWait = 0;
 	m32x.vdp.hblank = 0;
 	m32x.vdp.vblank = 1;
 	selectFramebuffer(0);
@@ -1660,8 +952,55 @@ void m32xPower(bool reset) {
 	}
 	memset(&m32x.dreq, 0, sizeof(m32x.dreq));
 	memset(m32x.communication, 0, sizeof(m32x.communication));
-	m32x.shm.sh.link = &m32x.shs.sh;
-	m32x.shs.sh.link = &m32x.shm.sh;
+}
+
+// Save states: the 32X, SDRAM, the SH-2s' bus, then each SH-2 (sh2StateAction).
+
+struct M32xState {
+	u8* at;
+};
+
+void m32xStateBytes(struct M32xState* sm, bool load, void* p, size_t n) {
+	if (load) {
+		memcpy(p, sm->at, n);
+	} else {
+		memcpy(sm->at, p, n);
+	}
+	sm->at += n;
+}
+
+size_t m32xStateSize(void) {
+	return sizeof(m32x) + sizeof(m32xSdram) + 3 * sizeof(u32) + 2 * offsetof(struct Sh2, which);
+}
+
+static void stateBus(struct M32xState* sm, bool load) {
+	m32xStateBytes(sm, load, &SH7095_mem_timestamp, sizeof(u32));
+	m32xStateBytes(sm, load, &SH7095_DB, sizeof(u32));
+	m32xStateBytes(sm, load, &SH7095_BusLock, sizeof(u32));
+	sh2StateAction(&CPU[0], sm, load);
+	sh2StateAction(&CPU[1], sm, load);
+}
+
+void m32xStateSave(u8* at) {
+	sh2ParkSync();
+	sh2SlaveSettle();
+	struct M32xState sm = {at};
+	m32xStateBytes(&sm, false, &m32x, sizeof(m32x));
+	m32xStateBytes(&sm, false, m32xSdram, sizeof(m32xSdram));
+	stateBus(&sm, false);
+}
+
+void m32xStateLoad(const u8* at) {
+	static u16 before[0x20000];
+	void (*pwmSample)(double, double) = m32x.pwmSample;
+	struct M32xState sm = {(u8*) at};
+	m32xStateBytes(&sm, true, &m32x, sizeof(m32x));
+	m32x.pwmSample = pwmSample;
+	memcpy(before, m32xSdram, sizeof(m32xSdram));
+	m32xStateBytes(&sm, true, m32xSdram, sizeof(m32xSdram));
+	sh2CodeLoaded(before, m32xSdram);
+	stateBus(&sm, true);
+	shEnd = m32x.shTs;
 }
 
 // The cartridge slot as the 68000 sees it through the 32X: with the adapter on, only the vectors (and
@@ -1724,7 +1063,6 @@ u16 m32xReadExternal(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void m32xWriteExternal(unsigned upper, unsigned lower, u32 address, u16 data) {
-	wakeBoth(md.cpuThread.clock);
 	if (!m32x.io.adapterEnable) {
 		return;
 	}
@@ -1780,7 +1118,7 @@ u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 		data = (u16) (m32x.io.adapterEnable | m32x.io.adapterReset << 1 | m32x.io.resetEnable << 7 | m32x.vdp.framebufferAccess << 15);
 	}
 	if (address == 0xa15102) {
-		data = (u16) (m32x.shm.cmd.active | m32x.shs.cmd.active << 1);
+		data = (u16) (m32x.cpu[0].cmd.active | m32x.cpu[1].cmd.active << 1);
 	}
 	if (address == 0xa15104) {
 		data = m32x.io.romBank;
@@ -1857,7 +1195,7 @@ u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (address == 0xa1518a) {
 		SET(data, 0, 0, m32x.vdp.framebufferActive);
-		SET(data, 1, 1, mdVdpRefreshing() || framebufferEngaged());
+		SET(data, 1, 1, mdVdpRefreshing(md.cpuThread.clock) || framebufferEngaged());
 		SET(data, 2, 12, 0);
 		SET(data, 13, 13, !paletteEngaged());
 		SET(data, 14, 14, m32x.vdp.hblank);
@@ -1877,13 +1215,11 @@ u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
-	wakeBoth(md.cpuThread.clock);
 	if (address == 0xa15100) {
 		if (lower) {
 			m32x.io.adapterEnable = BIT(data, 0);
 			if (BIT(data, 1) == 0) {
-				cpuReset(&m32x.shm, true);
-				cpuReset(&m32x.shs, true);
+				cpuReset(false);
 			}
 			m32x.io.adapterReset = BIT(data, 1);
 		}
@@ -1892,8 +1228,10 @@ void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) 
 		}
 	}
 	if (address == 0xa15102 && lower) {
-		m32x.shm.cmd.active = BIT(data, 0);
-		m32x.shs.cmd.active = BIT(data, 1);
+		m32x.cpu[0].cmd.active = BIT(data, 0);
+		m32x.cpu[1].cmd.active = BIT(data, 1);
+		irqUpdate(0);
+		irqUpdate(1);
 	}
 	if (address == 0xa15104 && lower) {
 		m32x.io.romBank = BITS(data, 0, 1);
@@ -1907,8 +1245,6 @@ void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) 
 				mdCpuWait(1);
 			}
 			dreqFlush();
-			m32x.shm.sh.dmac.dreq[0] = 0;
-			m32x.shs.sh.dmac.dreq[0] = 0;
 		}
 		m32x.dreq.active = BIT(data, 2);
 	}
@@ -1949,8 +1285,8 @@ void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) 
 			if (!--m32x.dreq.length) {
 				m32x.dreq.active = 0;
 			}
-			m32x.shm.sh.dmac.dreq[0] = !dreqEmpty();
-			m32x.shs.sh.dmac.dreq[0] = !dreqEmpty();
+			sh2DmaRequest(&CPU[0]);
+			sh2DmaRequest(&CPU[1]);
 		}
 	}
 	if (address == 0xa1511a && lower) {

@@ -6,62 +6,21 @@
 #ifndef ARQ_GEN_M32X_H
 #define ARQ_GEN_M32X_H
 
-#include "../sh2.h"
+#include "../common.h"
 
-// Sega 32X: two SH-2s, a frame buffer drawn over the Mega Drive's picture, and two channels of
-// pulse-width sound (ares/md/m32x).
+#include <stddef.h>
 
-#define M32X_LOG 256
+// Sega 32X: two SH-2s (Arqulators cpu/sh2, set up for the 32X by sh2config.h), a frame buffer drawn
+// over the Mega Drive's picture, and two channels of pulse-width sound (ares/md/m32x).
 
 struct M32xIrq {
 	u8 enable, active;
 };
 
-// One of the two processors, with what it takes to stop it in the middle of an instruction and run that
-// instruction again from its start later (m32x.c).
+// What the 32X wires to each SH-2: its interrupts, and the sound's DMA request until a transfer.
 struct M32xCpu {
-	struct SH2 sh;  // first: the SH-2's code is handed this
-	struct Thread thread;
-	u16 boot[1024];
-	u32 bootMask;
 	struct M32xIrq pwm, cmd, hint, vint, vres;
-	i32 cyclesUntilSh2Sync, cyclesUntilM68kSync;
-
-	struct SH2Registers start;  // the registers when the unit under way began
-	u32 startExceptions;
-	bool running;            // a unit is under way
-	bool leanStep;           // it is a lean unit (leanRun) stopped in its clock step
-	bool nested;             // it is being run by the other one, which waits for it (catchUp)
-	bool handedOver;         // it switched to the other one already (catchUp found more than lean units)
-	u32 done, at;            // the events it has finished; the one this run of it is at
-	u32 stage;               // where the event under way stopped (0: not started)
-	struct Thread* waiting;  // the part it stopped to let catch up
-	u64 log[M32X_LOG];       // what its finished events saw
-
-	// Fast: a poll that turns without anything changing (see pollSkip).
-	u32 touches;  // bus accesses a poll can't skip: writes, reads but of comm registers, SDRAM, a still VDP status
-	u32 pollHead, pollLeft, pollTouches;
-	u64 pollClock;
-	u32 pollReads[8], pollReadCount;  // the words a poll read over the bus in its last turn (9: more)
-	bool pollPwm, parkPwm;  // it read the PWM's queues (in its last turn; in the wait parked)
-	struct SH2Registers pollRegs;
-	// (its writes to SDRAM in its last turn, and the last one; a poll that counts its turns writes one word
-	// each turn, by the same step each time: see pollSkip)
-	u32 pollWrites, pollWriteAt, pollWriteSize, pollWriteData;
-	u32 pollCountAt, pollCountSize, pollCountData, pollCountStep;
-	// Parked: run on ahead in whole turns of a wait, put back to its first turn after anything that could
-	// end it (see park).
-	bool parked;
-	u32 parkPer, parkTurns;
-	u32 parkReg, parkCount;  // the register a countdown counts down by one a turn (16: none), from
-	u32 parkReads[8], parkReadCount;  // what the wait reads over the bus (pollReads), when it is a poll
-	bool parkCounts;  // a poll that counts its turns in SDRAM: the word, its size, its value then, its step
-	u32 parkCountAt, parkCountSize, parkCountData, parkCountStep;
-	u64 parkClock;
-	i32 parkSh2Sync;
-	struct FRT parkFrt;
-	struct WDT parkWdt;
-	Yield yield;
+	u8 pwmDreq;
 };
 
 struct M32xFifo {
@@ -72,8 +31,12 @@ struct M32xFifo {
 
 struct M32x {
 	u16 vectors[128];
-	u16 sdram[0x20000];
-	struct M32xCpu shm, shs;  // master and slave
+	struct M32xCpu cpu[2];  // master and slave
+	// Where the SH-2s are: in the threads' time, and as their bus's timestamp (rebased each frame).
+	struct Thread thread;
+	i32 shTs;
+	i32 dmaAt[2];   // each one's DMA event
+	i32 fillUntil;  // a fill of the frame buffer goes on until then
 
 	struct {
 		u16 dram[0x20000];  // two frame buffers
@@ -86,7 +49,6 @@ struct M32x {
 		u8 autofillLength;
 		u16 autofillAddress, autofillData;
 		u8 framebufferAccess, framebufferActive, framebufferSelect;
-		i32 framebufferWait;
 		u8 hblank, vblank;
 		struct {
 			u8 mode, lines, priority, dotshift;
@@ -123,25 +85,18 @@ struct M32x {
 	u16 communication[8];
 
 	void (*pwmSample)(double left, double right);
-	void (*trace)(int slave, u32 pc, u32 hash);
 };
 
 extern struct M32x m32x;
+extern u16 m32xSdram[0x20000];
 
 void m32xLoad(const u8* vectors, const u8* master, const u8* slave);
 void m32xPower(bool reset);
 void m32xClocksReduced(u64 reduce);
-void m32xJitFlush(void);  // memory changed under the compiled code (a state loaded)
-void m32xJitReplay(bool loaded);  // a replay point: the compiled code put as if compiled afresh
 extern bool m32xJitOn;
 void m32xSync(void);  // the 68000 lets the 32X catch up
 void m32xVblank(bool line);
 void m32xHblank(bool line);
-// The writes to each 256 bytes of SDRAM so far (wrapping): compiled code from there is checked by them.
-extern u32 m32xSdramWrites[1024];
-// The pages with blocks linked to (m32xjit.inc), and the call that unlinks them when one is written.
-extern u16 m32xSdramCode[1024];  // by SDRAM page: its 16-byte parts with code linked to (bit n: part n)
-void m32xSdramCodeWritten(u32 address);
 void m32xScanline(u32* pixels, u32 y, int dots);  // dots: a pixel's on the canvas (1: a compact row)
 // The same in two halves: the line's pixels as they are now (false if it has none), then put over the
 // Mega Drive's line, where and when it is drawn.
@@ -153,5 +108,9 @@ u16 m32xReadExternal(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xWriteExternal(unsigned upper, unsigned lower, u32 address, u16 data);
 u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data);
+// Save states: the 32X with its SH-2s and SDRAM.
+size_t m32xStateSize(void);
+void m32xStateSave(u8* at);
+void m32xStateLoad(const u8* at);
 
 #endif
