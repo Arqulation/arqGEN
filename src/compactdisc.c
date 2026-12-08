@@ -380,6 +380,41 @@ static bool discFinish(struct CompactDisc* disc) {
 	return disc->subchannel && sessionDecode(&disc->session, disc->subchannel, disc->sectors);
 }
 
+// A .cdg beside the image (its name with .cdg or .CDG for its extension): CD+G's packs as players give
+// them, 24 bytes each, for the disc from its first track's start.
+static void readCdg(struct CompactDisc* disc, const char* path) {
+	const char* slash = strrchr(path, '/');
+	const char* dot = strrchr(path, '.');
+	size_t stem = dot && (!slash || dot > slash) ? (size_t) (dot - path) : strlen(path);
+	static const char* const extensions[2] = {".cdg", ".CDG"};
+	for (int n = 0; n < 2 && !disc->cdg; ++n) {
+		char* name = malloc(stem + 5);
+		if (!name) {
+			return;
+		}
+		memcpy(name, path, stem);
+		memcpy(name + stem, extensions[n], 5);
+		FILE* f = fopen(name, "rb");
+		free(name);
+		if (!f) {
+			continue;
+		}
+		if (!fseek(f, 0, SEEK_END)) {
+			long size = ftell(f);
+			if (size >= 24 && size <= 256L << 20 && !fseek(f, 0, SEEK_SET)) {
+				disc->cdg = malloc((size_t) size);
+				if (disc->cdg && fread(disc->cdg, 1, (size_t) size, f) == (size_t) size) {
+					disc->cdgPacks = (size_t) size / 24;
+				} else {
+					free(disc->cdg);
+					disc->cdg = NULL;
+				}
+			}
+		}
+		fclose(f);
+	}
+}
+
 struct CompactDisc* compactDiscOpen(const char* path) {
 	struct Disc* image = discOpen(path);
 	if (!image) {
@@ -388,6 +423,13 @@ struct CompactDisc* compactDiscOpen(const char* path) {
 	struct CompactDisc* disc = calloc(1, sizeof(*disc));
 	disc->image = image;
 	if (!discFinish(disc)) {
+		compactDiscClose(disc);
+		return NULL;
+	}
+	disc->recorded = discHasSubq(image);
+	readCdg(disc, path);
+	disc->rwDone = calloc((disc->sectors + 7) / 8, 1);
+	if (!disc->rwDone) {
 		compactDiscClose(disc);
 		return NULL;
 	}
@@ -400,6 +442,8 @@ void compactDiscClose(struct CompactDisc* disc) {
 	}
 	discClose(disc->image);
 	free(disc->subchannel);
+	free(disc->rwDone);
+	free(disc->cdg);
 	free(disc);
 }
 
@@ -423,8 +467,46 @@ bool discLoop(struct CompactDisc* disc, unsigned track, i32* loop, bool* noLoop)
 	return true;
 }
 
-const u8* discSubchannel(const struct CompactDisc* disc, i32 lba) {
+// A CD+G pack's symbols as the disc has them: three pairs swapped within it, then each symbol i put
+// (i mod 8) packs later (IEC 60908's interleave, as US patent 5,502,696 describes it).
+static u8 cdgSymbol(const struct CompactDisc* disc, i64 pack, unsigned i) {
+	static const u8 swapped[24] = {0, 18, 5, 23, 4, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 1, 19, 20, 21, 22, 3};
+	i64 const from = pack - (i64) (i & 7);
+	return from >= 0 && (u64) from < disc->cdgPacks ? (u8) (disc->cdg[from * 24 + swapped[i]] & 0x3f) : 0;
+}
+
+// Channels R-W of a sector, as 96 six-bit symbols, into its subchannel (P and Q stay as made).
+static void putRw(u8* channels, const u8 symbols[96]) {
+	memset(channels + 24, 0, 72);
+	for (unsigned s = 0; s < 96; ++s) {
+		for (unsigned c = 2; c < 8; ++c) {
+			channels[c * 12 + s / 8] |= (u8) ((symbols[s] >> (7 - c) & 1) << (7 - s % 8));
+		}
+	}
+}
+
+const u8* discSubchannel(struct CompactDisc* disc, i32 lba) {
 	static const u8 none[96];
 	i64 sector = (i64) lba + DISC_LEAD_IN_SECTORS + DISC_TRACK1_PREGAP;
-	return sector >= 0 && sector < disc->sectors ? &disc->subchannel[sector * 96] : none;
+	if (sector < 0 || sector >= disc->sectors) {
+		return none;
+	}
+	u8* channels = &disc->subchannel[sector * 96];
+	if (!(disc->rwDone[sector >> 3] >> (sector & 7) & 1)) {
+		disc->rwDone[sector >> 3] |= (u8) (1u << (sector & 7));
+		u8 symbols[96];
+		if (disc->cdg && lba >= 0) {
+			for (unsigned s = 0; s < 96; ++s) {
+				symbols[s] = cdgSymbol(disc, (i64) lba * 4 + s / 24, s % 24);
+			}
+			putRw(channels, symbols);
+		} else if (disc->recorded && lba >= -DISC_TRACK1_PREGAP && lba < disc->session.leadOut.lba) {
+			discReadPw(disc->image, lba, symbols);
+			for (unsigned s = 0; s < 96; ++s) {
+				symbols[s] &= 0x3f;
+			}
+			putRw(channels, symbols);
+		}
+	}
+	return channels;
 }
