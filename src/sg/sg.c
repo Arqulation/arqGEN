@@ -35,8 +35,14 @@ static void psgRun(void) {
 // The Z80's clock moved on, and the others catch up, in the order ares's scheduler has them.
 static void tapeRun(void);
 
+static bool recording;
+static void recordRun(u64 time);
+
 static inline void cpuStep(u32 clocks) {
 	sg.cpuThread.clock += sg.cpuThread.scalar * clocks;
+	if (recording) {
+		recordRun(sg.cpuThread.scalar * clocks);
+	}
 	if (sg.tape.high && sg.tapeThread.clock < sg.cpuThread.clock) {
 		tapeRun();
 	}
@@ -442,6 +448,9 @@ bool sgStateLoad(const u8* state, size_t size) {
 	memcpy(&sg, at, sizeof(sg));
 	at += sizeof(sg);
 	sg.canvas = live.canvas, sg.picture = live.picture, sg.cart.rom = live.cart.rom, sg.cart.ram = live.cart.ram, sg.tape.high = live.tape.high;
+	// (the tape in the deck now, wound to where the state had it, or its end)
+	sg.tape.length = live.tape.length, sg.tape.frequency = live.tape.frequency, sg.tapeThread.scalar = live.tapeThread.scalar;
+	sg.tape.position = sg.tape.position < sg.tape.length ? sg.tape.position : sg.tape.length;
 	memcpy(sg.threads, live.threads, sizeof(sg.threads));
 	sg.psgSample = live.psgSample;
 	memcpy(sg.cart.ram, at, h.ram);
@@ -478,6 +487,70 @@ void sgTapePlay(bool playing) {
 
 void sgTapeRewind(void) {
 	sg.tape.position = 0;
+}
+
+bool sgTapeInsert(const u8* data, size_t size, bool wav) {
+	if (!sgSetTape(data, size, wav)) {
+		return false;
+	}
+	if (sg.model != SG_SC3000 || !sg.cart.rom || !tapeHigh) {
+		return true;
+	}
+	u8* high = malloc(tapeLength ? tapeLength : 1);
+	if (!high) {
+		return false;
+	}
+	memcpy(high, tapeHigh, tapeLength);
+	free(sg.tape.high);
+	sg.tape.high = high;
+	sg.tape.length = tapeLength, sg.tape.frequency = tapeFrequency, sg.tape.position = 0;
+	sg.tape.playing = sg.tape.output = false;
+	threadFrequency(&sg.tapeThread, tapeFrequency);
+	// The tape's clock first in the scheduler, as at power-on, starting now
+	if (sg.threads[0] != &sg.tapeThread) {
+		memmove(&sg.threads[1], &sg.threads[0], sizeof(sg.threads) - sizeof(sg.threads[0]));
+		sg.threads[0] = &sg.tapeThread;
+	}
+	sg.tapeThread.clock = sg.cpuThread.clock;
+	return true;
+}
+
+static u8* recorded;
+static u32 recordedCount, recordedCapacity;
+static u64 recordOwed;
+
+enum { RECORD_RATE = 44100, RECORD_MOST = RECORD_RATE * 60 * 30 };
+
+static void recordRun(u64 time) {
+	u64 const step = THREAD_SECOND / RECORD_RATE;
+	recordOwed += time;
+	u8 const level = (u8) BIT(sg.ppi.portC, 4);
+	while (recordOwed >= step) {
+		recordOwed -= step;
+		if (recordedCount == recordedCapacity) {
+			u32 grown = recordedCapacity ? recordedCapacity * 2 : RECORD_RATE * 10;
+			grown = grown > RECORD_MOST ? RECORD_MOST : grown;
+			u8* more = grown > recordedCapacity ? realloc(recorded, grown) : NULL;
+			if (!more) {
+				recording = false;  // (full)
+				return;
+			}
+			recorded = more, recordedCapacity = grown;
+		}
+		recorded[recordedCount++] = level;
+	}
+}
+
+void sgTapeRecord(bool on) {
+	if (on && !recording) {
+		recordedCount = 0, recordOwed = 0;
+	}
+	recording = on && sg.model == SG_SC3000;
+}
+
+const u8* sgTapeRecorded(u32* count) {
+	*count = recordedCount;
+	return recorded;
 }
 
 // A little-endian number of so many bytes.
@@ -608,6 +681,7 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 }
 
 void sgUnload(void) {
+	recording = false;
 	free(sg.tape.high);
 	free(sg.cart.rom);
 	free(sg.cart.ram);

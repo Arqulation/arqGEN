@@ -145,6 +145,12 @@ bool sgSetTape(const u8* data, size_t size, bool wav);
 // The deck's buttons: playing or stopped, and back to the start.
 void sgTapePlay(bool playing);
 void sgTapeRewind(void);
+// A tape put in the deck now, stopped at its start (and for games loaded from now on), as sgSetTape reads one.
+bool sgTapeInsert(const u8* data, size_t size, bool wav);
+// Recording: the cassette line (the 8255's port C bit 4) taken 44100 times a second while it's on, kept as
+// samples high (1) or low (0) until the next recording starts; at most half an hour of them.
+void sgTapeRecord(bool on);
+const u8* sgTapeRecorded(u32* count);
 // The SC-3000 key at a row and column of its keyboard, by ares's names for them ("" where there is none).
 // The Z80 at quarters (1 to 16) of its clock from now on, for the game running (see cpuClock).
 void sgSetCpuClock(int quarters);

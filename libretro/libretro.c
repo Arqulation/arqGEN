@@ -119,6 +119,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The Pico's keyboard, typed on the frontend's keyboard: plugged in for the games made for it, or "
 		"always, or never. Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_gen_tape", "SC-3000 Tape Deck", NULL,
+		"The SC-3000's cassette deck: its tape is a .wav or .bit beside the cartridge with the cartridge's "
+		"name, or the subsystem's. Record keeps what the computer sends to the tape, and as it stops it is "
+		"written to the save folder's arqGEN/Tapes as a .wav and put in the deck, wound back. Rewind winds "
+		"the tape back and stops it.",
+		NULL, "media", { { "Stop", NULL }, { "Play", NULL }, { "Record", NULL }, { "Rewind", NULL }, { NULL, NULL } }, "Stop" },
 	{ "arq_gen_cd_32x", "Mega CD 32X", NULL,
 		"A 32X on the console with the Mega CD: for the discs made for both, or for every disc, or for none. "
 		"It needs the 32X's boot ROMs in the system folder (32X_G_BIOS.BIN, 32X_M_BIOS.BIN and "
@@ -2094,7 +2100,7 @@ unsigned retro_api_version(void) {
 }
 
 // The subsystem: two Game Gears on the cable, each with its own game.
-enum { SUBSYSTEM_GG_LINK = 1 };
+enum { SUBSYSTEM_GG_LINK = 1, SUBSYSTEM_SC_TAPE };
 
 void retro_set_environment(retro_environment_t cb) {
 	environment = cb;
@@ -2119,8 +2125,13 @@ void retro_set_environment(retro_environment_t cb) {
 		{ "Player 1's Game", "gg|zip|7z", true, true, true, NULL, 0 },
 		{ "Player 2's Game", "gg|zip|7z", true, true, true, NULL, 0 },
 	};
+	static const struct retro_subsystem_rom_info tapeGame[] = {
+		{ "Cartridge", "sc|zip|7z", true, true, true, NULL, 0 },
+		{ "Tape", "wav|bit", true, false, true, NULL, 0 },
+	};
 	static const struct retro_subsystem_info subsystems[] = {
 		{ "Two Game Gears (Gear-to-Gear Cable)", "gglink", linkGames, 2, SUBSYSTEM_GG_LINK },
+		{ "SC-3000 with a Tape", "sctape", tapeGame, 2, SUBSYSTEM_SC_TAPE },
 		{ NULL, NULL, NULL, 0, 0 },
 	};
 	cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*) subsystems);
@@ -2531,10 +2542,132 @@ static bool loadMs(void) {
 	return true;
 }
 
+// The SC-3000's tape: the subsystem's, or one beside the game with its name; the Tape Deck option its
+// buttons, applied as it changes. A recording is written to the save folder's arqGEN/Tapes as it stops,
+// and put in the deck.
+static char tapePath[4096];
+static int deckDone = -1;  // the Tape Deck option as last applied (-1: not yet, for this game)
+
+static u8* readWhole(const char* path, size_t* size) {
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		return NULL;
+	}
+	u8* data = NULL;
+	long length = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+	if (length >= 0 && length <= 512L << 20 && !fseek(f, 0, SEEK_SET) && (data = malloc(length ? (size_t) length : 1))) {
+		if (fread(data, 1, (size_t) length, f) != (size_t) length) {
+			free(data);
+			data = NULL;
+		}
+		*size = (size_t) length;
+	}
+	fclose(f);
+	return data;
+}
+
+static bool tapeFrom(const char* path, bool now) {
+	size_t size = 0;
+	u8* data = readWhole(path, &size);
+	bool const wav = arqHasExtension(path, "wav");
+	bool const ok = data && (now ? sgTapeInsert(data, size, wav) : sgSetTape(data, size, wav));
+	free(data);
+	return ok;
+}
+
+// A recording as a .wav (8-bit, 44100 Hz), in the save folder's arqGEN/Tapes, named for the game and
+// numbered after those there; then in the deck.
+static void recordingDone(void) {
+	u32 count = 0;
+	const u8* samples = sgTapeRecorded(&count);
+	const char* folder = NULL;
+	if (count < 4410 || !environment(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) || !folder) {
+		return;  // (nothing to keep: under a tenth of a second)
+	}
+	const char* slash = strrchr(gamePath, '/');
+	const char* name = slash ? slash + 1 : gamePath;
+	const char* dot = strrchr(name, '.');
+	int length = dot ? (int) (dot - name) : (int) strlen(name);
+	length = length > 200 ? 200 : length;
+	char path[4096];
+	FILE* exists = NULL;
+	for (int n = 1; n < 1000; ++n) {
+		snprintf(path, sizeof(path), "%.3000s/arqGEN/Tapes/%.*s %d.wav", folder, length, name, n);
+		if (!(exists = fopen(path, "rb"))) {
+			break;
+		}
+		fclose(exists);
+	}
+	makeFolders(path);
+	size_t const size = 44 + (size_t) count;
+	u8* wav = malloc(size);
+	if (!wav) {
+		return;
+	}
+	static const u8 header[44] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+	                              0x44, 0xac, 0, 0, 0x44, 0xac, 0, 0, 1, 0, 8, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0};
+	memcpy(wav, header, 44);
+	for (int k = 0; k < 4; ++k) {
+		wav[4 + k] = (u8) ((size - 8) >> (8 * k));
+		wav[40 + k] = (u8) ((u32) count >> (8 * k));
+	}
+	for (u32 n = 0; n < count; ++n) {
+		wav[44 + n] = samples[n] ? 0xe0 : 0x20;
+	}
+	FILE* file = fopen(path, "wb");
+	bool written = file && fwrite(wav, 1, size, file) == size;
+	if (file) {
+		written = !fclose(file) && written;
+	}
+	if (written) {
+		sgTapeInsert(wav, size, true);
+	}
+	char text[4200];
+	snprintf(text, sizeof(text), written ? "Recorded to %s, now in the deck" : "Couldn't write %s", path);
+	struct retro_message message = {text, 240};
+	environment(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+	free(wav);
+}
+
+static void tapeDeck(void) {
+	if (systemKind != SYSTEM_SC) {
+		return;
+	}
+	int const deck = optionIs(environment, "arq_gen_tape", "Play") ? 1 : optionIs(environment, "arq_gen_tape", "Record") ? 2
+	                 : optionIs(environment, "arq_gen_tape", "Rewind") ? 3 : 0;
+	if (deck == deckDone) {
+		return;
+	}
+	sgTapeRecord(deck == 2);
+	if (deckDone == 2) {
+		recordingDone();
+	}
+	deckDone = deck;
+	sgTapePlay(deck == 1);
+	if (deck == 3) {
+		sgTapeRewind();
+	}
+}
+
+// An SG-1000 or SC-3000 game: a cartridge, or a disk (.sf7) for the SC-3000 with the SF-7000 under it.
 static bool loadSg(void) {
 	systemKind = arqHasExtension(kindPath, "sc") ? SYSTEM_SC : SYSTEM_SG;
 	sgSetModel(systemKind == SYSTEM_SC ? SG_SC3000 : SG_SG1000);
 	sg.psgSample = psgMono;
+	sgSetTape(NULL, 0, false);
+	deckDone = -1;
+	if (systemKind == SYSTEM_SC) {
+		char beside[4096];
+		if (tapePath[0]) {
+			if (!tapeFrom(tapePath, false)) {
+				loadError("Can't read the tape.");
+				return false;
+			}
+		} else if (sibling(gamePath, "wav", beside, sizeof(beside)) || sibling(gamePath, "bit", beside, sizeof(beside)) ||
+		           sibling(gamePath, "WAV", beside, sizeof(beside)) || sibling(gamePath, "BIT", beside, sizeof(beside))) {
+			tapeFrom(beside, false);
+		}
+	}
 	return sgLoad(game, gameSize, optionIs(environment, "arq_gen_region", "PAL") ? SG_PAL : SG_NTSC);
 }
 
@@ -2714,13 +2847,13 @@ bool retro_load_game(const struct retro_game_info* info) {
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t count) {
-	if (type != SUBSYSTEM_GG_LINK || count != 2 || !info || !info[0].path || !info[1].path) {
+	if ((type != SUBSYSTEM_GG_LINK && type != SUBSYSTEM_SC_TAPE) || count != 2 || !info || !info[0].path || !info[1].path) {
 		return false;
 	}
-	snprintf(linkGame, sizeof(linkGame), "%s", info[1].path);
+	snprintf(type == SUBSYSTEM_GG_LINK ? linkGame : tapePath, sizeof(linkGame), "%s", info[1].path);
 	bool const ok = retro_load_game(&info[0]);
 	if (!ok) {
-		linkGame[0] = 0;
+		linkGame[0] = tapePath[0] = 0;
 	}
 	return ok;
 }
@@ -2746,6 +2879,12 @@ void retro_unload_game(void) {
 		linkGame[0] = 0;
 		msUnload();
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
+		if (deckDone == 2) {
+			sgTapeRecord(false);
+			recordingDone();
+		}
+		deckDone = -1;
+		tapePath[0] = 0;
 		sgUnload();
 	} else if (systemKind) {
 		mdUnload();
@@ -2800,6 +2939,9 @@ void retro_run(void) {
 			msRunFrame();
 		}
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
+		if (updated || deckDone < 0) {
+			tapeDeck();
+		}
 		sgRunFrame();
 	} else {
 		mdRunFrame();
