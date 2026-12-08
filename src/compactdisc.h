@@ -45,6 +45,10 @@ struct CompactDisc {
 	u8* rwDone;       // a bit for each sector
 	u8* cdg;          // 24-byte packs, from the first track's start
 	size_t cdgPacks;
+	// The last sector discRead gave (an audio track's is read again for each of its 588 samples)
+	bool cached;
+	i32 cachedLba;
+	u8 cachedData[2352];
 };
 
 // A disc image Arqulators reads (a .chd, a .cue with the files it names, an .iso, an .m3u, a .zip or
