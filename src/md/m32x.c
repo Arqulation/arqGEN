@@ -321,7 +321,8 @@ static inline __attribute__((always_inline)) u64 pwmNextInterrupt(void) {
 
 static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 	const struct M32xCpu* c = &m32x.cpu[which];
-	if (address == 0x4000) {
+	switch (address) {
+	case 0x4000:
 		SET(data, 0, 0, c->pwm.enable);
 		SET(data, 1, 1, c->cmd.enable);
 		SET(data, 2, 2, c->hint.enable);
@@ -330,91 +331,99 @@ static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 		SET(data, 8, 8, !md.cart.rom);  // 0: a cartridge is in (1 with a Mega CD's disc in its place)
 		SET(data, 9, 9, m32x.io.adapterEnable);
 		SET(data, 15, 15, m32x.vdp.framebufferAccess);
-	}
-	if (address == 0x4004) {
+		break;
+	case 0x4004:
 		SET(data, 0, 7, m32x.io.hperiod);
-	}
-	if (address == 0x4006) {
+		break;
+	case 0x4006:
 		SET(data, 0, 0, m32x.dreq.vram);
 		SET(data, 1, 1, m32x.dreq.dma);
 		SET(data, 2, 2, m32x.dreq.active);
 		SET(data, 14, 14, dreqEmpty());
 		SET(data, 15, 15, dreqFull());
-	}
-	if (address == 0x4008) {
+		break;
+	case 0x4008:
 		SET(data, 0, 7, m32x.dreq.source >> 16);
-	}
-	if (address == 0x400a) {
+		break;
+	case 0x400a:
 		data = (u16) m32x.dreq.source;
-	}
-	if (address == 0x400c) {
+		break;
+	case 0x400c:
 		SET(data, 0, 7, m32x.dreq.target >> 16);
-	}
-	if (address == 0x400e) {
+		break;
+	case 0x400e:
 		data = (u16) m32x.dreq.target;
-	}
-	if (address == 0x4010) {
+		break;
+	case 0x4010:
 		data = m32x.dreq.length;
-	}
-	if (address == 0x4012) {
+		break;
+	case 0x4012:
 		if (!dreqEmpty()) {
 			data = m32x.dreq.fifo[m32x.dreq.fifoAt];
 			m32x.dreq.fifoAt = (m32x.dreq.fifoAt + 1) & 7;
 			m32x.dreq.fifoCount--;
 		}
-	}
-	if (address >= 0x4020 && address <= 0x402f) {
+		break;
+	case 0x4020:
+	case 0x4022:
+	case 0x4024:
+	case 0x4026:
+	case 0x4028:
+	case 0x402a:
+	case 0x402c:
+	case 0x402e:
 		data = m32x.communication[address >> 1 & 7];
-	}
-	if (address == 0x4030) {
+		break;
+	case 0x4030:
 		SET(data, 0, 1, m32x.pwm.lmode);
 		SET(data, 2, 3, m32x.pwm.rmode);
 		SET(data, 4, 4, m32x.pwm.mono);
 		SET(data, 7, 7, m32x.pwm.dreqIRQ);
 		SET(data, 8, 11, m32x.pwm.timer);
-	}
-	if (address == 0x4032) {
+		break;
+	case 0x4032:
 		SET(data, 0, 11, m32x.pwm.cycle);
-	}
-	if (address == 0x4034) {
+		break;
+	case 0x4034:
 		SET(data, 0, 12, m32x.pwm.lfifoLatch);
 		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo));
 		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo));
-	}
-	if (address == 0x4036) {
+		break;
+	case 0x4036:
 		SET(data, 0, 12, m32x.pwm.rfifoLatch);
 		SET(data, 14, 14, pwmEmpty(&m32x.pwm.rfifo));
 		SET(data, 15, 15, pwmFull(&m32x.pwm.rfifo));
-	}
-	if (address == 0x4038) {
+		break;
+	case 0x4038:
 		SET(data, 0, 12, m32x.pwm.mfifoLatch);
 		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo) && pwmEmpty(&m32x.pwm.rfifo));
 		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo) || pwmFull(&m32x.pwm.rfifo));
-	}
-	if (address == 0x4100) {
+		break;
+	case 0x4100:
 		SET(data, 0, 1, m32x.vdp.mode);
 		SET(data, 6, 6, m32x.vdp.lines);
 		SET(data, 7, 7, m32x.vdp.priority);
 		SET(data, 15, 15, md.region != MD_PAL);
-	}
-	if (address == 0x4102) {
+		break;
+	case 0x4102:
 		SET(data, 0, 0, m32x.vdp.dotshift);
-	}
-	if (address == 0x4104) {
+		break;
+	case 0x4104:
 		SET(data, 0, 7, m32x.vdp.autofillLength);
-	}
-	if (address == 0x4106) {
+		break;
+	case 0x4106:
 		data = m32x.vdp.autofillAddress;
-	}
-	if (address == 0x4108) {
+		break;
+	case 0x4108:
 		data = m32x.vdp.autofillData;
-	}
-	if (address == 0x410a) {
+		break;
+	case 0x410a:
 		SET(data, 0, 0, m32x.vdp.framebufferActive);
 		SET(data, 1, 1, mdVdpRefreshing(threadAt(shNow())) || framebufferEngaged());
 		SET(data, 13, 13, !paletteEngaged());
 		SET(data, 14, 14, m32x.vdp.hblank);
 		SET(data, 15, 15, m32x.vdp.vblank);
+		break;
 	}
 	return data;
 }
