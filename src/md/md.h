@@ -87,6 +87,7 @@ struct MdLine {
 	} layers[2];
 	u16 windowNametable, windowHoffset, windowVoffset;
 	u8 windowHdirection, windowVdirection;
+	u8 tileVscroll, hidden;  // mdEnhance's, as the line starts
 	u8 sprites[320];  // the line's sprite pixels, drawn as it starts
 	// The 32X's picture over it (Fast and Balanced): its pixels as the line starts, put over the line
 	// m32xOffset dots from out, m32xDots to a pixel (m32xLineCompose).
@@ -510,6 +511,17 @@ u32 mdColor(u32 index);  // a dot of the picture as 0x00rrggbb
 // compact row holds its line's pixels (320 or 256) from its first dot, and its last dot is MD_COMPACT
 // plus how many: no colour is that high.
 extern bool mdSparseDots;
+
+// Balanced and Fast: what the picture may show beyond the console (the frontend's options). Sprites past a
+// line's limit (16 or 20, and 256 or 320 pixels' worth) drawn; in the two-column vertical scroll each
+// column's second tile scrolled halfway to the next column's, for smoother slopes; and layers left out
+// (bits: MD_HIDE_*), for looking at a picture's parts.
+enum { MD_HIDE_A = 1, MD_HIDE_B = 2, MD_HIDE_SPRITES = 4, MD_HIDE_WINDOW = 8 };
+struct MdEnhance {
+	bool allSprites, tileVscroll;
+	u8 hidden;
+};
+extern struct MdEnhance mdEnhance;
 // The 68000's page table for Balanced and Fast emptied (the mode changed): made again as needed.
 void mdPagesLost(void);
 enum { MD_COMPACT = 0x10000 };

@@ -152,6 +152,22 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"A 3-D Master System game's frames for one eye only, the other's left out (they come in turn, and "
 		"flicker without the glasses), or all of them.",
 		NULL, "video", { { "One eye", NULL }, { "Other eye", NULL }, { "Both eyes", NULL }, { NULL, NULL } }, "One eye" },
+	{ "arq_gen_sprite_limit", "Sprite Limit", NULL,
+		"Off draws every sprite on a line, past the 20 (16 on a narrow screen) the console has time for, "
+		"which games flicker to get round. Balanced and Fast only; games see the console's limits as before.",
+		NULL, "video_extras", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
+	{ "arq_gen_tile_vscroll", "Per-Tile Vertical Scroll", NULL,
+		"Where a game scrolls its columns up and down two tiles at a time, each column's second tile "
+		"scrolled halfway to the next column's, for smoother slopes. Balanced and Fast only.",
+		NULL, "video_extras", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_layer_a", "Layer A", NULL, "The Mega Drive's front tile layer, shown or left out. Balanced and Fast only.",
+		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
+	{ "arq_gen_layer_b", "Layer B", NULL, "The Mega Drive's back tile layer, shown or left out. Balanced and Fast only.",
+		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
+	{ "arq_gen_layer_window", "Window", NULL, "The Mega Drive's fixed window over layer A, shown or left out. Balanced and Fast only.",
+		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
+	{ "arq_gen_layer_sprites", "Sprites", NULL, "The Mega Drive's sprites, shown or left out. Balanced and Fast only.",
+		NULL, "video_extras", { { "Shown", NULL }, { "Hidden", NULL }, { NULL, NULL } }, "Shown" },
 	{ "arq_gen_mono", "Mono", NULL, "Both speakers the same.", NULL, "audio", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
 	{ "arq_gen_audio_filter", "Audio Filter", NULL,
 		"A low-pass filter that softens the chips' sharp edges, or an equaliser of three bands.",
@@ -219,6 +235,7 @@ static struct retro_core_option_v2_category categories[] = {
 	{ "system", "System", "The console's mode, region and model, its startup and the CPU's clock." },
 	{ "system_performance", "System: Performance", "What trades the device's cores for speed." },
 	{ "video", "Video", "The picture's shape and edges, and the screen or TV it is shown on." },
+	{ "video_extras", "Video: Beyond the Console", "In Balanced and Fast: every sprite, finer scrolling, and the picture's layers one by one." },
 	{ "audio", "Audio", "The filters, and each chip's volume." },
 	{ "audio_channels", "Audio: Channels", "Each sound chip channel's volume." },
 	{ "input", "Input", "The pads and the paddle." },
@@ -280,6 +297,10 @@ static void readOptions(void) {
 	eqMid = percent("arq_gen_eq_mid") / 100.0;
 	eqHigh = percent("arq_gen_eq_high") / 100.0;
 	mono = optionIs(environment, "arq_gen_mono", "On");
+	mdEnhance.allSprites = optionIs(environment, "arq_gen_sprite_limit", "Off");
+	mdEnhance.tileVscroll = optionIs(environment, "arq_gen_tile_vscroll", "On");
+	mdEnhance.hidden = (u8) ((optionIs(environment, "arq_gen_layer_a", "Hidden") ? MD_HIDE_A : 0) | (optionIs(environment, "arq_gen_layer_b", "Hidden") ? MD_HIDE_B : 0) |
+	                         (optionIs(environment, "arq_gen_layer_window", "Hidden") ? MD_HIDE_WINDOW : 0) | (optionIs(environment, "arq_gen_layer_sprites", "Hidden") ? MD_HIDE_SPRITES : 0));
 	invertMouse = optionIs(environment, "arq_gen_mouse_invert", "Inverted");
 	crosshair = optionIs(environment, "arq_gen_crosshair", "On");
 	paddleSpeed = percent("arq_gen_paddle_speed") / 100.0;
