@@ -210,6 +210,7 @@ struct Ms {
 	// The sound chips' samples as they are made: the PSG's (one value on a Master System, left and
 	// right on a Game Gear) at colorburst / 16 Hz, and the FM unit's at colorburst / 72 Hz.
 	void (*psgSample)(double left, double right);
+	void (*psgRepeat)(double left, double right, u32 count);  // (else psgSample count times)
 	void (*opllSample)(double sample);
 };
 

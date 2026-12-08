@@ -85,41 +85,74 @@ static void linkSend(u8 data) {
 // The sound chips, each a thread of ares's: a sample, then on by one of its clocks, until it is ahead
 // of the CPU.
 
-static void psgRun(void) {
-	do {
-		u8 channels[4];
-		sn76489Clock(&ms.psg.chip, channels);
-		const double* volume = ms.psg.volume;
-		if (!deviceGameGear()) {
-			double output = 0.0;
-			output += sn76489Level(&ms.psg.chip, volume, channels, 0);
-			output += sn76489Level(&ms.psg.chip, volume, channels, 1);
-			output += sn76489Level(&ms.psg.chip, volume, channels, 2);
-			output += sn76489Level(&ms.psg.chip, volume, channels, 3);
-			if (ms.psg.mute) {
-				output = 0.0;
-			}
-			if (ms.psgSample) {
-				ms.psgSample(output / 4.0, output / 4.0);
-			}
-		} else {
-			double left = 0.0, right = 0.0;
-			for (int n = 0; n < 4; ++n) {
-				if (BIT(ms.psg.enable, 4 + n)) {
-					left += sn76489Level(&ms.psg.chip, volume, channels, n);
-				}
-			}
-			for (int n = 0; n < 4; ++n) {
-				if (BIT(ms.psg.enable, n)) {
-					right += sn76489Level(&ms.psg.chip, volume, channels, n);
-				}
-			}
-			if (ms.psgSample) {
-				ms.psgSample(left / 4.0, right / 4.0);
-			}
+// A step's sample: the channels each side has (the Game Gear's), at a quarter each.
+static void psgMix(const u8 channels[4], double* left, double* right) {
+	const double* volume = ms.psg.volume;
+	if (!deviceGameGear()) {
+		double output = 0.0;
+		output += sn76489Level(&ms.psg.chip, volume, channels, 0);
+		output += sn76489Level(&ms.psg.chip, volume, channels, 1);
+		output += sn76489Level(&ms.psg.chip, volume, channels, 2);
+		output += sn76489Level(&ms.psg.chip, volume, channels, 3);
+		if (ms.psg.mute) {
+			output = 0.0;
 		}
-		ms.psgThread.clock += ms.psgThread.scalar;
-	} while (!(ms.cpuThread.clock < ms.psgThread.clock));
+		*left = *right = output / 4.0;
+		return;
+	}
+	double l = 0.0, r = 0.0;
+	for (int n = 0; n < 4; ++n) {
+		if (BIT(ms.psg.enable, 4 + n)) {
+			l += sn76489Level(&ms.psg.chip, volume, channels, n);
+		}
+	}
+	for (int n = 0; n < 4; ++n) {
+		if (BIT(ms.psg.enable, n)) {
+			r += sn76489Level(&ms.psg.chip, volume, channels, n);
+		}
+	}
+	*left = l / 4.0, *right = r / 4.0;
+}
+
+// The PSG's steps until one ends past the CPU (at least one). Nothing reads the chip, so it's caught up
+// only when written, and as the frame ends: steps in which no channel heard changes are taken at once.
+static void psgRun(void) {
+	u32 steps = (u32) ((ms.cpuThread.clock - ms.psgThread.clock) / ms.psgThread.scalar) + 1;
+	ms.psgThread.clock += ms.psgThread.scalar * steps;
+	double left, right;
+	while (steps) {
+		u8 channels[4];
+		u32 quiet = sn76489Quiet(&ms.psg.chip);
+		if (quiet && steps > 1) {
+			u32 run = steps - 1 < quiet ? steps - 1 : quiet;
+			for (int n = 0; n < 3; ++n) {
+				channels[n] = ms.psg.chip.tone[n].output ? ms.psg.chip.tone[n].volume : 15;
+			}
+			channels[3] = ms.psg.chip.noise.output ? ms.psg.chip.noise.volume : 15;
+			sn76489Skip(&ms.psg.chip, run);
+			psgMix(channels, &left, &right);
+			if (ms.psgRepeat) {
+				ms.psgRepeat(left, right, run);
+			} else if (ms.psgSample) {
+				for (u32 n = 0; n < run; ++n) {
+					ms.psgSample(left, right);
+				}
+			}
+			steps -= run;
+		}
+		sn76489Clock(&ms.psg.chip, channels);
+		psgMix(channels, &left, &right);
+		if (ms.psgSample) {
+			ms.psgSample(left, right);
+		}
+		steps--;
+	}
+}
+
+static inline void psgSync(void) {
+	if (ms.psgThread.clock < ms.cpuThread.clock) {
+		psgRun();
+	}
 }
 
 static void opllRun(void) {
@@ -155,9 +188,6 @@ static inline void cpuStep(u32 clocks) {
 	}
 	if (ms.vdpThread.clock < ms.cpuThread.clock && ms.cpuThread.clock > ms.vdpHorizon) {
 		msVdpRun();
-	}
-	if (ms.psgThread.clock < ms.cpuThread.clock) {
-		psgRun();
 	}
 	if (ms.hasOpll && ms.opllThread.clock < ms.cpuThread.clock) {
 		opllRun();
@@ -595,6 +625,7 @@ static void cpuOut(u16 address, u8 data) {
 			ms.sio.baudRate = BITS(data, 6, 7);
 			break;
 		case 0x06:
+			psgSync();
 			ms.psg.enable = data;
 			if (soundWrite) {
 				soundWrite(SOUND_GG_STEREO, 0, data);
@@ -636,6 +667,7 @@ static void cpuOut(u16 address, u8 data) {
 		deviceWrite(0, (u8) (BITS(data, 0, 1) | BIT(data, 4) << 2 | BIT(data, 5) << 3));
 		deviceWrite(1, (u8) (BITS(data, 2, 3) | BIT(data, 6) << 2 | BIT(data, 7) << 3));
 	} else if ((port & 0xc0) == 0x40) {
+		psgSync();
 		sn76489Write(&ms.psg.chip, data);
 	} else if ((port & 0xc1) == 0x80) {
 		msVdpDataWrite(data);
@@ -650,6 +682,7 @@ static void cpuOut(u16 address, u8 data) {
 			data &= (u8) ~2;
 		}
 		static const u8 psgMute[4] = { 0, 1, 1, 0 }, opllMute[4] = { 1, 0, 1, 0 };
+		psgSync();
 		ms.psg.mute = psgMute[data & 3];
 		ms.opll.mute = opllMute[data & 3];
 	}
@@ -676,6 +709,7 @@ void msFrameEvent(void) {
 	memset(ms.canvas, 0, sizeof(u32) * MS_SCREEN_WIDTH * (size_t) msScreenHeight());
 	ms.drawnFirst = ~0u, ms.drawnLast = 0;
 	controlsPoll();
+	psgSync();
 	u64 minimum = (u64) -1;
 	for (unsigned n = 0; n < 6; ++n) {
 		if (ms.threads[n] && ms.threads[n]->clock - n < minimum) {
@@ -705,6 +739,7 @@ void msRunFrame(void) {
 	do {
 		instruction();
 	} while (!ms.frame);
+	psgSync();
 }
 
 // The console running now, until its time on the cable reaches until (or player 1's frame ends).
@@ -731,7 +766,10 @@ void msLinkRunFrame(void) {
 		runUntil(one->link.time, false);
 		soundWrite = logging;
 	}
+	msNow = two;
+	psgSync();
 	msNow = one;
+	psgSync();
 	// Each frame's times from its start, so they never run out.
 	u64 const base = one->link.time < two->link.time ? one->link.time : two->link.time;
 	for (int n = 0; n < 2; ++n) {
@@ -920,9 +958,10 @@ void msUnload(void) {
 	free(ms.cart.ram);
 	free(ms.bios.rom);
 	void (*psgSample)(double, double) = ms.psgSample;
+	void (*psgRepeat)(double, double, u32) = ms.psgRepeat;
 	void (*opllSample)(double) = ms.opllSample;
 	memset(&ms, 0, sizeof(ms));
-	ms.psgSample = psgSample, ms.opllSample = opllSample;
+	ms.psgSample = psgSample, ms.psgRepeat = psgRepeat, ms.opllSample = opllSample;
 }
 
 // A state: a header, the struct without its two pictures, the save RAM, and the rows of the picture being
@@ -980,6 +1019,7 @@ static bool stateLoad(const u8* state, size_t size) {
 	struct Thread* threads[6];
 	memcpy(threads, ms.threads, sizeof(threads));
 	void (*psgSample)(double, double) = ms.psgSample;
+	void (*psgRepeat)(double, double, u32) = ms.psgRepeat;
 	void (*opllSample)(double) = ms.opllSample;
 	memcpy(&ms, at, before);
 	at += before;
@@ -988,7 +1028,7 @@ static bool stateLoad(const u8* state, size_t size) {
 	ms.canvas = canvas, ms.picture = picture, ms.cart.rom = rom, ms.cart.ram = ram, ms.bios.rom = bios;
 	memcpy(ms.threads, threads, sizeof(threads));
 	deviceThreads();  // for the devices in the state
-	ms.psgSample = psgSample, ms.opllSample = opllSample;
+	ms.psgSample = psgSample, ms.psgRepeat = psgRepeat, ms.opllSample = opllSample;
 	ms.vdp.dac.output = h.output == ~0u ? NULL : ms.canvas + h.output;
 	memcpy(ms.cart.ram, at, h.ram);
 	at += h.ram;
