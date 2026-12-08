@@ -819,7 +819,7 @@ static void run(u64 until) {
 
 // The mode, and the recompiler set up for it.
 static void modeSet(void) {
-	m32xSh2Mode = arq_genMode == MODE_EXACT ? SH2_MODE_EXACT : arq_genMode == MODE_BALANCED ? SH2_MODE_BALANCED : SH2_MODE_FAST;
+	m32xSh2Mode = arq_genMode == MODE_EXACT ? SH2_MODE_EXACT : SH2_MODE_FAST;
 	sh2JitInit(&shNext);
 	sh2JitEnable(m32xJitOn);
 	setUp = arq_genMode;
