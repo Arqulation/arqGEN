@@ -51,6 +51,10 @@ extern uintptr_t m32xBootMap[2];
 #define SH2_CODE(A) (SH2_PLAIN(A) || (A) < 0x4000)
 // The communication ports, which only a write changes.
 #define SH2_POLL_PORTS 0x20004020u
+// SDRAM (cached and cache-through), which only the SH-2s write while a slice runs (their DMA runs
+// between slices).
+#define SH2_POLL_RAM_MASK 0xDFFC0000u
+#define SH2_POLL_RAM_BASE 0x06000000u
 
 static inline __attribute__((format(printf, 1, 2))) void m32xSh2Dbg(const char* format, ...) {
 	(void) format;
