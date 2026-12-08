@@ -85,7 +85,10 @@ static void padRun(int n) {
 	if (port->device != MD_PAD_MOUSE) {
 		// (the pad's microseconds all at once: only its timer counts down)
 		struct Thread* t = &md.padThread[n];
-		u64 steps = (md.cpuThread.clock - t->clock) / t->scalar + 1;
+		// (Exact syncs after every instruction: a gap of a step or two counted, not divided)
+		u64 gap = md.cpuThread.clock - t->clock;
+		u64 s = t->scalar;
+		u64 steps = gap < 4 * s ? 1 + (gap >= s) + (gap >= 2 * s) + (gap >= 3 * s) : gap / s + 1;
 		if (port->timeout) {
 			if (steps >= port->timeout) {
 				port->timeout = 0;
@@ -1363,10 +1366,18 @@ static void makePages(void) {
 static void jit68Lost(void);
 static void jit68BankSwitched(void);
 
+// Exact: whether that was done with nothing made since (Exact makes no pages and compiles nothing, and a
+// change of mode comes here): a Mega CD's 68000 writes its program RAM all the time.
+static bool pagesGone;
+
 void mdPagesLost(void) {
-	memset(readPages, 0, sizeof(readPages));
 	pagesMade = false;
+	if (pagesGone && arq_genMode == MODE_EXACT) {
+		return;
+	}
+	memset(readPages, 0, sizeof(readPages));
 	jit68Lost();
+	pagesGone = arq_genMode == MODE_EXACT;
 }
 
 // The 32X's ROM bank switched: only its pages made again, and only the code from them gone.
