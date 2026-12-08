@@ -9,9 +9,9 @@ checked against ares itself, frame by frame and sample by sample.
 
 | System | State |
 |---|---|
-| Master System, Game Gear | Runs. Pictures and sound match ares on the games checked. |
-| SG-1000 | Runs. Pictures and sound match ares on the cartridge games checked. |
-| Mega Drive | Runs: 68000, Z80, VDP, YM2612, PSG, three- and six-button pads, the mouse, save RAM, serial EEPROMs, the J-Cart and Realtec boards and the SVP chip. The chip's own 2 KiB ROM isn't included or needed: it only starts the chip, which here starts in the state that ROM is seen to leave. (A copy is used if one is given.) Pictures and sound match ares on the games checked. |
+| Master System, Game Gear | Runs. Pictures and sound match ares on the games checked. The Graphic Board drawing tablet is plugged in by itself for the software that wants it, worked by touch, the mouse or the stick. |
+| SG-1000 | Runs. Pictures and sound match ares on the cartridge games checked. The Terebi Oekaki's tablet works the same way. |
+| Mega Drive | Runs: 68000, Z80, VDP, YM2612, PSG, three- and six-button pads, the mouse, the Activator, save RAM, serial EEPROMs, the J-Cart and Realtec boards and the SVP chip. The chip's own 2 KiB ROM isn't included or needed: it only starts the chip, which here starts in the state that ROM is seen to leave. (A copy is used if one is given.) Pictures and sound match ares on the games checked. |
 | Mega CD | Runs, from CHD images and cue sheets (a .zip of one is read where it lies), alone or with a cartridge that uses it (MSU-MD). Pictures and sound match ares on the discs checked. A data track stored as 2048-byte sectors gets its error detection and correction bytes back as the disc has them. MD+ cartridges play their tracks too. Backup RAM is kept per game or per BIOS region, and the RAM cartridge can be in the slot. |
 | Pico | Runs: the Mega Drive's 68000 and VDP with the tablet (its buttons, the pen on the drawing pad and on the storyware, the book's pages) and the speech chip. A game is taken for a Pico one by its header, or by the Sega Pico option. Checked against PicoDrive on every game of MAME's software list: they show the screens it shows, some a moment sooner or later, and a few it leaves black run here. |
 | 32X | Runs: both SH-2s with their cache, timers, DMA and serial link, the frame buffer and the PWM sound. Pictures and sound match ares on the games checked. A disc made for the Mega CD and the 32X together gets both (the Mega CD 32X option), with the 32X's boot ROMs in the system folder. |
@@ -21,6 +21,11 @@ included), cheats, soft patches, memory maps for achievements and disc changes. 
 how: **Exact** runs as ares does, clock for clock; **Balanced** runs the Mega Drive a line at a time
 with recompilers for the 68000 and the SH-2s, its picture and sound made on threads of their own;
 **Fast** is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see it. The Master System, Game Gear and SG-1000 run as Exact in every mode.
+Frameskip (off, automatic from the frontend's sound buffer, or a fixed count) skips drawing only, so the game
+runs the same. The FM option picks the chip: the first consoles' YM2612 with its ladder buzz, the later YM3438, or
+the YM3438 with every bit its operators make. Options beyond the console (Balanced and Fast) lift the
+sprite limit, smooth 2-tile column scrolling a tile at a time, and hide layers one by one; they are off
+by default.
 `genrun` runs a game headless for the checks below. The Arqulators app comes later.
 
 ## Building
