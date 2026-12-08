@@ -35,7 +35,9 @@ Each step ends with its part matching ares in `tools/gate.sh` or a test of its o
    instructions that touch only their registers without the log and hand over to each other in
    place, a column's pixels are mixed in one pass, the Mega Drive VDP's quiet slots go by with only
    their clocks, the 68000 reads its RAM and a plain cartridge's ROM straight, and the Master
-   System's VDP draws a stretch of a line at a time (each tile row read once). Balanced (the Mode
+   System's VDP draws a stretch of a line at a time (each tile row read once), a tile at a time, and on
+   a Game Gear only its own screen; its PSG catches up only when written and as the frame ends, and
+   its CPU reads plain memory through a table of pages. Balanced (the Mode
    option) is started on the Mega Drive: the YM2612, the PSG and the VDP are brought up to the 68000
    only when it reaches them or the VDP's next line event comes; `genrun` with `LOCK=1` compares it
    with Exact frame by frame, and so far its output is Exact's. The SH-2s' countdown loops and waits

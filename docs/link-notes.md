@@ -111,4 +111,5 @@ From SMS Power's Gear to Gear Cable page and a developer's 1993 programming guid
   moves. States saved and loaded every frame, mid-race with bytes on the cable, give the same frames.
 - **Cost:** `ms` read through a pointer made a Game Gear alone about 10% slower on x86 (2300 to 2080
   frames a second), and linked the two ran at about 990. The drawing, PSG and memory reads made faster
-  since have a Game Gear alone at about 3800 to 4200 and the two linked at about 1950.
+  since have a Game Gear alone at about 3800 to 4200 and the two linked at about 1950; on a Raspberry
+  Pi 5, 1180 to 2030-2170 alone and 580 to 1020 linked.
