@@ -115,6 +115,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Whether a game is a Pico one: as its header says, or always (for a prototype that doesn't say so), "
 		"or never. Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "Always", NULL }, { "Never", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_gen_pico_keyboard", "Keyboard Pico", NULL,
+		"The Pico's keyboard, typed on the frontend's keyboard: plugged in for the games made for it, or "
+		"always, or never. Changing it restarts the game.",
+		NULL, "system", { { "Auto", NULL }, { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "Auto" },
 	{ "arq_gen_cd_32x", "Mega CD 32X", NULL,
 		"A 32X on the console with the Mega CD: for the discs made for both, or for every disc, or for none. "
 		"It needs the 32X's boot ROMs in the system folder (32X_G_BIOS.BIN, 32X_M_BIOS.BIN and "
@@ -1263,6 +1267,38 @@ static const struct {
 	{6, 9, {RETROK_LALT}}, {6, 10, {RETROK_LCTRL, RETROK_RCTRL}}, {6, 11, {RETROK_LSHIFT, RETROK_RSHIFT}}, {5, 11, {RETROK_TAB}},
 };
 
+// The Keyboard Pico's keys (a Japanese keyboard's, PS/2 set 2 codes) by the frontend's, where they sit on
+// a US one: the keys right of P and L as they are on a Japanese keyboard, yen on the backquote, ro on Tab;
+// the Japanese keys below the space bar on F1 to F4.
+static const struct {
+	u8 code;
+	unsigned keys[2];
+} picoKeyMap[] = {
+	{0x16, {RETROK_1}}, {0x1e, {RETROK_2}}, {0x26, {RETROK_3}}, {0x25, {RETROK_4}}, {0x2e, {RETROK_5}}, {0x36, {RETROK_6}}, {0x3d, {RETROK_7}},
+	{0x3e, {RETROK_8}}, {0x46, {RETROK_9}}, {0x45, {RETROK_0}}, {0x4e, {RETROK_MINUS}}, {0x55, {RETROK_EQUALS}}, {0x6a, {RETROK_BACKQUOTE}},
+	{0x15, {RETROK_q}}, {0x1d, {RETROK_w}}, {0x24, {RETROK_e}}, {0x2d, {RETROK_r}}, {0x2c, {RETROK_t}}, {0x35, {RETROK_y}}, {0x3c, {RETROK_u}},
+	{0x43, {RETROK_i}}, {0x44, {RETROK_o}}, {0x4d, {RETROK_p}}, {0x54, {RETROK_LEFTBRACKET}}, {0x5b, {RETROK_RIGHTBRACKET}},
+	{0x1c, {RETROK_a}}, {0x1b, {RETROK_s}}, {0x23, {RETROK_d}}, {0x2b, {RETROK_f}}, {0x34, {RETROK_g}}, {0x33, {RETROK_h}}, {0x3b, {RETROK_j}},
+	{0x42, {RETROK_k}}, {0x4b, {RETROK_l}}, {0x4c, {RETROK_SEMICOLON}}, {0x52, {RETROK_QUOTE}}, {0x5d, {RETROK_BACKSLASH}},
+	{0x1a, {RETROK_z}}, {0x22, {RETROK_x}}, {0x21, {RETROK_c}}, {0x2a, {RETROK_v}}, {0x32, {RETROK_b}}, {0x31, {RETROK_n}}, {0x3a, {RETROK_m}},
+	{0x41, {RETROK_COMMA}}, {0x49, {RETROK_PERIOD}}, {0x4a, {RETROK_SLASH}}, {0x51, {RETROK_TAB}}, {0x29, {RETROK_SPACE}},
+	{0x76, {RETROK_ESCAPE}}, {0x58, {RETROK_CAPSLOCK}}, {0x12, {RETROK_LSHIFT, RETROK_RSHIFT}}, {0x66, {RETROK_BACKSPACE}},
+	{0x81, {RETROK_INSERT}}, {0x85, {RETROK_DELETE}}, {0x5a, {RETROK_RETURN, RETROK_KP_ENTER}},
+	{0x67, {RETROK_F1}}, {0x64, {RETROK_F2, RETROK_HOME}}, {0x13, {RETROK_F3}}, {0x17, {RETROK_F4}},
+};
+
+static void readPicoKeyboard(void) {
+	u8 down[32] = {0};
+	for (size_t n = 0; n < sizeof(picoKeyMap) / sizeof(picoKeyMap[0]); ++n) {
+		for (int k = 0; k < 2; ++k) {
+			if (picoKeyMap[n].keys[k] && inputState(0, RETRO_DEVICE_KEYBOARD, 0, picoKeyMap[n].keys[k])) {
+				down[picoKeyMap[n].code >> 3] |= (u8) (1u << (picoKeyMap[n].code & 7));
+			}
+		}
+	}
+	picoKeyboardKeys(down);
+}
+
 static void readKeyboard(void) {
 	u16 keys[7] = {0};
 	for (size_t n = 0; n < sizeof(keyMap) / sizeof(keyMap[0]); ++n) {
@@ -1520,6 +1556,9 @@ static void readPads(void) {
 	}
 	if (megaDrive() && mdPico) {
 		readPico();
+	}
+	if (megaDrive() && mdPicoKeyboard) {
+		readPicoKeyboard();
 	}
 	unsigned msPlayer = 0;  // the frontend's players in turn: four for a Master Tap
 	for (unsigned port = 0; port < 2; ++port) {
@@ -2197,6 +2236,7 @@ static bool loadMd(void) {
 	mdPsgRepeat = psgRepeat;
 	mdPicoSample = picoMono;
 	mdSetPico(optionIs(environment, "arq_gen_pico", "Always") ? 1 : optionIs(environment, "arq_gen_pico", "Never") ? 2 : 0);
+	mdSetPicoKeyboard(optionIs(environment, "arq_gen_pico_keyboard", "On") ? 1 : optionIs(environment, "arq_gen_pico_keyboard", "Off") ? 2 : 0);
 	md.opn2Sample = fmStereo;
 	md.megasdSample = mdplusStereo;
 	const char* name = strrchr(gamePath, '/') ? strrchr(gamePath, '/') + 1 : gamePath;
