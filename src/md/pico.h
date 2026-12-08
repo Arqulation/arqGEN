@@ -40,7 +40,28 @@ struct Pico {
 	struct PicoPcm pcm;
 };
 
+// The Keyboard Pico, which plugs into the cartridges of the three games made for it: a PS/2 keyboard
+// whose cartridge port at $200000 is read as a Sega peripheral, by a handshake on its byte at $200001.
+// Bit 6 written high holds it idle; low, each change of bit 5 asks for the report's next nibble, which
+// comes in bits 0-3 with bit 7 following bit 5 to say it's there. A report is 12 nibbles after its first:
+// the ID (3) and size (4), three of a pad's (0), the keyboard's type (0), its lock keys (4: Caps Lock),
+// the event (6, with 8 for a key pressed, 1 for one let go) and the key's PS/2 set 2 code, high nibble
+// first, then two of 0. A report holds the next of the key events waiting, taken as it starts, or none;
+// a key held repeats as a PS/2 keyboard's does, but for the Shift and Caps Lock keys.
+struct PicoKeyboard {
+	u8 th, tr, index;
+	u8 caps;               // Caps Lock on
+	u8 event, code;        // the report's (event: 8 pressed, 1 let go, 0 none)
+	u8 down[32];           // the keys down, a bit for each code
+	u8 queue[16][2];       // events waiting: code and event
+	u8 head, count;
+	u8 held;               // the key that repeats (0: none) and the frames to its next
+	u8 repeatIn;
+};
+
 extern struct Pico pico;
+extern struct PicoKeyboard picoKeyboard;
+extern bool mdPicoKeyboard;                        // the Keyboard Pico is plugged in
 extern bool mdPico;                                // the game is a Pico one
 extern void (*mdPicoSample)(double sample);        // the speech chip's, at 40 kHz
 
@@ -49,5 +70,12 @@ void picoPower(void);
 void picoRunTo(u64 clock);
 u16 picoRead(unsigned upper, unsigned lower, u32 address, u16 data);
 void picoWrite(unsigned upper, unsigned lower, u32 address, u16 data);
+// Whether a Pico game is one of the keyboard's (it reads the keyboard's port as they do).
+bool picoKeyboardIdentify(const u8* rom, size_t size);
+void picoKeyboardPower(void);
+// The frontend's keys, each frame: which are down (a bit for each PS/2 code), as a keyboard sees them.
+void picoKeyboardKeys(const u8 down[32]);
+u8 picoKeyboardRead(void);
+void picoKeyboardWrite(u8 data);
 
 #endif

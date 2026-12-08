@@ -18,7 +18,8 @@
 // is lost: games fill it with more than it holds as they start a sample.
 
 struct Pico pico;
-bool mdPico;
+struct PicoKeyboard picoKeyboard;
+bool mdPico, mdPicoKeyboard;
 void (*mdPicoSample)(double sample);
 
 enum { PCM_WAIT, PCM_HEADER, PCM_COUNT, PCM_HIGH, PCM_LOW };
@@ -272,4 +273,98 @@ void picoWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		picoRunTo(md.cpuThread.clock);
 		control(data);
 	}
+}
+
+// The Keyboard Pico (pico.h).
+
+enum { KEY_SHIFT = 0x12, KEY_CAPS_LOCK = 0x58 };
+enum { EVENT_PRESSED = 8, EVENT_RELEASED = 1 };
+enum { REPEAT_DELAY = 30, REPEAT_RATE = 6 };  // frames: half a second, then ten a second
+
+bool picoKeyboardIdentify(const u8* rom, size_t size) {
+	// move.b #$60,$200001 (the port made idle), or lea $200001,a0
+	static const u8 idle[8] = {0x13, 0xfc, 0x00, 0x60, 0x00, 0x20, 0x00, 0x01};
+	static const u8 lea[6] = {0x41, 0xf9, 0x00, 0x20, 0x00, 0x01};
+	for (size_t n = 0; n + 8 <= size; n += 2) {
+		if (!memcmp(rom + n, idle, 8) || !memcmp(rom + n, lea, 6)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void picoKeyboardPower(void) {
+	u8 down[32];
+	memcpy(down, picoKeyboard.down, sizeof(down));
+	memset(&picoKeyboard, 0, sizeof(picoKeyboard));
+	memcpy(picoKeyboard.down, down, sizeof(down));  // (the keys stay as the player has them)
+	picoKeyboard.th = picoKeyboard.tr = 1;
+}
+
+static void keyEvent(u8 code, u8 event) {
+	struct PicoKeyboard* k = &picoKeyboard;
+	if (k->count == 16) {
+		return;  // (its buffer full: the key is lost, as a keyboard beeps and drops it)
+	}
+	u8* e = k->queue[(k->head + k->count++) & 15];
+	e[0] = code, e[1] = event;
+}
+
+void picoKeyboardKeys(const u8 down[32]) {
+	struct PicoKeyboard* k = &picoKeyboard;
+	for (unsigned code = 1; code < 256; ++code) {
+		bool now = BIT(down[code >> 3], code & 7), was = BIT(k->down[code >> 3], code & 7);
+		if (now == was) {
+			continue;
+		}
+		keyEvent((u8) code, now ? EVENT_PRESSED : EVENT_RELEASED);
+		if (now) {
+			k->caps ^= code == KEY_CAPS_LOCK;
+			bool repeats = code != KEY_SHIFT && code != KEY_CAPS_LOCK;
+			k->held = repeats ? (u8) code : k->held, k->repeatIn = repeats ? REPEAT_DELAY : k->repeatIn;
+		} else if (k->held == code) {
+			k->held = 0;
+		}
+	}
+	memcpy(k->down, down, sizeof(k->down));
+	if (k->held && !--k->repeatIn) {
+		keyEvent(k->held, EVENT_PRESSED);
+		k->repeatIn = REPEAT_RATE;
+	}
+}
+
+static u8 nibble(void) {
+	const struct PicoKeyboard* k = &picoKeyboard;
+	switch (k->index) {
+	case 1: return 3;
+	case 2: return 4;
+	case 7: return k->caps ? 4 : 0;
+	case 8: return (u8) (6 | k->event);
+	case 9: return k->code >> 4;
+	case 10: return k->code & 15;
+	}
+	return k->index ? 0 : 1;
+}
+
+u8 picoKeyboardRead(void) {
+	return (u8) (picoKeyboard.tr ? 0xf0 : 0x00) | nibble();
+}
+
+void picoKeyboardWrite(u8 data) {
+	struct PicoKeyboard* k = &picoKeyboard;
+	u8 th = BIT(data, 6), tr = BIT(data, 5);
+	if (th) {
+		k->index = 0;
+	} else if (k->th) {
+		// A report starts: the next event waiting is its own.
+		k->index = 0, k->event = k->code = 0;
+		if (k->count) {
+			const u8* e = k->queue[k->head];
+			k->code = e[0], k->event = e[1];
+			k->head = (k->head + 1) & 15, k->count--;
+		}
+	} else if (tr != k->tr && k->index < 15) {
+		k->index++;
+	}
+	k->th = th, k->tr = tr;
 }

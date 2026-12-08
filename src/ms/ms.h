@@ -272,6 +272,41 @@ extern bool msScreenOnly;
 void msRunFrame(void);
 int msScreenHeight(void);
 
+// systeme.c: Sega's System E arcade board, a Z80 with two of the Master System's VDPs (the front one in
+// msConsoles[0], the back in msConsoles[1]) and two PSGs. Its controls: a stick and two buttons for each
+// player, a wheel and pedal (an ADC on the 8255), or a dial (a µPD4701 on it).
+enum { SE_JOY, SE_WHEEL, SE_DIAL };
+struct SystemE {
+	struct Thread cpuThread, psgThread;
+	struct Z80 z80;
+	u8 ram[0x4000];
+	u8 vramOut[2][0x4000];  // each VDP's bank of video RAM not in its vram now
+	u8 vramIn[2];           // which bank each VDP has in its vram
+	u8 bank;                // port $f7
+	struct Sn76489 psg[2];
+	double volume[16];
+	u8 kind;
+	// Set by the frontend: ports $e0 to $e2 (low where held), the DIP switches, the wheel (0x20 left to
+	// 0xe0 right) and pedal (0 to 0xff), and the dial's buttons (µPD4701's: 1 middle, 2 right, 4 left).
+	u8 inputs[3], dsw[2], analog[2];
+	u8 ppiB, ppiC;
+	struct {
+		u16 count[2], start[2], latch[2];
+		u8 switches, latchSwitches;
+	} dial;
+};
+extern struct SystemE se;
+extern bool msSystemE;
+// A colour bit set in the pictures where it is a palette's colour 0 (0: never; for System E's mixing).
+extern u32 msTransparent;
+// The board's ROM laid out as MAME has it (32 KiB fixed, the banks from $10000), the opcodes an
+// encrypted CPU decrypts differently laid out the same (NULL: none), the controls and the DIP switches.
+bool systemELoad(const u8* rom, size_t size, const u8* decrypted, size_t decryptedSize, int kind, u8 dsw1, u8 dsw2);
+void systemEUnload(void);
+void systemEPower(void);
+void systemERunFrame(void);
+void systemEDial(int axis, int delta);
+
 // cart.c
 u8 msCartRead(u16 address, u8 data);
 void msCartWrite(u16 address, u8 data);

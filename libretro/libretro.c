@@ -15,6 +15,7 @@
 
 #include "composite.h"
 #include "files.h"
+#include "inplace.h"
 #include "unpack.h"
 
 #include <math.h>
@@ -103,6 +104,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The console Master System games run on. The Mark III and first Master System have the first VDP, "
 		"with its quirks. Changing it restarts the game.",
 		NULL, "system", { { "Master System", NULL }, { "Master System II", NULL }, { "Mark III", NULL }, { NULL, NULL } }, "Master System" },
+	{ "arq_gen_sg_console", "SG-1000 Console (applies on restart)", NULL,
+		"The console SG-1000 games run on: the SG-1000, or Tsukuda Original's Othello Multivision, with 2 KiB "
+		"of RAM and a keypad (the keyboard's 1 to 0 and A to H). A .omv game always runs on the Multivision.",
+		NULL, "system", { { "SG-1000", NULL }, { "Othello Multivision", NULL }, { NULL, NULL } }, "SG-1000" },
 	{ "arq_gen_bios", "Master System and Game Gear BIOS", NULL,
 		"The console's own startup from the system folder (bios_U.sms, bios_E.sms or bios_J.sms by region, "
 		"bios.sms, bios.gg) before the game. Changing it restarts the game.",
@@ -115,6 +120,16 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Whether a game is a Pico one: as its header says, or always (for a prototype that doesn't say so), "
 		"or never. Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "Always", NULL }, { "Never", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_gen_pico_keyboard", "Keyboard Pico", NULL,
+		"The Pico's keyboard, typed on the frontend's keyboard: plugged in for the games made for it, or "
+		"always, or never. Changing it restarts the game.",
+		NULL, "system", { { "Auto", NULL }, { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_gen_tape", "SC-3000 Tape Deck", NULL,
+		"The SC-3000's cassette deck: its tape is a .wav or .bit beside the cartridge with the cartridge's "
+		"name, or the subsystem's. Record keeps what the computer sends to the tape, and as it stops it is "
+		"written to the save folder's arqGEN/Tapes as a .wav and put in the deck, wound back. Rewind winds "
+		"the tape back and stops it.",
+		NULL, "media", { { "Stop", NULL }, { "Play", NULL }, { "Record", NULL }, { "Rewind", NULL }, { NULL, NULL } }, "Stop" },
 	{ "arq_gen_cd_32x", "Mega CD 32X", NULL,
 		"A 32X on the console with the Mega CD: for the discs made for both, or for every disc, or for none. "
 		"It needs the 32X's boot ROMs in the system folder (32X_G_BIOS.BIN, 32X_M_BIOS.BIN and "
@@ -1263,6 +1278,38 @@ static const struct {
 	{6, 9, {RETROK_LALT}}, {6, 10, {RETROK_LCTRL, RETROK_RCTRL}}, {6, 11, {RETROK_LSHIFT, RETROK_RSHIFT}}, {5, 11, {RETROK_TAB}},
 };
 
+// The Keyboard Pico's keys (a Japanese keyboard's, PS/2 set 2 codes) by the frontend's, where they sit on
+// a US one: the keys right of P and L as they are on a Japanese keyboard, yen on the backquote, ro on Tab;
+// the Japanese keys below the space bar on F1 to F4.
+static const struct {
+	u8 code;
+	unsigned keys[2];
+} picoKeyMap[] = {
+	{0x16, {RETROK_1}}, {0x1e, {RETROK_2}}, {0x26, {RETROK_3}}, {0x25, {RETROK_4}}, {0x2e, {RETROK_5}}, {0x36, {RETROK_6}}, {0x3d, {RETROK_7}},
+	{0x3e, {RETROK_8}}, {0x46, {RETROK_9}}, {0x45, {RETROK_0}}, {0x4e, {RETROK_MINUS}}, {0x55, {RETROK_EQUALS}}, {0x6a, {RETROK_BACKQUOTE}},
+	{0x15, {RETROK_q}}, {0x1d, {RETROK_w}}, {0x24, {RETROK_e}}, {0x2d, {RETROK_r}}, {0x2c, {RETROK_t}}, {0x35, {RETROK_y}}, {0x3c, {RETROK_u}},
+	{0x43, {RETROK_i}}, {0x44, {RETROK_o}}, {0x4d, {RETROK_p}}, {0x54, {RETROK_LEFTBRACKET}}, {0x5b, {RETROK_RIGHTBRACKET}},
+	{0x1c, {RETROK_a}}, {0x1b, {RETROK_s}}, {0x23, {RETROK_d}}, {0x2b, {RETROK_f}}, {0x34, {RETROK_g}}, {0x33, {RETROK_h}}, {0x3b, {RETROK_j}},
+	{0x42, {RETROK_k}}, {0x4b, {RETROK_l}}, {0x4c, {RETROK_SEMICOLON}}, {0x52, {RETROK_QUOTE}}, {0x5d, {RETROK_BACKSLASH}},
+	{0x1a, {RETROK_z}}, {0x22, {RETROK_x}}, {0x21, {RETROK_c}}, {0x2a, {RETROK_v}}, {0x32, {RETROK_b}}, {0x31, {RETROK_n}}, {0x3a, {RETROK_m}},
+	{0x41, {RETROK_COMMA}}, {0x49, {RETROK_PERIOD}}, {0x4a, {RETROK_SLASH}}, {0x51, {RETROK_TAB}}, {0x29, {RETROK_SPACE}},
+	{0x76, {RETROK_ESCAPE}}, {0x58, {RETROK_CAPSLOCK}}, {0x12, {RETROK_LSHIFT, RETROK_RSHIFT}}, {0x66, {RETROK_BACKSPACE}},
+	{0x81, {RETROK_INSERT}}, {0x85, {RETROK_DELETE}}, {0x5a, {RETROK_RETURN, RETROK_KP_ENTER}},
+	{0x67, {RETROK_F1}}, {0x64, {RETROK_F2, RETROK_HOME}}, {0x13, {RETROK_F3}}, {0x17, {RETROK_F4}},
+};
+
+static void readPicoKeyboard(void) {
+	u8 down[32] = {0};
+	for (size_t n = 0; n < sizeof(picoKeyMap) / sizeof(picoKeyMap[0]); ++n) {
+		for (int k = 0; k < 2; ++k) {
+			if (picoKeyMap[n].keys[k] && inputState(0, RETRO_DEVICE_KEYBOARD, 0, picoKeyMap[n].keys[k])) {
+				down[picoKeyMap[n].code >> 3] |= (u8) (1u << (picoKeyMap[n].code & 7));
+			}
+		}
+	}
+	picoKeyboardKeys(down);
+}
+
 static void readKeyboard(void) {
 	u16 keys[7] = {0};
 	for (size_t n = 0; n < sizeof(keyMap) / sizeof(keyMap[0]); ++n) {
@@ -1273,6 +1320,24 @@ static void readKeyboard(void) {
 		}
 	}
 	memcpy(sg.keys, keys, sizeof(keys));
+}
+
+// The Othello Multivision's keypad, on the keyboard's 1 to 0 and A to H (or the number pad's digits).
+static void readKeypad(void) {
+	static const unsigned keys[18][2] = {
+		{RETROK_1, RETROK_KP1}, {RETROK_2, RETROK_KP2}, {RETROK_3, RETROK_KP3}, {RETROK_4, RETROK_KP4}, {RETROK_5, RETROK_KP5},
+		{RETROK_6, RETROK_KP6}, {RETROK_7, RETROK_KP7}, {RETROK_8, RETROK_KP8}, {RETROK_9, RETROK_KP9}, {RETROK_0, RETROK_KP0},
+		{RETROK_a}, {RETROK_b}, {RETROK_c}, {RETROK_d}, {RETROK_e}, {RETROK_f}, {RETROK_g}, {RETROK_h},
+	};
+	u32 held = 0;
+	for (unsigned n = 0; n < 18; ++n) {
+		for (int k = 0; k < 2; ++k) {
+			if (keys[n][k] && inputState(0, RETRO_DEVICE_KEYBOARD, 0, keys[n][k])) {
+				held |= 1u << n;
+			}
+		}
+	}
+	sgKeypad = held;
 }
 
 // A Mega Drive light gun: its buttons, and where it points on the picture (the lag the gun's light has,
@@ -1510,6 +1575,8 @@ static void readMsPort(unsigned port, unsigned player) {
 	ms.pad[port] = pad;
 }
 
+static void readSystemE(void);
+
 static void readPads(void) {
 	inputPoll();
 	for (int n = 0; n < 4; ++n) {
@@ -1520,6 +1587,13 @@ static void readPads(void) {
 	}
 	if (megaDrive() && mdPico) {
 		readPico();
+	}
+	if (megaDrive() && mdPicoKeyboard) {
+		readPicoKeyboard();
+	}
+	if (msSystemE) {
+		readSystemE();
+		return;
 	}
 	unsigned msPlayer = 0;  // the frontend's players in turn: four for a Master Tap
 	for (unsigned port = 0; port < 2; ++port) {
@@ -1555,6 +1629,9 @@ static void readPads(void) {
 	}
 	if (systemKind == SYSTEM_SC) {
 		readKeyboard();
+	}
+	if (systemKind == SYSTEM_SG && sg.model == SG_OMV) {
+		readKeypad();
 	}
 	if (systemKind == SYSTEM_MS) {
 		bool pause = plugged[0] == MS_DEVICE_GAMEPAD || plugged[0] == MS_DEVICE_PADDLE || plugged[0] == MS_DEVICE_SPORTS_PAD
@@ -2055,7 +2132,7 @@ unsigned retro_api_version(void) {
 }
 
 // The subsystem: two Game Gears on the cable, each with its own game.
-enum { SUBSYSTEM_GG_LINK = 1 };
+enum { SUBSYSTEM_GG_LINK = 1, SUBSYSTEM_SC_TAPE };
 
 void retro_set_environment(retro_environment_t cb) {
 	environment = cb;
@@ -2080,8 +2157,13 @@ void retro_set_environment(retro_environment_t cb) {
 		{ "Player 1's Game", "gg|zip|7z", true, true, true, NULL, 0 },
 		{ "Player 2's Game", "gg|zip|7z", true, true, true, NULL, 0 },
 	};
+	static const struct retro_subsystem_rom_info tapeGame[] = {
+		{ "Cartridge", "sc|zip|7z", true, true, true, NULL, 0 },
+		{ "Tape", "wav|bit", true, false, true, NULL, 0 },
+	};
 	static const struct retro_subsystem_info subsystems[] = {
 		{ "Two Game Gears (Gear-to-Gear Cable)", "gglink", linkGames, 2, SUBSYSTEM_GG_LINK },
+		{ "SC-3000 with a Tape", "sctape", tapeGame, 2, SUBSYSTEM_SC_TAPE },
 		{ NULL, NULL, NULL, 0, 0 },
 	};
 	cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*) subsystems);
@@ -2124,7 +2206,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqGEN";
 	info->library_version = "1.0";
-	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|zip|7z";
+	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|sf7|omv|zip|7z";
 	info->need_fullpath = true;
 	info->block_extract = true;
 }
@@ -2197,6 +2279,7 @@ static bool loadMd(void) {
 	mdPsgRepeat = psgRepeat;
 	mdPicoSample = picoMono;
 	mdSetPico(optionIs(environment, "arq_gen_pico", "Always") ? 1 : optionIs(environment, "arq_gen_pico", "Never") ? 2 : 0);
+	mdSetPicoKeyboard(optionIs(environment, "arq_gen_pico_keyboard", "On") ? 1 : optionIs(environment, "arq_gen_pico_keyboard", "Off") ? 2 : 0);
 	md.opn2Sample = fmStereo;
 	md.megasdSample = mdplusStereo;
 	const char* name = strrchr(gamePath, '/') ? strrchr(gamePath, '/') + 1 : gamePath;
@@ -2445,6 +2528,195 @@ static bool startLink(int model, int region, const struct MsGame* firstGame) {
 	return true;
 }
 
+// System E: MAME's sets, each ROM found by its CRC in the zip (or the parent set's zip beside it), laid
+// out as MAME has them; the DIP switches as MAME's defaults are; the vertical ones turned.
+struct SeRom {
+	u32 crc, offset, size;
+};
+static const struct SeGame {
+	const char* name;
+	const char* parent;
+	u8 kind, start1, dsw2, turned, encrypted;
+	u32 region;
+	struct SeRom roms[5];
+} seGames[] = {
+	{"hangonjr", NULL, SE_WHEEL, 0x10, 0xff, 0, 0, 0x30000,
+	 {{0xd63925a7, 0x00000, 0x8000}, {0xee3caab3, 0x10000, 0x8000}, {0xd2ba9bc9, 0x18000, 0x8000}, {0xe14da070, 0x20000, 0x8000}, {0x3810cbf5, 0x28000, 0x8000}}},
+	{"slapshtr", NULL, SE_JOY, 0x40, 0xff, 0, 0, 0x30000,
+	 {{0x894adb04, 0x00000, 0x8000}, {0x61c938b6, 0x10000, 0x8000}, {0x8ee2951a, 0x18000, 0x8000}, {0x41482aa0, 0x20000, 0x8000}, {0xc67e1aef, 0x28000, 0x8000}}},
+	{"transfrm", NULL, SE_JOY, 0x40, 0xfc, 0, 0, 0x30000,
+	 {{0xccf1d123, 0x00000, 0x8000}, {0xdf0f639f, 0x10000, 0x8000}, {0x0f38ea96, 0x18000, 0x8000}, {0x9d485df6, 0x20000, 0x8000}, {0x0052165d, 0x28000, 0x8000}}},
+	{"astrofl", "transfrm", SE_JOY, 0x40, 0xfc, 0, 1, 0x30000,
+	 {{0x66061137, 0x00000, 0x8000}, {0xdf0f639f, 0x10000, 0x8000}, {0x0f38ea96, 0x18000, 0x8000}, {0xf8c352d5, 0x20000, 0x8000}, {0x0052165d, 0x28000, 0x8000}}},
+	{"ridleofp", NULL, SE_DIAL, 0x40, 0xfe, 1, 0, 0x30000,
+	 {{0x4404c7e7, 0x00000, 0x8000}, {0x35964109, 0x10000, 0x8000}, {0xfcda1dfa, 0x18000, 0x8000}, {0x0b87244f, 0x20000, 0x8000}, {0x14781e56, 0x28000, 0x8000}}},
+	{"opaopa", NULL, SE_JOY, 0x40, 0xfd, 0, 1, 0x30000,
+	 {{0x024b1244, 0x00000, 0x8000}, {0x6bc41d6e, 0x10000, 0x8000}, {0x395c1d0a, 0x18000, 0x8000}, {0x4ca132a2, 0x20000, 0x8000}, {0xa165e2ef, 0x28000, 0x8000}}},
+	{"opaopan", "opaopa", SE_JOY, 0x40, 0xfd, 0, 0, 0x30000,
+	 {{0x101c5c6a, 0x00000, 0x8000}, {0x15203a42, 0x10000, 0x8000}, {0xb4e83340, 0x18000, 0x8000}, {0xc51aad27, 0x20000, 0x8000}, {0xbd0a6248, 0x28000, 0x8000}}},
+	{"fantzn2", NULL, SE_JOY, 0x40, 0xfd, 0, 1, 0x50000,
+	 {{0x76db7b7b, 0x00000, 0x8000}, {0x57b45681, 0x10000, 0x10000}, {0xa231dc85, 0x20000, 0x10000}, {0x6f7a9f5f, 0x30000, 0x10000}, {0xb14db5af, 0x40000, 0x10000}}},
+	{"tetrisse", NULL, SE_JOY, 0x40, 0xfd, 0, 0, 0x30000, {{0xef3c7a38, 0x00000, 0x8000}, {0x28b550bf, 0x10000, 0x8000}, {0x5aa114e9, 0x18000, 0x8000}}},
+	{"megrescu", NULL, SE_DIAL, 0x40, 0xef, 1, 0, 0x30000,
+	 {{0x490d0059, 0x00000, 0x8000}, {0x278caba8, 0x10000, 0x8000}, {0xbda242d1, 0x18000, 0x8000}, {0x56e36f85, 0x20000, 0x8000}, {0x5b74c767, 0x28000, 0x8000}}},
+};
+static const struct SeGame* seGame;
+
+static u32 crc32Of(const u8* data, size_t size) {
+	static u32 table[256];
+	if (!table[1]) {
+		for (u32 n = 0; n < 256; ++n) {
+			u32 c = n;
+			for (int k = 0; k < 8; ++k) {
+				c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+			}
+			table[n] = c;
+		}
+	}
+	u32 crc = ~0u;
+	for (size_t n = 0; n < size; ++n) {
+		crc = table[(crc ^ data[n]) & 0xff] ^ (crc >> 8);
+	}
+	return ~crc;
+}
+
+// The ROMs of a zip that are a set's, put in its region (found: a bit for each).
+static u32 seFill(const char* path, const struct SeGame* g, u8* region, u32 found) {
+	struct InPlace* zip = inPlaceOpen(path);
+	if (!zip) {
+		return found;
+	}
+	for (int i = 0; i < inPlaceCount(zip); ++i) {
+		struct InPlaceFile* f = inPlaceMember(zip, i);
+		int64_t const size = f ? inPlaceFileSize(f) : 0;
+		if (size <= 0 || size > 0x10000) {
+			continue;
+		}
+		u8 bytes[0x10000];
+		if (!inPlaceFileRead(f, 0, bytes, (size_t) size)) {
+			continue;
+		}
+		u32 const crc = crc32Of(bytes, (size_t) size);
+		for (int r = 0; r < 5; ++r) {
+			if (g->roms[r].size && g->roms[r].crc == crc && g->roms[r].size == (u32) size) {
+				memcpy(region + g->roms[r].offset, bytes, (size_t) size);
+				found |= 1u << r;
+			}
+		}
+	}
+	inPlaceClose(zip);
+	return found;
+}
+
+// The set a zip is (by its fixed code's ROM), or NULL.
+static const struct SeGame* seIdentify(const char* path) {
+	struct InPlace* zip = inPlaceOpen(path);
+	if (!zip) {
+		return NULL;
+	}
+	const struct SeGame* which = NULL;
+	for (int i = 0; i < inPlaceCount(zip) && !which; ++i) {
+		struct InPlaceFile* f = inPlaceMember(zip, i);
+		if (!f || inPlaceFileSize(f) != 0x8000) {
+			continue;
+		}
+		static u8 bytes[0x8000];
+		if (!inPlaceFileRead(f, 0, bytes, sizeof(bytes))) {
+			continue;
+		}
+		u32 const crc = crc32Of(bytes, sizeof(bytes));
+		for (size_t n = 0; n < sizeof(seGames) / sizeof(seGames[0]); ++n) {
+			which = seGames[n].roms[0].crc == crc ? &seGames[n] : which;
+		}
+	}
+	inPlaceClose(zip);
+	return which;
+}
+
+static bool loadSystemE(const struct SeGame* g) {
+	if (g->encrypted) {
+		loadError("This board's CPU decrypts its code, which isn't emulated yet.");
+		return false;
+	}
+	u8* region = calloc(1, g->region);
+	if (!region) {
+		return false;
+	}
+	u32 found = seFill(gamePath, g, region, 0);
+	u32 wanted = 0;
+	for (int r = 0; r < 5; ++r) {
+		wanted |= g->roms[r].size ? 1u << r : 0;
+	}
+	if (found != wanted && g->parent) {
+		char parent[4096];
+		const char* slash = strrchr(gamePath, '/');
+		int const folder = slash ? (int) (slash - gamePath + 1) : 0;
+		snprintf(parent, sizeof(parent), "%.*s%s.zip", folder, gamePath, g->parent);
+		found = seFill(parent, g, region, found);
+	}
+	if (found != wanted) {
+		free(region);
+		loadError("Some of %s's ROMs aren't in its zip%s.", g->name, g->parent ? " or its parent's" : "");
+		return false;
+	}
+	systemKind = SYSTEM_MS;
+	msConsoles[0].psgSample = psgStereo;
+	msConsoles[0].psgRepeat = NULL;
+	msConsoles[1].psgSample = NULL;
+	msConsoles[1].psgRepeat = NULL;
+	bool const ok = systemELoad(region, g->region, NULL, 0, g->kind, 0xff, g->dsw2);
+	free(region);
+	if (ok && g->turned) {
+		unsigned rotation = 3;  // (90 degrees clockwise)
+		environment(RETRO_ENVIRONMENT_SET_ROTATION, &rotation);
+	}
+	seGame = ok ? g : NULL;
+	return ok;
+}
+
+// System E's controls: each player's stick (or the wheel, pedal or dial) and two buttons, Select for a
+// coin and Start; player 1's L3 the service button and R3 the test switch.
+static void readSystemE(void) {
+	u8 e0 = 0xff;
+	for (unsigned port = 0; port < 2; ++port) {
+		u8 pad = 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_UP) ? (u8) ~0x01 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_DOWN) ? (u8) ~0x02 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? (u8) ~0x04 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? (u8) ~0x08 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_B) ? (u8) ~0x10 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_A) ? (u8) ~0x20 : 0xff;
+		se.inputs[1 + port] = pad;
+		e0 &= held(port, RETRO_DEVICE_ID_JOYPAD_SELECT) ? (u8) ~(1u << port) : 0xff;
+		u8 const start = port ? 0x80 : seGame->start1;
+		e0 &= held(port, RETRO_DEVICE_ID_JOYPAD_START) ? (u8) ~start : 0xff;
+	}
+	e0 &= held(0, RETRO_DEVICE_ID_JOYPAD_R3) ? (u8) ~0x04 : 0xff;
+	e0 &= held(0, RETRO_DEVICE_ID_JOYPAD_L3) ? (u8) ~0x08 : 0xff;
+	se.inputs[0] = e0;
+	if (se.kind == SE_WHEEL) {
+		// the wheel on the left stick (or the D-pad), the pedal on R2 (or B)
+		int x = inputState(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+		if (!x) {
+			x = held(0, RETRO_DEVICE_ID_JOYPAD_LEFT) ? -32767 : held(0, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 32767 : 0;
+		}
+		se.analog[0] = (u8) (0x80 + x * 0x60 / 32768);
+		int pedal = inputState(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_R2);
+		if (!pedal) {
+			pedal = held(0, RETRO_DEVICE_ID_JOYPAD_B) || held(0, RETRO_DEVICE_ID_JOYPAD_R2) ? 32767 : 0;
+		}
+		se.analog[1] = (u8) (pedal * 255 / 32767);
+	} else if (se.kind == SE_DIAL) {
+		// each player's dial: the mouse, or the D-pad turning it steadily; B its left button, A its middle
+		for (unsigned port = 0; port < 2; ++port) {
+			int delta = inputState(port, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+			delta += held(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? -6 : held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 6 : 0;
+			systemEDial((int) port, delta);
+		}
+		se.dial.switches = (u8) ((held(0, RETRO_DEVICE_ID_JOYPAD_B) ? 4 : 0) | (held(0, RETRO_DEVICE_ID_JOYPAD_A) ? 1 : 0));
+	}
+}
+
 static bool loadMs(void) {
 	bool gg = arqHasExtension(kindPath, "gg");
 	systemKind = gg ? SYSTEM_GG : SYSTEM_MS;
@@ -2491,10 +2763,145 @@ static bool loadMs(void) {
 	return true;
 }
 
+// The SC-3000's tape: the subsystem's, or one beside the game with its name; the Tape Deck option its
+// buttons, applied as it changes. A recording is written to the save folder's arqGEN/Tapes as it stops,
+// and put in the deck.
+static char tapePath[4096];
+static int deckDone = -1;  // the Tape Deck option as last applied (-1: not yet, for this game)
+
+static u8* readWhole(const char* path, size_t* size) {
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		return NULL;
+	}
+	u8* data = NULL;
+	long length = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+	if (length >= 0 && length <= 512L << 20 && !fseek(f, 0, SEEK_SET) && (data = malloc(length ? (size_t) length : 1))) {
+		if (fread(data, 1, (size_t) length, f) != (size_t) length) {
+			free(data);
+			data = NULL;
+		}
+		*size = (size_t) length;
+	}
+	fclose(f);
+	return data;
+}
+
+static bool tapeFrom(const char* path, bool now) {
+	size_t size = 0;
+	u8* data = readWhole(path, &size);
+	bool const wav = arqHasExtension(path, "wav");
+	bool const ok = data && (now ? sgTapeInsert(data, size, wav) : sgSetTape(data, size, wav));
+	free(data);
+	return ok;
+}
+
+// A recording as a .wav (8-bit, 44100 Hz), in the save folder's arqGEN/Tapes, named for the game and
+// numbered after those there; then in the deck.
+static void recordingDone(void) {
+	u32 count = 0;
+	const u8* samples = sgTapeRecorded(&count);
+	const char* folder = NULL;
+	if (count < 4410 || !environment(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) || !folder) {
+		return;  // (nothing to keep: under a tenth of a second)
+	}
+	const char* slash = strrchr(gamePath, '/');
+	const char* name = slash ? slash + 1 : gamePath;
+	const char* dot = strrchr(name, '.');
+	int length = dot ? (int) (dot - name) : (int) strlen(name);
+	length = length > 200 ? 200 : length;
+	char path[4096];
+	FILE* exists = NULL;
+	for (int n = 1; n < 1000; ++n) {
+		snprintf(path, sizeof(path), "%.3000s/arqGEN/Tapes/%.*s %d.wav", folder, length, name, n);
+		if (!(exists = fopen(path, "rb"))) {
+			break;
+		}
+		fclose(exists);
+	}
+	makeFolders(path);
+	size_t const size = 44 + (size_t) count;
+	u8* wav = malloc(size);
+	if (!wav) {
+		return;
+	}
+	static const u8 header[44] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+	                              0x44, 0xac, 0, 0, 0x44, 0xac, 0, 0, 1, 0, 8, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0};
+	memcpy(wav, header, 44);
+	for (int k = 0; k < 4; ++k) {
+		wav[4 + k] = (u8) ((size - 8) >> (8 * k));
+		wav[40 + k] = (u8) ((u32) count >> (8 * k));
+	}
+	for (u32 n = 0; n < count; ++n) {
+		wav[44 + n] = samples[n] ? 0xe0 : 0x20;
+	}
+	FILE* file = fopen(path, "wb");
+	bool written = file && fwrite(wav, 1, size, file) == size;
+	if (file) {
+		written = !fclose(file) && written;
+	}
+	if (written) {
+		sgTapeInsert(wav, size, true);
+	}
+	char text[4200];
+	snprintf(text, sizeof(text), written ? "Recorded to %s, now in the deck" : "Couldn't write %s", path);
+	struct retro_message message = {text, 240};
+	environment(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+	free(wav);
+}
+
+static void tapeDeck(void) {
+	if (systemKind != SYSTEM_SC) {
+		return;
+	}
+	int const deck = optionIs(environment, "arq_gen_tape", "Play") ? 1 : optionIs(environment, "arq_gen_tape", "Record") ? 2
+	                 : optionIs(environment, "arq_gen_tape", "Rewind") ? 3 : 0;
+	if (deck == deckDone) {
+		return;
+	}
+	sgTapeRecord(deck == 2);
+	if (deckDone == 2) {
+		recordingDone();
+	}
+	deckDone = deck;
+	sgTapePlay(deck == 1);
+	if (deck == 3) {
+		sgTapeRewind();
+	}
+}
+
+// An SG-1000 or SC-3000 game: a cartridge, or a disk (.sf7) for the SC-3000 with the SF-7000 under it.
 static bool loadSg(void) {
-	systemKind = arqHasExtension(kindPath, "sc") ? SYSTEM_SC : SYSTEM_SG;
-	sgSetModel(systemKind == SYSTEM_SC ? SG_SC3000 : SG_SG1000);
+	bool const disk = arqHasExtension(kindPath, "sf7");
+	systemKind = arqHasExtension(kindPath, "sc") || disk ? SYSTEM_SC : SYSTEM_SG;
+	bool const multivision = arqHasExtension(kindPath, "omv") || optionIs(environment, "arq_gen_sg_console", "Othello Multivision");
+	sgSetModel(systemKind == SYSTEM_SC ? SG_SC3000 : multivision ? SG_OMV : SG_SG1000);
+	sgSetSf7000(NULL, 0);
+	if (disk) {
+		size_t size = 0;
+		u8* ipl = systemFile("sf7000.rom", &size);
+		if (!ipl) {
+			loadError("The SF-7000 needs its IPL ROM as sf7000.rom in the system folder.");
+			return false;
+		}
+		sgSetSf7000(ipl, size);
+		free(ipl);
+	}
 	sg.psgSample = psgMono;
+	sgSetTape(NULL, 0, false);
+	deckDone = -1;
+	if (systemKind == SYSTEM_SC) {
+		char beside[4096];
+		if (tapePath[0]) {
+			if (!tapeFrom(tapePath, false)) {
+				loadError("Can't read the tape.");
+				return false;
+			}
+		} else if (sibling(gamePath, "wav", beside, sizeof(beside)) || sibling(gamePath, "bit", beside, sizeof(beside)) ||
+		           sibling(gamePath, "WAV", beside, sizeof(beside)) || sibling(gamePath, "BIT", beside, sizeof(beside))) {
+			tapeFrom(beside, false);
+		}
+	}
 	return sgLoad(game, gameSize, optionIs(environment, "arq_gen_region", "PAL") ? SG_PAL : SG_NTSC);
 }
 
@@ -2590,10 +2997,13 @@ bool retro_load_game(const struct retro_game_info* info) {
 		return false;
 	}
 	snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
+	// A System E set (MAME's zip)
+	seGame = NULL;
+	const struct SeGame* arcade = arqHasExtension(gamePath, "zip") ? seIdentify(gamePath) : NULL;
 	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
-	if (archiveIs(gamePath)) {
+	if (!arcade && archiveIs(gamePath)) {
 		// (a .bin last: a disc's tracks are .bin files beside its cue sheet)
-		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", NULL};
+		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", "sf7", "omv", NULL};
 		// (and a cartridge dumped chip by chip, as MAME's software lists have the Pico's)
 		static const char* const binary[] = {"bin", "ic1", "u1", "ic2", "rom", NULL};
 		char name[1024];
@@ -2614,10 +3024,10 @@ bool retro_load_game(const struct retro_game_info* info) {
 		}
 	}
 	bool cd = arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u");
-	if (!cd && !game) {
+	if (!cd && !game && !arcade) {
 		game = arqReadFile(gamePath, &gameSize);
 	}
-	if (!cd) {
+	if (!cd && !arcade) {
 		if (!game) {
 			loadError("Can't read the game.");
 			return false;
@@ -2630,9 +3040,11 @@ bool retro_load_game(const struct retro_game_info* info) {
 		game = data;
 	}
 	bool ok;
-	if (arqHasExtension(kindPath, "sms") || arqHasExtension(kindPath, "gg")) {
+	if (arcade) {
+		ok = loadSystemE(arcade);
+	} else if (arqHasExtension(kindPath, "sms") || arqHasExtension(kindPath, "gg")) {
 		ok = loadMs();
-	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc")) {
+	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc") || arqHasExtension(kindPath, "sf7") || arqHasExtension(kindPath, "omv")) {
 		ok = loadSg();
 	} else {
 		ok = loadMd();
@@ -2674,13 +3086,13 @@ bool retro_load_game(const struct retro_game_info* info) {
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t count) {
-	if (type != SUBSYSTEM_GG_LINK || count != 2 || !info || !info[0].path || !info[1].path) {
+	if ((type != SUBSYSTEM_GG_LINK && type != SUBSYSTEM_SC_TAPE) || count != 2 || !info || !info[0].path || !info[1].path) {
 		return false;
 	}
-	snprintf(linkGame, sizeof(linkGame), "%s", info[1].path);
+	snprintf(type == SUBSYSTEM_GG_LINK ? linkGame : tapePath, sizeof(linkGame), "%s", info[1].path);
 	bool const ok = retro_load_game(&info[0]);
 	if (!ok) {
-		linkGame[0] = 0;
+		linkGame[0] = tapePath[0] = 0;
 	}
 	return ok;
 }
@@ -2700,12 +3112,21 @@ void retro_unload_game(void) {
 	}
 	archiveClose(archive);
 	archive = NULL;
-	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
+	if (msSystemE) {
+		systemEUnload();
+		seGame = NULL;
+	} else if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 		twoSaveWrite();
 		msLinkStop();
 		linkGame[0] = 0;
 		msUnload();
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
+		if (deckDone == 2) {
+			sgTapeRecord(false);
+			recordingDone();
+		}
+		deckDone = -1;
+		tapePath[0] = 0;
 		sgUnload();
 	} else if (systemKind) {
 		mdUnload();
@@ -2760,6 +3181,9 @@ void retro_run(void) {
 			msRunFrame();
 		}
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
+		if (updated || deckDone < 0) {
+			tapeDeck();
+		}
 		sgRunFrame();
 	} else {
 		mdRunFrame();
@@ -2804,7 +3228,9 @@ void retro_run(void) {
 }
 
 void retro_reset(void) {
-	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
+	if (msSystemE) {
+		systemEPower();
+	} else if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 		if (msLinked) {
 			msLinkPower();
 		} else {
@@ -2933,13 +3359,16 @@ void* retro_get_memory_data(unsigned id) {
 		if (systemKind == SYSTEM_MD || systemKind == SYSTEM_32X) {
 			return mdSaveMemory(&size);
 		}
+		if (systemKind == SYSTEM_SC) {
+			return sgDisk(&size);  // (the SF-7000's disk, as the computer has written it)
+		}
 	}
 	if (id == RETRO_MEMORY_SYSTEM_RAM) {
 		if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 			return ms.ram;
 		}
 		if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
-			return sg.ram;
+			return sf7000On ? sf7000.ram : sg.ram;
 		}
 		if (systemKind) {
 			return md.cpu.ram;
@@ -2957,6 +3386,8 @@ size_t retro_get_memory_size(unsigned id) {
 			mdBackupRam(&size);
 		} else if (systemKind == SYSTEM_MD || systemKind == SYSTEM_32X) {
 			mdSaveMemory(&size);
+		} else if (systemKind == SYSTEM_SC) {
+			sgDisk(&size);
 		}
 		return size;
 	}
@@ -2965,7 +3396,7 @@ size_t retro_get_memory_size(unsigned id) {
 			return sizeof(ms.ram);
 		}
 		if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
-			return sg.model == SG_SC3000 ? 2048 : 1024;
+			return sf7000On ? sizeof(sf7000.ram) : sg.model != SG_SG1000 ? 2048 : 1024;
 		}
 		if (systemKind) {
 			return sizeof(md.cpu.ram);

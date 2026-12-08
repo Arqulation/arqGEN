@@ -769,6 +769,10 @@ static inline void instruction(void) {
 }
 
 void msRunFrame(void) {
+	if (msSystemE) {
+		systemERunFrame();
+		return;
+	}
 	ms.frame = false;
 	do {
 		instruction();
@@ -1077,8 +1081,15 @@ static bool stateLoad(const u8* state, size_t size) {
 }
 
 // On the cable, player 1's console's state and then player 2's.
+// System E's: both VDPs' consoles, then the board's own.
 size_t msStateSize(void) {
 	size_t size = stateSize();
+	if (msSystemE) {
+		msNow = &msConsoles[1];
+		size += stateSize();
+		msNow = &msConsoles[0];
+		return size + sizeof(se);
+	}
 	if (msLinked) {
 		msNow = &msConsoles[1];
 		size += stateSize();
@@ -1090,6 +1101,14 @@ size_t msStateSize(void) {
 void msStateSave(u8* state) {
 	size_t const first = stateSize();
 	stateSave(state);
+	if (msSystemE) {
+		msNow = &msConsoles[1];
+		size_t const second = stateSize();
+		stateSave(state + first);
+		msNow = &msConsoles[0];
+		memcpy(state + first + second, &se, sizeof(se));
+		return;
+	}
 	if (msLinked) {
 		msNow = &msConsoles[1];
 		stateSave(state + first);
@@ -1098,6 +1117,27 @@ void msStateSave(u8* state) {
 }
 
 bool msStateLoad(const u8* state, size_t size) {
+	if (msSystemE) {
+		struct StateHeader h, h2;
+		if (size < sizeof(h) + sizeof(se)) {
+			return false;
+		}
+		memcpy(&h, state, sizeof(h));
+		if (h.size >= size - sizeof(se) || size - h.size - sizeof(se) < sizeof(h2)) {
+			return false;
+		}
+		memcpy(&h2, state + h.size, sizeof(h2));
+		if ((size_t) h.size + h2.size + sizeof(se) != size || !stateLoad(state, h.size)) {
+			return false;
+		}
+		msNow = &msConsoles[1];
+		bool const ok = stateLoad(state + h.size, h2.size);
+		msNow = &msConsoles[0];
+		if (ok) {
+			memcpy(&se, state + h.size + h2.size, sizeof(se));
+		}
+		return ok;
+	}
 	if (!msLinked) {
 		return stateLoad(state, size);
 	}

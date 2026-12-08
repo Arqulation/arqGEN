@@ -36,6 +36,12 @@ static void backgroundRun(u32 hoffset, u32 voffset) {
 		return;
 	}
 	case 1: {  // text 1
+		// Forty columns of six pixels, with eight of the backdrop either side (ares starts them at the
+		// left edge, so the next row's first two show at the right)
+		if (hoffset < 8 || hoffset >= 248) {
+			return;
+		}
+		hoffset -= 8;
 		nameAddress = (((voffset >> 3) * 40 + hoffset / 6) & 0x3ff) | (u32) v.background.io.nameTableAddress << 10;
 		pattern = vramRead(nameAddress);
 		patternAddress = (voffset & 7) | pattern << 3 | (u32) v.background.io.patternTableAddress << 11;

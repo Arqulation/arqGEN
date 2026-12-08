@@ -39,6 +39,12 @@ struct CompactDisc {
 	u32 sectors;      // in the whole image, from the lead-in
 	u8* subchannel;   // 96 bytes for each
 	struct Disc* image;  // Arqulators' reader, which the sectors come from
+	// Channels R-W (CD+G's), put into a sector's subchannel as it's first read: the image's own (a .ccd's
+	// .sub, a .chd's or .mds's recorded subchannel), or made from a .cdg beside the image
+	bool recorded;
+	u8* rwDone;       // a bit for each sector
+	u8* cdg;          // 24-byte packs, from the first track's start
+	size_t cdgPacks;
 };
 
 // A disc image Arqulators reads (a .chd, a .cue with the files it names, an .iso, an .m3u, a .zip or
@@ -51,7 +57,7 @@ void discRead(struct CompactDisc* disc, i32 lba, u8 data[2352]);
 // NOLOOP"). False if there is no such track.
 bool discLoop(struct CompactDisc* disc, unsigned track, i32* loop, bool* noLoop);
 // A sector's subchannel: twelve bytes for each of the channels P to W.
-const u8* discSubchannel(const struct CompactDisc* disc, i32 lba);
+const u8* discSubchannel(struct CompactDisc* disc, i32 lba);
 
 static inline bool discIndexValid(const struct DiscIndex* index) {
 	return index->lba != DISC_INVALID_LBA;

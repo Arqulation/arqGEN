@@ -494,6 +494,7 @@ bool mdLoadCartMdPlus(const u8* rom, size_t size, const char* name, struct Compa
 void mdSetSvpRom(const u8* rom);  // MD_PAD_*: the pads games loaded from now on find plugged in
 void mdUnload(void);
 void mdSetPico(int mode);  // whether a game is a Pico one: 0 by its header, 1 always, 2 never
+void mdSetPicoKeyboard(int mode);  // whether a Pico game has the Keyboard Pico: 0 if it's made for it, 1 always, 2 never
 void mdPower(bool reset);
 // Runs to the end of the instruction a frame ended in (or returns at once with a frame that ended in
 // the same instruction as the one before): md.shown is the frame.

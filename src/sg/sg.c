@@ -15,6 +15,7 @@
 // Sega SG-1000: the system, its Z80, the cartridge and the pads (ares/sg).
 
 struct Sg sg;
+u32 sgKeypad;
 
 static void psgRun(void) {
 	do {
@@ -35,8 +36,17 @@ static void psgRun(void) {
 // The Z80's clock moved on, and the others catch up, in the order ares's scheduler has them.
 static void tapeRun(void);
 
+static bool recording;
+static void recordRun(u64 time);
+
 static inline void cpuStep(u32 clocks) {
 	sg.cpuThread.clock += sg.cpuThread.scalar * clocks;
+	if (sf7000On) {
+		sf7000.cycles += clocks;
+	}
+	if (recording) {
+		recordRun(sg.cpuThread.scalar * clocks);
+	}
 	if (sg.tape.high && sg.tapeThread.clock < sg.cpuThread.clock) {
 		tapeRun();
 	}
@@ -266,22 +276,41 @@ static void ppiWrite(unsigned port, u8 data) {
 
 static u8 cpuRead(u16 address) {
 	u8 data = 0xff;
+	if (sf7000On) {
+		return sf7000Read(address);
+	}
 	if (cartRead(address, &data)) {
 		return data;
 	}
 	if (address >= 0xc000) {
-		data = sg.ram[address & (sg.model == SG_SC3000 ? 0x7ff : 0x3ff)];
+		data = sg.ram[address & (sg.model != SG_SG1000 ? 0x7ff : 0x3ff)];
 	}
 	return data;
 }
 
 static void cpuWrite(u16 address, u8 data) {
+	if (sf7000On) {
+		sf7000Write(address, data);
+		return;
+	}
 	if (cartWrite(address, data)) {
 		return;
 	}
 	if (address >= 0xc000) {
-		sg.ram[address & (sg.model == SG_SC3000 ? 0x7ff : 0x3ff)] = data;
+		sg.ram[address & (sg.model != SG_SG1000 ? 0x7ff : 0x3ff)] = data;
 	}
+}
+
+// The Othello Multivision's keypad, a row at a time (ports $c0-$c3, each mirrored every 8), low where held.
+static u8 keypadRead(unsigned row) {
+	static const u8 first[4] = {0, 6, 10, 16}, count[4] = {6, 4, 6, 2};
+	u8 data = 0xff;
+	for (unsigned n = 0; n < count[row]; ++n) {
+		if (sgKeypad >> (first[row] + n) & 1) {
+			data &= (u8) ~(1u << n);
+		}
+	}
+	return data;
 }
 
 static u8 cpuIn(u16 address) {
@@ -289,6 +318,14 @@ static u8 cpuIn(u16 address) {
 	case 2:
 		return !(address & 1) ? sgVdpDataRead() : sgVdpStatus();
 	case 3: {
+		if (sf7000On && (address & 0xf0) == 0xe0) {
+			return sf7000In(address);
+		}
+		if (sg.model == SG_OMV && !(address & 4)) {
+			return keypadRead(address & 3);
+		}
+		// (on the Othello Multivision, $c4 and $c5, each mirrored every 2 and 8: its stick, and the
+		// second pad's lines, as the SG-1000 has them at $dc and $dd)
 		if (sg.model == SG_SC3000) {
 			return ppiRead(address & 3);
 		}
@@ -317,6 +354,10 @@ static void cpuOut(u16 address, u8 data) {
 		}
 		return;
 	case 3:
+		if (sf7000On && (address & 0xf0) == 0xe0) {
+			sf7000Out(address, data);
+			return;
+		}
 		if (sg.model == SG_SC3000) {
 			ppiWrite(address & 3, data);
 		}
@@ -360,6 +401,9 @@ void sgPower(void) {
 	sg.nmiLine = sg.irqLine = false;
 
 	sgVdpPower();
+	if (sf7000On) {
+		sf7000Power();
+	}
 	threadFrequency(&sg.vdpThread, sg.colorburst * 3);
 	memset(sg.canvas, 0, sizeof(u32) * SG_SCREEN_WIDTH * SG_SCREEN_HEIGHT);
 	memset(sg.picture, 0, sizeof(u32) * SG_SCREEN_WIDTH * SG_SCREEN_HEIGHT);
@@ -411,8 +455,10 @@ static u32 drawnRows(u32 first, u32 last) {
 	return first <= last ? last - first + 1 : 0;
 }
 
+// (with an SF-7000, its own after them, the disk too)
 size_t sgStateSize(void) {
-	return sizeof(struct StateHeader) + sizeof(sg) + (sg.cart.ram ? sg.cart.ramSize : 0) + (size_t) drawnRows(sg.drawnFirst, sg.drawnLast) * SG_SCREEN_WIDTH * sizeof(u32);
+	return sizeof(struct StateHeader) + sizeof(sg) + (sg.cart.ram ? sg.cart.ramSize : 0) + (size_t) drawnRows(sg.drawnFirst, sg.drawnLast) * SG_SCREEN_WIDTH * sizeof(u32) +
+	       sf7000StateSize();
 }
 
 void sgStateSave(u8* state) {
@@ -425,6 +471,10 @@ void sgStateSave(u8* state) {
 	memcpy(at, sg.cart.ram, h.ram);
 	at += h.ram;
 	memcpy(at, sg.canvas + (size_t) sg.drawnFirst * SG_SCREEN_WIDTH, (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32));
+	at += (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32);
+	if (sf7000On) {
+		sf7000StateSave(at);
+	}
 }
 
 bool sgStateLoad(const u8* state, size_t size) {
@@ -434,7 +484,7 @@ bool sgStateLoad(const u8* state, size_t size) {
 	}
 	memcpy(&h, state, sizeof(h));
 	if (memcmp(h.magic, "armGEN", 7) || h.size != size || h.ram != (sg.cart.ram ? sg.cart.ramSize : 0) || h.rows > SG_SCREEN_HEIGHT ||
-	    size != sizeof(h) + sizeof(sg) + h.ram + (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32)) {
+	    size != sizeof(h) + sizeof(sg) + h.ram + (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32) + sf7000StateSize()) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
@@ -442,6 +492,9 @@ bool sgStateLoad(const u8* state, size_t size) {
 	memcpy(&sg, at, sizeof(sg));
 	at += sizeof(sg);
 	sg.canvas = live.canvas, sg.picture = live.picture, sg.cart.rom = live.cart.rom, sg.cart.ram = live.cart.ram, sg.tape.high = live.tape.high;
+	// (the tape in the deck now, wound to where the state had it, or its end)
+	sg.tape.length = live.tape.length, sg.tape.frequency = live.tape.frequency, sg.tapeThread.scalar = live.tapeThread.scalar;
+	sg.tape.position = sg.tape.position < sg.tape.length ? sg.tape.position : sg.tape.length;
 	memcpy(sg.threads, live.threads, sizeof(sg.threads));
 	sg.psgSample = live.psgSample;
 	memcpy(sg.cart.ram, at, h.ram);
@@ -449,6 +502,10 @@ bool sgStateLoad(const u8* state, size_t size) {
 	memset(sg.canvas, 0, sizeof(u32) * SG_SCREEN_WIDTH * SG_SCREEN_HEIGHT);
 	if (h.rows) {
 		memcpy(sg.canvas + (size_t) sg.drawnFirst * SG_SCREEN_WIDTH, at, (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32));
+	}
+	at += (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32);
+	if (sf7000On) {
+		sf7000StateLoad(at);
 	}
 	return true;
 }
@@ -478,6 +535,70 @@ void sgTapePlay(bool playing) {
 
 void sgTapeRewind(void) {
 	sg.tape.position = 0;
+}
+
+bool sgTapeInsert(const u8* data, size_t size, bool wav) {
+	if (!sgSetTape(data, size, wav)) {
+		return false;
+	}
+	if (sg.model != SG_SC3000 || !sg.cart.rom || !tapeHigh) {
+		return true;
+	}
+	u8* high = malloc(tapeLength ? tapeLength : 1);
+	if (!high) {
+		return false;
+	}
+	memcpy(high, tapeHigh, tapeLength);
+	free(sg.tape.high);
+	sg.tape.high = high;
+	sg.tape.length = tapeLength, sg.tape.frequency = tapeFrequency, sg.tape.position = 0;
+	sg.tape.playing = sg.tape.output = false;
+	threadFrequency(&sg.tapeThread, tapeFrequency);
+	// The tape's clock first in the scheduler, as at power-on, starting now
+	if (sg.threads[0] != &sg.tapeThread) {
+		memmove(&sg.threads[1], &sg.threads[0], sizeof(sg.threads) - sizeof(sg.threads[0]));
+		sg.threads[0] = &sg.tapeThread;
+	}
+	sg.tapeThread.clock = sg.cpuThread.clock;
+	return true;
+}
+
+static u8* recorded;
+static u32 recordedCount, recordedCapacity;
+static u64 recordOwed;
+
+enum { RECORD_RATE = 44100, RECORD_MOST = RECORD_RATE * 60 * 30 };
+
+static void recordRun(u64 time) {
+	u64 const step = THREAD_SECOND / RECORD_RATE;
+	recordOwed += time;
+	u8 const level = (u8) BIT(sg.ppi.portC, 4);
+	while (recordOwed >= step) {
+		recordOwed -= step;
+		if (recordedCount == recordedCapacity) {
+			u32 grown = recordedCapacity ? recordedCapacity * 2 : RECORD_RATE * 10;
+			grown = grown > RECORD_MOST ? RECORD_MOST : grown;
+			u8* more = grown > recordedCapacity ? realloc(recorded, grown) : NULL;
+			if (!more) {
+				recording = false;  // (full)
+				return;
+			}
+			recorded = more, recordedCapacity = grown;
+		}
+		recorded[recordedCount++] = level;
+	}
+}
+
+void sgTapeRecord(bool on) {
+	if (on && !recording) {
+		recordedCount = 0, recordOwed = 0;
+	}
+	recording = on && sg.model == SG_SC3000;
+}
+
+const u8* sgTapeRecorded(u32* count) {
+	*count = recordedCount;
+	return recorded;
 }
 
 // A little-endian number of so many bytes.
@@ -601,6 +722,11 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 	}
 
 	memset(sg.ram, 0xff, sizeof(sg.ram));
+	if (sg.model == SG_SC3000 && sf7000Wanted()) {
+		// (the data a disk, in the SF-7000 in the cartridge slot)
+		sf7000Insert(rom, size);
+		sf7000On = true;
+	}
 	sg.canvas = calloc(SG_SCREEN_WIDTH * SG_SCREEN_HEIGHT, sizeof(u32));
 	sg.picture = calloc(SG_SCREEN_WIDTH * SG_SCREEN_HEIGHT, sizeof(u32));
 	sgPower();
@@ -608,6 +734,8 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 }
 
 void sgUnload(void) {
+	recording = false;
+	sf7000Unload();
 	free(sg.tape.high);
 	free(sg.cart.rom);
 	free(sg.cart.ram);

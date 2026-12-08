@@ -1055,6 +1055,10 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (mdPico && address >= 0x800000 && address <= 0x9fffff) {
 		return picoRead(upper, lower, address, data);
 	}
+	if (mdPicoKeyboard && (address & 0xff0000) == 0x200000) {
+		u8 const byte = picoKeyboardRead();
+		return (u16) (byte << 8 | byte);
+	}
 	if (mdPico && address <= 0x3fffff && address >= md.cart.romSize * 2) {
 		return 0;  // (past a Pico cartridge's ROM, where its accessories would answer: nothing there)
 	}
@@ -1132,6 +1136,12 @@ void mdBusAccessWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (mdPico && address >= 0x800000 && address <= 0x9fffff) {
 		picoWrite(upper, lower, address, data);
+		return;
+	}
+	if (mdPicoKeyboard && (address & 0xff0000) == 0x200000) {
+		if (lower) {
+			picoKeyboardWrite((u8) data);
+		}
 		return;
 	}
 	if (address <= 0x9fffff) {
@@ -1779,6 +1789,9 @@ void mdPower(bool reset) {
 		picoPower();
 		md.threads[md.threadCount++] = &pico.thread;
 	}
+	if (mdPicoKeyboard) {
+		picoKeyboardPower();
+	}
 	for (u32 n = 0; n < md.threadCount; ++n) {
 		if (md.threads[n]) {
 			md.threads[n]->clock = n;
@@ -2260,6 +2273,9 @@ size_t mdStateSize(void) {
 	if (mdPico) {
 		size += sizeof(pico);
 	}
+	if (mdPicoKeyboard) {
+		size += sizeof(picoKeyboard);
+	}
 	return size;
 }
 
@@ -2292,6 +2308,10 @@ void mdStateSave(u8* state) {
 	if (mdPico) {
 		memcpy(at, &pico, sizeof(pico));
 		at += sizeof(pico);
+	}
+	if (mdPicoKeyboard) {
+		memcpy(at, &picoKeyboard, sizeof(picoKeyboard));
+		at += sizeof(picoKeyboard);
 	}
 	size_t size;
 	if (md.cart.m24c) {
@@ -2337,7 +2357,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 	size_t const picture = (size_t) MD_SCREEN_WIDTH * md.rows * sizeof(u32);
 	u32 const pictures = heldAt <= heldCount ? waitingPictures(pending, heldCount, heldAt) : 0;
 	if (heldAt > heldCount || pictures > 64 ||
-	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? sizeof(m32x) + 2 : 0) + (mdPico ? sizeof(pico) : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
+	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? sizeof(m32x) + 2 : 0) + (mdPico ? sizeof(pico) : 0) + (mdPicoKeyboard ? sizeof(picoKeyboard) : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
 	    || (rows && (u64) last * MD_SCREEN_WIDTH >= (u64) MD_SCREEN_WIDTH * md.rows)) {
 		return false;
 	}
@@ -2386,6 +2406,10 @@ bool mdStateLoad(const u8* state, size_t size) {
 		memcpy(&pico, at, sizeof(pico));
 		at += sizeof(pico);
 		pico.buttons = buttons, pico.penX = x, pico.penY = y;  // (the player's hands stay where they are)
+	}
+	if (mdPicoKeyboard) {
+		memcpy(&picoKeyboard, at, sizeof(picoKeyboard));
+		at += sizeof(picoKeyboard);
 	}
 	if (md.cart.m24c) {
 		memcpy(md.cart.m24c, at, sizeof(struct M24c));
@@ -2440,10 +2464,14 @@ static u32 roundUp(u32 size) {
 }
 
 // Whether a game is a Pico one: 0 by its header, 1 always, 2 never.
-static int picoMode;
+static int picoMode, picoKeyboardMode;
 
 void mdSetPico(int mode) {
 	picoMode = mode;
+}
+
+void mdSetPicoKeyboard(int mode) {
+	picoKeyboardMode = mode;
 }
 
 bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
@@ -2462,6 +2490,7 @@ bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	// (The one game whose region the rearranged ROM would change isn't one of those rearranged.)
 	md.mega32X = loading32x;
 	mdPico = !md.mega32X && (picoMode == 1 || (!picoMode && picoIdentify(rom, size)));
+	mdPicoKeyboard = mdPico && (picoKeyboardMode == 1 || (!picoKeyboardMode && picoKeyboardIdentify(rom, size)));
 	md.region = (u8) (region >= 0 ? region : md.mega32X ? identifyRegion32x(rom, size) : identifyRegion(rom, size, name));
 	md.frequency = md.region == MD_PAL ? 4433618.75 * 12.0 : 315.0 / 88.0 * 1000000.0 * 15.0;
 	// With a 32X the 68000 lets the parts it doesn't talk to all the time catch up less often.
@@ -2632,7 +2661,7 @@ bool mdLoadCartMdPlus(const u8* rom, size_t size, const char* name, struct Compa
 
 void mdUnload(void) {
 	mdRenderStop();
-	mdPico = false;
+	mdPico = mdPicoKeyboard = false;
 	if (md.megasd.disc && !(md.megaCD && mcd.disc == md.megasd.disc)) {
 		compactDiscClose(md.megasd.disc);
 	}
