@@ -19,7 +19,7 @@ set(ARQULATORS_TOOLS ON)
 add_subdirectory(arqulators)
 
 # The emulator: the chips the consoles share, then each console.
-add_library(arq_gen STATIC src/memory.c src/sound.c src/sn76489.c src/m24c.c src/ym2413.c src/ym2612.c src/ms/ms.c src/ms/vdp.c src/ms/cart.c src/md/md.c src/md/vdp.c src/md/vdpthread.c src/md/apu.c src/md/apufast.c src/md/svp.c src/md/megasd.c src/md/mcd.c src/md/mcdcpu.c src/md/m32x.c src/md/pico.c src/compactdisc.c src/sg/sg.c src/sg/sf7000.c src/sg/vdp.c)
+add_library(arq_gen STATIC src/memory.c src/sound.c src/sn76489.c src/m24c.c src/ym2413.c src/ym2612.c src/ms/ms.c src/ms/vdp.c src/ms/cart.c src/ms/systeme.c src/md/md.c src/md/vdp.c src/md/vdpthread.c src/md/apu.c src/md/apufast.c src/md/svp.c src/md/megasd.c src/md/mcd.c src/md/mcdcpu.c src/md/m32x.c src/md/pico.c src/compactdisc.c src/sg/sg.c src/sg/sf7000.c src/sg/vdp.c)
 target_include_directories(arq_gen PUBLIC src)
 # The recompilers' code generators, the 68000 (cpu/m68k: the Mega Drive's and the Mega CD's), and the disc
 # reader (CHDs, cue sheets with their audio files, ISOs...).

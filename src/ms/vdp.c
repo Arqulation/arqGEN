@@ -288,7 +288,14 @@ static void spriteRun(u8 hoffset, u16 voffset) {
 
 // dac.cpp
 
+static u32 dacColor(unsigned index);
+
+// (with msTransparent where it is a palette's colour 0: System E's front VDP shows the back one there)
 static u32 dacPalette(unsigned index) {
+	return dacColor(index) | ((index & 15) ? 0 : msTransparent);
+}
+
+static u32 dacColor(unsigned index) {
 	// The TMS9918A's colours, approximated as RGB6 palette colours.
 	static const u8 palette[16] = {
 		0x00, 0x00, 0x08, 0x0c, 0x10, 0x30, 0x01, 0x3c,

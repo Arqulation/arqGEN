@@ -15,6 +15,7 @@
 
 #include "composite.h"
 #include "files.h"
+#include "inplace.h"
 #include "unpack.h"
 
 #include <math.h>
@@ -1574,6 +1575,8 @@ static void readMsPort(unsigned port, unsigned player) {
 	ms.pad[port] = pad;
 }
 
+static void readSystemE(void);
+
 static void readPads(void) {
 	inputPoll();
 	for (int n = 0; n < 4; ++n) {
@@ -1587,6 +1590,10 @@ static void readPads(void) {
 	}
 	if (megaDrive() && mdPicoKeyboard) {
 		readPicoKeyboard();
+	}
+	if (msSystemE) {
+		readSystemE();
+		return;
 	}
 	unsigned msPlayer = 0;  // the frontend's players in turn: four for a Master Tap
 	for (unsigned port = 0; port < 2; ++port) {
@@ -2521,6 +2528,195 @@ static bool startLink(int model, int region, const struct MsGame* firstGame) {
 	return true;
 }
 
+// System E: MAME's sets, each ROM found by its CRC in the zip (or the parent set's zip beside it), laid
+// out as MAME has them; the DIP switches as MAME's defaults are; the vertical ones turned.
+struct SeRom {
+	u32 crc, offset, size;
+};
+static const struct SeGame {
+	const char* name;
+	const char* parent;
+	u8 kind, start1, dsw2, turned, encrypted;
+	u32 region;
+	struct SeRom roms[5];
+} seGames[] = {
+	{"hangonjr", NULL, SE_WHEEL, 0x10, 0xff, 0, 0, 0x30000,
+	 {{0xd63925a7, 0x00000, 0x8000}, {0xee3caab3, 0x10000, 0x8000}, {0xd2ba9bc9, 0x18000, 0x8000}, {0xe14da070, 0x20000, 0x8000}, {0x3810cbf5, 0x28000, 0x8000}}},
+	{"slapshtr", NULL, SE_JOY, 0x40, 0xff, 0, 0, 0x30000,
+	 {{0x894adb04, 0x00000, 0x8000}, {0x61c938b6, 0x10000, 0x8000}, {0x8ee2951a, 0x18000, 0x8000}, {0x41482aa0, 0x20000, 0x8000}, {0xc67e1aef, 0x28000, 0x8000}}},
+	{"transfrm", NULL, SE_JOY, 0x40, 0xfc, 0, 0, 0x30000,
+	 {{0xccf1d123, 0x00000, 0x8000}, {0xdf0f639f, 0x10000, 0x8000}, {0x0f38ea96, 0x18000, 0x8000}, {0x9d485df6, 0x20000, 0x8000}, {0x0052165d, 0x28000, 0x8000}}},
+	{"astrofl", "transfrm", SE_JOY, 0x40, 0xfc, 0, 1, 0x30000,
+	 {{0x66061137, 0x00000, 0x8000}, {0xdf0f639f, 0x10000, 0x8000}, {0x0f38ea96, 0x18000, 0x8000}, {0xf8c352d5, 0x20000, 0x8000}, {0x0052165d, 0x28000, 0x8000}}},
+	{"ridleofp", NULL, SE_DIAL, 0x40, 0xfe, 1, 0, 0x30000,
+	 {{0x4404c7e7, 0x00000, 0x8000}, {0x35964109, 0x10000, 0x8000}, {0xfcda1dfa, 0x18000, 0x8000}, {0x0b87244f, 0x20000, 0x8000}, {0x14781e56, 0x28000, 0x8000}}},
+	{"opaopa", NULL, SE_JOY, 0x40, 0xfd, 0, 1, 0x30000,
+	 {{0x024b1244, 0x00000, 0x8000}, {0x6bc41d6e, 0x10000, 0x8000}, {0x395c1d0a, 0x18000, 0x8000}, {0x4ca132a2, 0x20000, 0x8000}, {0xa165e2ef, 0x28000, 0x8000}}},
+	{"opaopan", "opaopa", SE_JOY, 0x40, 0xfd, 0, 0, 0x30000,
+	 {{0x101c5c6a, 0x00000, 0x8000}, {0x15203a42, 0x10000, 0x8000}, {0xb4e83340, 0x18000, 0x8000}, {0xc51aad27, 0x20000, 0x8000}, {0xbd0a6248, 0x28000, 0x8000}}},
+	{"fantzn2", NULL, SE_JOY, 0x40, 0xfd, 0, 1, 0x50000,
+	 {{0x76db7b7b, 0x00000, 0x8000}, {0x57b45681, 0x10000, 0x10000}, {0xa231dc85, 0x20000, 0x10000}, {0x6f7a9f5f, 0x30000, 0x10000}, {0xb14db5af, 0x40000, 0x10000}}},
+	{"tetrisse", NULL, SE_JOY, 0x40, 0xfd, 0, 0, 0x30000, {{0xef3c7a38, 0x00000, 0x8000}, {0x28b550bf, 0x10000, 0x8000}, {0x5aa114e9, 0x18000, 0x8000}}},
+	{"megrescu", NULL, SE_DIAL, 0x40, 0xef, 1, 0, 0x30000,
+	 {{0x490d0059, 0x00000, 0x8000}, {0x278caba8, 0x10000, 0x8000}, {0xbda242d1, 0x18000, 0x8000}, {0x56e36f85, 0x20000, 0x8000}, {0x5b74c767, 0x28000, 0x8000}}},
+};
+static const struct SeGame* seGame;
+
+static u32 crc32Of(const u8* data, size_t size) {
+	static u32 table[256];
+	if (!table[1]) {
+		for (u32 n = 0; n < 256; ++n) {
+			u32 c = n;
+			for (int k = 0; k < 8; ++k) {
+				c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+			}
+			table[n] = c;
+		}
+	}
+	u32 crc = ~0u;
+	for (size_t n = 0; n < size; ++n) {
+		crc = table[(crc ^ data[n]) & 0xff] ^ (crc >> 8);
+	}
+	return ~crc;
+}
+
+// The ROMs of a zip that are a set's, put in its region (found: a bit for each).
+static u32 seFill(const char* path, const struct SeGame* g, u8* region, u32 found) {
+	struct InPlace* zip = inPlaceOpen(path);
+	if (!zip) {
+		return found;
+	}
+	for (int i = 0; i < inPlaceCount(zip); ++i) {
+		struct InPlaceFile* f = inPlaceMember(zip, i);
+		int64_t const size = f ? inPlaceFileSize(f) : 0;
+		if (size <= 0 || size > 0x10000) {
+			continue;
+		}
+		u8 bytes[0x10000];
+		if (!inPlaceFileRead(f, 0, bytes, (size_t) size)) {
+			continue;
+		}
+		u32 const crc = crc32Of(bytes, (size_t) size);
+		for (int r = 0; r < 5; ++r) {
+			if (g->roms[r].size && g->roms[r].crc == crc && g->roms[r].size == (u32) size) {
+				memcpy(region + g->roms[r].offset, bytes, (size_t) size);
+				found |= 1u << r;
+			}
+		}
+	}
+	inPlaceClose(zip);
+	return found;
+}
+
+// The set a zip is (by its fixed code's ROM), or NULL.
+static const struct SeGame* seIdentify(const char* path) {
+	struct InPlace* zip = inPlaceOpen(path);
+	if (!zip) {
+		return NULL;
+	}
+	const struct SeGame* which = NULL;
+	for (int i = 0; i < inPlaceCount(zip) && !which; ++i) {
+		struct InPlaceFile* f = inPlaceMember(zip, i);
+		if (!f || inPlaceFileSize(f) != 0x8000) {
+			continue;
+		}
+		static u8 bytes[0x8000];
+		if (!inPlaceFileRead(f, 0, bytes, sizeof(bytes))) {
+			continue;
+		}
+		u32 const crc = crc32Of(bytes, sizeof(bytes));
+		for (size_t n = 0; n < sizeof(seGames) / sizeof(seGames[0]); ++n) {
+			which = seGames[n].roms[0].crc == crc ? &seGames[n] : which;
+		}
+	}
+	inPlaceClose(zip);
+	return which;
+}
+
+static bool loadSystemE(const struct SeGame* g) {
+	if (g->encrypted) {
+		loadError("This board's CPU decrypts its code, which isn't emulated yet.");
+		return false;
+	}
+	u8* region = calloc(1, g->region);
+	if (!region) {
+		return false;
+	}
+	u32 found = seFill(gamePath, g, region, 0);
+	u32 wanted = 0;
+	for (int r = 0; r < 5; ++r) {
+		wanted |= g->roms[r].size ? 1u << r : 0;
+	}
+	if (found != wanted && g->parent) {
+		char parent[4096];
+		const char* slash = strrchr(gamePath, '/');
+		int const folder = slash ? (int) (slash - gamePath + 1) : 0;
+		snprintf(parent, sizeof(parent), "%.*s%s.zip", folder, gamePath, g->parent);
+		found = seFill(parent, g, region, found);
+	}
+	if (found != wanted) {
+		free(region);
+		loadError("Some of %s's ROMs aren't in its zip%s.", g->name, g->parent ? " or its parent's" : "");
+		return false;
+	}
+	systemKind = SYSTEM_MS;
+	msConsoles[0].psgSample = psgStereo;
+	msConsoles[0].psgRepeat = NULL;
+	msConsoles[1].psgSample = NULL;
+	msConsoles[1].psgRepeat = NULL;
+	bool const ok = systemELoad(region, g->region, NULL, 0, g->kind, 0xff, g->dsw2);
+	free(region);
+	if (ok && g->turned) {
+		unsigned rotation = 3;  // (90 degrees clockwise)
+		environment(RETRO_ENVIRONMENT_SET_ROTATION, &rotation);
+	}
+	seGame = ok ? g : NULL;
+	return ok;
+}
+
+// System E's controls: each player's stick (or the wheel, pedal or dial) and two buttons, Select for a
+// coin and Start; player 1's L3 the service button and R3 the test switch.
+static void readSystemE(void) {
+	u8 e0 = 0xff;
+	for (unsigned port = 0; port < 2; ++port) {
+		u8 pad = 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_UP) ? (u8) ~0x01 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_DOWN) ? (u8) ~0x02 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? (u8) ~0x04 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? (u8) ~0x08 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_B) ? (u8) ~0x10 : 0xff;
+		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_A) ? (u8) ~0x20 : 0xff;
+		se.inputs[1 + port] = pad;
+		e0 &= held(port, RETRO_DEVICE_ID_JOYPAD_SELECT) ? (u8) ~(1u << port) : 0xff;
+		u8 const start = port ? 0x80 : seGame->start1;
+		e0 &= held(port, RETRO_DEVICE_ID_JOYPAD_START) ? (u8) ~start : 0xff;
+	}
+	e0 &= held(0, RETRO_DEVICE_ID_JOYPAD_R3) ? (u8) ~0x04 : 0xff;
+	e0 &= held(0, RETRO_DEVICE_ID_JOYPAD_L3) ? (u8) ~0x08 : 0xff;
+	se.inputs[0] = e0;
+	if (se.kind == SE_WHEEL) {
+		// the wheel on the left stick (or the D-pad), the pedal on R2 (or B)
+		int x = inputState(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+		if (!x) {
+			x = held(0, RETRO_DEVICE_ID_JOYPAD_LEFT) ? -32767 : held(0, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 32767 : 0;
+		}
+		se.analog[0] = (u8) (0x80 + x * 0x60 / 32768);
+		int pedal = inputState(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_R2);
+		if (!pedal) {
+			pedal = held(0, RETRO_DEVICE_ID_JOYPAD_B) || held(0, RETRO_DEVICE_ID_JOYPAD_R2) ? 32767 : 0;
+		}
+		se.analog[1] = (u8) (pedal * 255 / 32767);
+	} else if (se.kind == SE_DIAL) {
+		// each player's dial: the mouse, or the D-pad turning it steadily; B its left button, A its middle
+		for (unsigned port = 0; port < 2; ++port) {
+			int delta = inputState(port, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+			delta += held(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? -6 : held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 6 : 0;
+			systemEDial((int) port, delta);
+		}
+		se.dial.switches = (u8) ((held(0, RETRO_DEVICE_ID_JOYPAD_B) ? 4 : 0) | (held(0, RETRO_DEVICE_ID_JOYPAD_A) ? 1 : 0));
+	}
+}
+
 static bool loadMs(void) {
 	bool gg = arqHasExtension(kindPath, "gg");
 	systemKind = gg ? SYSTEM_GG : SYSTEM_MS;
@@ -2801,8 +2997,11 @@ bool retro_load_game(const struct retro_game_info* info) {
 		return false;
 	}
 	snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
+	// A System E set (MAME's zip)
+	seGame = NULL;
+	const struct SeGame* arcade = arqHasExtension(gamePath, "zip") ? seIdentify(gamePath) : NULL;
 	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
-	if (archiveIs(gamePath)) {
+	if (!arcade && archiveIs(gamePath)) {
 		// (a .bin last: a disc's tracks are .bin files beside its cue sheet)
 		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", "sf7", "omv", NULL};
 		// (and a cartridge dumped chip by chip, as MAME's software lists have the Pico's)
@@ -2825,10 +3024,10 @@ bool retro_load_game(const struct retro_game_info* info) {
 		}
 	}
 	bool cd = arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u");
-	if (!cd && !game) {
+	if (!cd && !game && !arcade) {
 		game = arqReadFile(gamePath, &gameSize);
 	}
-	if (!cd) {
+	if (!cd && !arcade) {
 		if (!game) {
 			loadError("Can't read the game.");
 			return false;
@@ -2841,7 +3040,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 		game = data;
 	}
 	bool ok;
-	if (arqHasExtension(kindPath, "sms") || arqHasExtension(kindPath, "gg")) {
+	if (arcade) {
+		ok = loadSystemE(arcade);
+	} else if (arqHasExtension(kindPath, "sms") || arqHasExtension(kindPath, "gg")) {
 		ok = loadMs();
 	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc") || arqHasExtension(kindPath, "sf7") || arqHasExtension(kindPath, "omv")) {
 		ok = loadSg();
@@ -2911,7 +3112,10 @@ void retro_unload_game(void) {
 	}
 	archiveClose(archive);
 	archive = NULL;
-	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
+	if (msSystemE) {
+		systemEUnload();
+		seGame = NULL;
+	} else if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 		twoSaveWrite();
 		msLinkStop();
 		linkGame[0] = 0;
@@ -3024,7 +3228,9 @@ void retro_run(void) {
 }
 
 void retro_reset(void) {
-	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
+	if (msSystemE) {
+		systemEPower();
+	} else if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 		if (msLinked) {
 			msLinkPower();
 		} else {
