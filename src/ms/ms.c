@@ -463,7 +463,36 @@ static void biosWrite(u16 address, u8 data) {
 	}
 }
 
+// Each console's 1 KB pages the CPU reads as plain memory: the byte at the page's start, or NULL where a
+// read goes the long way (mapUpdate whenever what's mapped may change). Not in the struct, so states
+// stay as they are.
+static const u8* readPages[2][64];
+
+static void mapUpdate(void) {
+	bool const gg = deviceGameGear();
+	const u8** pages = readPages[msNow != msConsoles];
+	for (u32 p = 0; p < 64; ++p) {
+		u16 const address = (u16) (p << 10);
+		const u8* at = NULL;
+		bool const bios = ms.bus.biosEnable && (!gg || address < 0x400);
+		bool const cart = gg ? address >= 0x400 || !ms.bus.biosEnable : ms.bus.cartridgeEnable;
+		if (!bios) {
+			const u8* c = cart && ms.cart.rom ? msCartPage(address) : msPagePass;
+			if (c != msPagePass) {
+				at = c;
+			} else if (address >= 0xc000 && ms.bus.ramEnable) {
+				at = &ms.ram[address & 0x1fff];
+			}
+		}
+		pages[p] = at;
+	}
+}
+
 static u8 cpuRead(u16 address) {
+	const u8* page = readPages[msNow != msConsoles][address >> 10];
+	if (page) {
+		return ms.bus.mdr = page[address & 0x3ff];
+	}
 	u8 data = mdr();
 	if (address >= 0xc000 && ms.bus.ramEnable) {
 		data = ms.ram[address & 0x1fff];
@@ -508,6 +537,10 @@ static void cpuWrite(u16 address, u8 data) {
 		if (address >= 0x400 || !ms.bus.biosEnable) {
 			msCartWrite(address, data);
 		}
+	}
+	// (the banks: a Sega board's and the BIOS's at the top, the others' below the RAM)
+	if (address >= 0xfffc || (address < 0xc000 && ms.cart.board != MS_BOARD_SEGA)) {
+		mapUpdate();
 	}
 }
 
@@ -641,6 +674,7 @@ static void cpuOut(u16 address, u8 data) {
 		ms.bus.cardEnable = !BIT(data, 5);
 		ms.bus.cartridgeEnable = !BIT(data, 6);
 		ms.bus.expansionEnable = !BIT(data, 7);
+		mapUpdate();
 	} else if ((port & 0xc1) == 0x01 && !lcd) {
 		u8 thLevel1 = ms.port[0].thLevel, thLevel2 = ms.port[1].thLevel;
 		ms.port[0].trDirection = BIT(data, 0);
@@ -888,6 +922,7 @@ void msPower(void) {
 	ms.vdpHorizon = 0;
 	ms.frame = false;
 	ms.drawnFirst = ~0u, ms.drawnLast = 0;
+	mapUpdate();
 }
 
 // mia.
@@ -962,6 +997,7 @@ void msUnload(void) {
 	void (*opllSample)(double) = ms.opllSample;
 	memset(&ms, 0, sizeof(ms));
 	ms.psgSample = psgSample, ms.psgRepeat = psgRepeat, ms.opllSample = opllSample;
+	mapUpdate();
 }
 
 // A state: a header, the struct without its two pictures, the save RAM, and the rows of the picture being
@@ -1036,6 +1072,7 @@ static bool stateLoad(const u8* state, size_t size) {
 	if (h.rows) {
 		memcpy(ms.canvas + (size_t) ms.drawnFirst * MS_SCREEN_WIDTH, at, (size_t) h.rows * MS_SCREEN_WIDTH * sizeof(u32));
 	}
+	mapUpdate();
 	return true;
 }
 

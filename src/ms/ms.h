@@ -275,6 +275,10 @@ int msScreenHeight(void);
 // cart.c
 u8 msCartRead(u16 address, u8 data);
 void msCartWrite(u16 address, u8 data);
+// Where the CPU reads a 1 KB page from the cartridge (address its start), when it's plain memory: its
+// first byte; msPagePass when the cartridge leaves the bus alone there; NULL when a read needs msCartRead.
+const u8* msCartPage(u16 address);
+extern const u8 msPagePass[1];
 void msCartPower(void);
 // vdp.c
 void msVdpPower(void);
