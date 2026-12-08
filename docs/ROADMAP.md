@@ -5,25 +5,25 @@ Each step ends with its part matching ares in `tools/gate.sh` or a test of its o
 1. **Master System and Game Gear.** Z80, VDP, PSG, FM unit, the cartridge boards, mia's table of
    games, the BIOS, the paddle, Sports Pad, Light Phaser, Mega Drive pads and mouse, save RAM and
    save states; beyond ares, the Light Phaser seeing the screen, the Master Tap, the 3-D glasses,
-   the Graphic Board and the Game Gear's Gear-to-Gear cable (two consoles in one core). Done; left:
-   System E.
+   the Graphic Board and the Game Gear's Gear-to-Gear cable (two consoles in one core). Done, and
+   System E, the arcade board with two VDPs (its wheel, dial and pads); left: its encrypted sets.
 2. **Mega Drive.** 68000, the VDP (ares's accurate one first, as the reference for a faster one),
    YM2612, PSG, the Z80 side, cartridge boards and their save memory, controllers, the mouse, the
    TMSS, save states; beyond ares, the Team Player and 4-Way Play, the Menacer and Justifier, the
    XE-1AP, the Activator, the Action Replay and lock-on cartridges, the Pico's pen and pages, and a
    choice of FM chip (the first consoles' YM2612 with its DAC's crossover distortion, or the later
-   YM3438). Done; left: the Game Genie cart (no ROM here to test it with), the Pico's keyboard.
-   **SG-1000** (ares's own small core, with the TMS9918) and the SC-3000's keyboard and tape are done
-   too, and the Terebi Oekaki tablet; left: recording to tape, the Othello Multivision, the SF-7000,
-   and the arcade board.
+   YM3438), and the Keyboard Pico. Done; left: the Game Genie cart (no ROM here to test it with).
+   **SG-1000** (ares's own small core, with the TMS9918), the SC-3000's keyboard and tape (played and
+   recorded), the SF-7000 with its disk drive, the Othello Multivision and the Terebi Oekaki tablet are
+   done too; left: the arcade board.
 3. **Mega CD.** The second 68000, the CD drive and its controller, the graphics ASIC, PCM, CD
    audio. Discs as cue sheets (BIN, ISO, WAV, Ogg Vorbis, FLAC or MP3 tracks), CHD and m3u lists,
-   changed from the frontend's menu; backup RAM per game or per BIOS, and the RAM cartridge. Done;
-   left: subchannel files, CD+G.
+   changed from the frontend's menu; backup RAM per game or per BIOS, and the RAM cartridge, and
+   CD+G from a disc's subchannel (a .ccd's .sub, a CHD's or MDS's own) or a .cdg beside it. Done.
 4. **32X.** The two SH-2s, its frame buffer and PWM sound. Done; left: 32X games on CD.
 5. **Product.** The libretro core is done: save states, cheats (Game Genie, Action Replay and
    address:value codes), soft patches, memory maps for achievements, disc changes, every device in
-   the ports, the SC-3000's keyboard, and options for model, region, BIOS, TMSS, borders, the left
+   the ports, the SC-3000's keyboard and tape deck, the Pico's keyboard, and options for model, region, BIOS, TMSS, borders, the left
    bar, aspect ratio, the Game Gear's wider screen, LCD ghosting, NTSC filters, interlace, chip and
    per-channel volumes, a low-pass filter and EQ, mono, VGM logging, the light-gun crosshair, the
    mouse's and paddle's feel, the CPU's clock (25% to 400%), frameskip (Auto or fixed), touch for the
