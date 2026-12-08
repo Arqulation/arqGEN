@@ -144,6 +144,34 @@ static bool paletteEngaged(void) {
 	return !m32x.vdp.vblank && !m32x.vdp.hblank && (m32x.vdp.latch.mode & 1);
 }
 
+// The last FEN each SH-2 read. (A read catches the VDP up after it takes the frame buffer's bit, so the
+// next read can differ.)
+static u16 fenSeen[2];
+
+// Fast's wait loops on the VDP's registers (sh2config.h SH2_POLL_UNTIL): with nothing else running,
+// only the time moves FEN, through the fill and the refresh slots.
+int32_t m32xPollUntil(unsigned which, u32 A, i32 from) {
+	if ((A & 0xe) != 0xa) {
+		return from;
+	}
+	const u16 held = (u16) (m32x.vdp.framebufferActive | !paletteEngaged() << 13 | m32x.vdp.hblank << 14 | m32x.vdp.vblank << 15);
+	if ((fenSeen[which] & 0xe001) != held) {
+		return from;
+	}
+	if (m32x.vdp.latch.mode != 0 && m32x.vdp.framebufferSelect != m32x.vdp.framebufferActive) {
+		return INT32_MAX;
+	}
+	if (from < m32x.fillUntil) {
+		return m32x.fillUntil;
+	}
+	u64 at = threadAt(from), until = mdVdpRefreshUntil(at);
+	if (until == UINT64_MAX) {
+		return INT32_MAX;
+	}
+	i64 end = (i64) from + (i64) ((until - at + m32x.thread.scalar - 1) / m32x.thread.scalar);
+	return end > INT32_MAX ? INT32_MAX : (i32) end;
+}
+
 static void fill(void) {
 	const i32 now = shNow();
 	if (now < m32x.fillUntil) {
@@ -423,6 +451,7 @@ static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 		SET(data, 13, 13, !paletteEngaged());
 		SET(data, 14, 14, m32x.vdp.hblank);
 		SET(data, 15, 15, m32x.vdp.vblank);
+		fenSeen[which] = data;
 		break;
 	}
 	return data;
