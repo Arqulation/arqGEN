@@ -526,16 +526,63 @@ static const u64 spread[256] = {
 #undef S1
 };
 
+// What a Mode 4 line's background is drawn from, and its pixels from..to-1 a tile at a time: each
+// one's palette index, with bit 5 for its priority (only where its colour isn't 0), as
+// backgroundGraphics3 has them.
+struct Tiles {
+	u32 rowBase[2], rowLine[2], quirk;
+	bool hscrolled, vscrollLock;
+	u8 hscroll;
+	const u8* vram;
+};
+
+static void backgroundSpan(const struct Tiles* r, u32 from, u32 to, u8* background) {
+	const u8* const vram = r->vram;
+	u32 x = from;
+	for (u32 const fine = r->hscroll & 7; x < to && x < fine; ++x) {
+		background[x] = 0;
+	}
+	while (x < to) {
+		u8 const hoffset = r->hscrolled ? (u8) (x - r->hscroll) : (u8) x;
+		int const scrolled = !r->vscrollLock || hoffset <= 191;
+		u32 const nameTableAddress = ((r->rowBase[scrolled] + ((u32) (hoffset >> 3) << 1)) & 0x3fff) & r->quirk;
+		u32 const line = r->rowLine[scrolled];
+		u16 const pattern = (u16) (vram[nameTableAddress] | vram[(nameTableAddress | 1) & 0x3fff] << 8);
+		u32 const row = BIT(pattern, 10) ? line ^ 7 : line;
+		u32 const patternAddress = row << 2 | BITS(pattern, 0, 8) << 5;
+		u64 row8 = spread[vram[patternAddress | 0]] | spread[vram[patternAddress | 1]] << 1 | spread[vram[patternAddress | 2]] << 2 |
+		           spread[vram[patternAddress | 3]] << 3;
+		if (BIT(pattern, 9)) {
+			row8 = __builtin_bswap64(row8);
+		}
+		u8 colors[8];
+		memcpy(colors, &row8, 8);
+		u8 const palette = (u8) (BIT(pattern, 11) << 4), priority = (u8) (BIT(pattern, 12) << 5);
+		for (u32 k = hoffset & 7; k < 8 && x < to; ++k, ++x) {
+			u8 const color = colors[k];
+			background[x] = (u8) (palette | color | (color ? priority : 0));
+		}
+	}
+}
+
 // Pixels from..to-1 of a Mode 4 line, the same as backgroundRun, spriteRun and dacRun one at a time: each
 // tile row read once, and the sprites laid out over the span one at a time (nothing they are drawn from
-// changes inside a span).
+// changes inside a span). What the pixels leave behind in the VDP is written once at the end: a store into
+// the console would otherwise have every field read again through ms.
 static void drawSpan(u32 from, u32 to, u32 vlinesOfMode) {
+	struct MsVdp* const v = &V;
+	const u8* const vram = v->vram;
+	u8 const lineY = v->y;
+	bool const shown = v->io.displayEnable;
 	u8 sprites[256];
 	memset(sprites + from, 0, to - from);
-	int hlimit = (8 << V.sprite.io.zoom) - 1;
-	int vlimit = (8 << V.sprite.io.zoom << V.sprite.io.size) - 1;
+	unsigned const zoom = v->sprite.io.zoom;
+	int const hlimit = (8 << zoom) - 1;
+	int const vlimit = (8 << zoom << v->sprite.io.size) - 1;
+	u32 const spritePatterns = BIT(v->sprite.io.patternTableAddress, 2) << 13;
+	bool collision = false;
 	for (int n = 0; n < 8; ++n) {
-		int ox = V.sprite.objects[n].x, oy = V.sprite.objects[n].y;
+		int ox = v->sprite.objects[n].x, oy = v->sprite.objects[n].y;
 		if (oy == 0xd0) {
 			continue;
 		}
@@ -543,84 +590,77 @@ static void drawSpan(u32 from, u32 to, u32 vlinesOfMode) {
 		if (first > last) {
 			continue;
 		}
-		u32 y = (u32) (((int) V.y - oy) >> V.sprite.io.zoom);
-		u32 address = ((((u32) V.sprite.objects[n].pattern << 3) + (y & (u32) vlimit)) & 0x7ff) << 2;
-		address |= BIT(V.sprite.io.patternTableAddress, 2) << 13;
-		u8 planes[4] = {readVram(address | 0), readVram(address | 1), readVram(address | 2), readVram(address | 3)};
+		u32 y = (u32) (((int) lineY - oy) >> zoom);
+		u32 address = ((((u32) v->sprite.objects[n].pattern << 3) + (y & (u32) vlimit)) & 0x7ff) << 2 | spritePatterns;
+		u64 const row8 = spread[vram[(address | 0) & 0x3fff]] | spread[vram[(address | 1) & 0x3fff]] << 1 | spread[vram[(address | 2) & 0x3fff]] << 2 |
+		                 spread[vram[(address | 3) & 0x3fff]] << 3;
+		u8 colors[8];
+		memcpy(colors, &row8, 8);
 		for (int x = first; x <= last; ++x) {
-			unsigned index = (((u32) (x - ox) >> V.sprite.io.zoom) ^ 7) & 7;
-			u8 color = (u8) (BIT(planes[0], index) | BIT(planes[1], index) << 1 | BIT(planes[2], index) << 2 | BIT(planes[3], index) << 3);
+			u8 color = colors[((u32) (x - ox) >> zoom) & 7];
 			if (!color) {
 				continue;
 			}
-			if (sprites[x] && V.io.displayEnable) {
-				V.sprite.io.collision = 1;
+			if (sprites[x] && shown) {
+				collision = true;
 				continue;
 			}
 			sprites[x] = color;
 		}
 	}
-	u32 palette[32];
-	for (unsigned index = 0; index < 32; ++index) {
-		palette[index] = dacPalette(index);
+	if (collision) {
+		v->sprite.io.collision = 1;
 	}
-	u32 const backdrop = palette[16 | (V.dac.io.backdropColor & 15)];
-	// The two rows a pixel's tile can be on: scrolled, and (right of the vertical scroll lock) not.
-	u32 rowBase[2], rowLine[2];
+	// A Game Gear game's pixels outside the Game Gear's screen aren't drawn when nothing more is shown
+	u32 drawFrom = from, drawTo = to;
+	if (msScreenOnly && modeGameGear()) {
+		bool const onScreen = lineY >= 24 && lineY < 168;
+		drawFrom = onScreen && from < 48 ? 48 : from;
+		drawTo = onScreen && to > 208 ? 208 : onScreen ? to : from;
+		drawFrom = drawFrom < drawTo ? drawFrom : drawTo;
+	}
+	struct Tiles r;
 	for (int scrolled = 0; scrolled < 2; ++scrolled) {
-		u16 voffset = scrolled ? (u16) ((V.y + V.background.latch.vscroll) & 0x1ff) : V.y;
+		u16 voffset = scrolled ? (u16) ((lineY + v->background.latch.vscroll) & 0x1ff) : lineY;
 		if (vlinesOfMode == 192) {
 			voffset %= 224;
-			rowBase[scrolled] = ((u32) (V.background.io.nameTableAddress >> 1) << 11) + ((u32) (voffset >> 3) << 6);
+			r.rowBase[scrolled] = ((u32) (v->background.io.nameTableAddress >> 1) << 11) + ((u32) (voffset >> 3) << 6);
 		} else {
 			voffset %= 256;
-			rowBase[scrolled] = ((u32) (V.background.io.nameTableAddress >> 2) << 12 | 0x0700) + ((u32) (voffset >> 3) << 6);
+			r.rowBase[scrolled] = ((u32) (v->background.io.nameTableAddress >> 2) << 12 | 0x0700) + ((u32) (voffset >> 3) << 6);
 		}
-		rowLine[scrolled] = voffset & 7;
+		r.rowLine[scrolled] = voffset & 7;
 	}
-	u32 const quirk = vlinesOfMode == 192 && V.revision == 1 ? ~(1u << 10) | BIT(V.background.io.nameTableAddress, 0) << 10 : ~0u;
-	bool const hscrolled = !V.background.io.hscrollLock || V.y >= 16;
-	u32 rowAddress = ~0u;
-	u16 pattern = 0;
-	u8 colors[8] = {0};
-	for (u32 x = from; x < to; ++x) {
-		u8 hoffset = (u8) x;
-		V.background.output.color = V.background.output.palette = V.background.output.priority = 0;
-		if (hoffset >= BITS(V.background.latch.hscroll, 0, 2)) {
-			if (hscrolled) {
-				hoffset = (u8) (hoffset - V.background.latch.hscroll);
-			}
-			int scrolled = !V.background.io.vscrollLock || hoffset <= 191;
-			u32 nameTableAddress = ((rowBase[scrolled] + ((u32) (hoffset >> 3) << 1)) & 0x3fff) & quirk;
-			u32 line = rowLine[scrolled];
-			if ((nameTableAddress << 3 | line) != rowAddress) {
-				rowAddress = nameTableAddress << 3 | line;
-				pattern = (u16) (readVram(nameTableAddress | 0) | readVram(nameTableAddress | 1) << 8);
-				u32 row = BIT(pattern, 10) ? line ^ 7 : line;
-				u32 patternAddress = row << 2 | BITS(pattern, 0, 8) << 5;
-				u64 row8 = spread[readVram(patternAddress | 0)] | spread[readVram(patternAddress | 1)] << 1 | spread[readVram(patternAddress | 2)] << 2 |
-				           spread[readVram(patternAddress | 3)] << 3;
-				if (BIT(pattern, 9)) {
-					row8 = __builtin_bswap64(row8);
-				}
-				memcpy(colors, &row8, 8);
-			}
-			u8 color = colors[hoffset & 7];
-			V.background.output.palette = BIT(pattern, 11);
-			V.background.output.priority = color ? BIT(pattern, 12) : 0;
-			V.background.output.color = color;
+	r.quirk = vlinesOfMode == 192 && v->revision == 1 ? ~(1u << 10) | BIT(v->background.io.nameTableAddress, 0) << 10 : ~0u;
+	r.hscrolled = !v->background.io.hscrollLock || lineY >= 16;
+	r.hscroll = v->background.latch.hscroll;
+	r.vscrollLock = v->background.io.vscrollLock;
+	r.vram = vram;
+	u8 background[256];
+	if (drawFrom < drawTo) {
+		u32 palette[32];
+		for (unsigned index = 0; index < 32; ++index) {
+			palette[index] = dacPalette(index);
 		}
-		u32 color = backdrop;
-		if (V.io.displayEnable && (!V.dac.io.leftClip || x >= 8)) {
-			if (V.background.output.priority || !sprites[x]) {
-				color = palette[V.background.output.palette << 4 | V.background.output.color];
-			} else {
-				color = palette[16 | sprites[x]];
-			}
+		u32 const backdrop = palette[16 | (v->dac.io.backdropColor & 15)];
+		backgroundSpan(&r, drawFrom, drawTo, background);
+		u32 const clipped = v->dac.io.leftClip ? 8 : 0;
+		u32* const out = v->dac.output + 13;  // (x + 13 is under 284 for every x of a line)
+		for (u32 x = drawFrom; x < drawTo; ++x) {
+			u8 const b = background[x], sprite = sprites[x];
+			u32 color = (b & 0x20) || !sprite ? palette[b & 31] : palette[16 | sprite];
+			out[x] = shown && x >= clipped ? color : backdrop;
 		}
-		V.dac.output[(x + 13) % MS_SCREEN_WIDTH] = color;
 	}
-	V.sprite.output.color = to > from ? sprites[to - 1] : V.sprite.output.color;
+	// What the last pixel leaves in the VDP, as drawing it one at a time does
+	if (to > from) {
+		if (drawTo != to) {
+			backgroundSpan(&r, to - 1, to, background);
+		}
+		u8 const b = background[to - 1];
+		v->background.output.color = b & 15, v->background.output.palette = BIT(b, 4), v->background.output.priority = BIT(b, 5);
+		v->sprite.output.color = sprites[to - 1];
+	}
 }
 
 // The VDP until it is ahead of the CPU: 684 clocks a line, a pixel drawn every two of the first 512

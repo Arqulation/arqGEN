@@ -18,6 +18,7 @@
 struct Ms msConsoles[2];
 struct Ms* msNow = &msConsoles[0];
 bool msLinked;
+bool msScreenOnly;
 
 static bool deviceGameGear(void) {
 	return ms.model == MS_GAME_GEAR;

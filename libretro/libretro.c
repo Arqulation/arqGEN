@@ -2735,6 +2735,7 @@ void retro_run(void) {
 	// a 3-D game's frame is for the eye its shutters were open for as it began
 	bool otherEye = systemKind == SYSTEM_MS && eyeShown >= 0 && (ms.glasses & 0x80) && (ms.glasses & 1) != eyeShown;
 	if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
+		msScreenOnly = systemKind == SYSTEM_GG && !ggExtended;
 		if (msLinked) {
 			msLinkRunFrame();
 			if (++twoSaveCheck % 600 == 0) {

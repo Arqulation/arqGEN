@@ -263,6 +263,10 @@ bool msStateLoad(const u8* state, size_t size);
 u8* msSaveMemory(size_t* size);
 // A copy of the console's BIOS for games loaded from now on (NULL: none, the cartridge runs at once).
 void msSetBios(const u8* rom, size_t size);
+// Set by the frontend when it shows a Game Gear game's own screen and no more (160 by 144 of the 256 by
+// 192 the VDP makes): the VDP then draws only that, and the rest of the picture is left blank. Sprite
+// collisions are still found on whole lines.
+extern bool msScreenOnly;
 // Runs to the end of the frame: ms.picture is it.
 void msRunFrame(void);
 int msScreenHeight(void);
