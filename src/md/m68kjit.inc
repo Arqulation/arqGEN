@@ -989,6 +989,68 @@ static bool jit68Instruction(struct Jit68Ctx* x, u32 address, u16 opcode) {
 		jit68Call(x, (const void*) jit68Read32);
 		a64_str_w(e, 0, 19, A68(ar));
 		return false;
+	case JK_MOVEM_TO_MEM_E:
+	case JK_MOVEM_TO_REG_E: {
+		// The list's registers in order (-(An): A7 down to D0, each below the last); the address in w25
+		// across the calls. To memory, -(An) writes a long's low word first; from memory, one word more is
+		// read past the last. The clocks are the interpreter's: 8 (to memory) or 12, the address's
+		// extension, and 4 or 8 a register.
+		static const u8 extra[12] = { 0, 0, 0, 0, 0, 4, 6, 4, 8, 4, 6, 0 };
+		bool toMem = kind == JK_MOVEM_TO_MEM_E;
+		u32 list = jit68Word(x), bytes = size == 2 ? 4 : 2, count = 0;
+		for (u32 n = 0; n < 16; n++) {
+			count += list >> n & 1;
+		}
+		jit68Cycles(x, (toMem ? 8 : 12) + extra[am] + count * (size == 2 ? 8 : 4));
+		if (am == 3 || am == 4) {
+			a64_ldr_w(e, 25, 19, A68(ar));
+		} else {
+			jit68Address(x, am, ar, size);
+		}
+		for (u32 n = 0; n < 16; n++) {
+			if (!(list >> n & 1)) {
+				continue;
+			}
+			u32 index = am == 4 ? 15 - n : n;
+			int at = index < 8 ? D68(index) : A68(index & 7);
+			if (am == 4) {
+				a64_sub_w_imm(e, 25, 25, bytes);
+			}
+			if (toMem) {
+				a64_ldr_w(e, 24, 19, at);
+				if (size == 2 && am == 4) {
+					a64_add_w_imm(e, 0, 25, 2);
+					a64_mov_w(e, 1, 24);
+					jit68Call(x, (const void*) jit68Write16);
+					a64_mov_w(e, 0, 25);
+					a64_lsr_w_imm(e, 1, 24, 16);
+					jit68Call(x, (const void*) jit68Write16);
+				} else {
+					a64_mov_w(e, 0, 25);
+					a64_mov_w(e, 1, 24);
+					jit68Call(x, (const void*) (size == 2 ? jit68Write32 : jit68Write16));
+				}
+			} else {
+				a64_mov_w(e, 0, 25);
+				jit68Call(x, (const void*) (size == 2 ? jit68Read32 : jit68Read16));
+				if (size == 1) {
+					a64_sxth_w(e, 0, 0);
+				}
+				a64_str_w(e, 0, 19, at);
+			}
+			if (am != 4) {
+				a64_add_w_imm(e, 25, 25, bytes);
+			}
+		}
+		if (!toMem) {
+			a64_mov_w(e, 0, 25);
+			jit68Call(x, (const void*) jit68Read16);
+		}
+		if (am == 3 || am == 4) {
+			a64_str_w(e, 25, 19, A68(ar));
+		}
+		return false;
+	}
 	case JK_CLR_E:
 		jit68Cycles(x, am == 0 ? (size == 2 ? 6 : 4) : (size == 2 ? 12 : 8) + jit68EaClocks(am, size));
 		a64_mov_w_imm(e, 24, 0);
@@ -1012,6 +1074,12 @@ static bool jit68Knows(u16 opcode) {
 		return false;
 	}
 	if ((kind == JK_LINK_A || kind == JK_UNLK_A) && (op->a & 7) == 7) {
+		return false;
+	}
+	if (kind == JK_MOVEM_TO_MEM_E && !(am == 2 || am == 4 || am == 5 || am == 7 || am == 8)) {
+		return false;
+	}
+	if (kind == JK_MOVEM_TO_REG_E && !(am == 2 || am == 3 || am == 5 || am == 7 || am == 8 || am == 9)) {
 		return false;
 	}
 	if (kind == JK_BTST_E && (am == 1 || am == 11)) {
