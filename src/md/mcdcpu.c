@@ -535,19 +535,33 @@ static void eventWait(u32 clocks) {
 	finish();
 }
 
+static inline u16 eventReadDone(u16 data);
+
 static u16 eventRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (replaying()) {
 		mcd.at++;
 		return mcd.log[mcd.logAt++];
 	}
-	bool unit = arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000;
-	if (unit) {
+	if (arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000) {
+		u32 at = address & 0xffffff;
+		if (at >= 0xff800e && at <= 0xff802f) {
+			return eventReadDone(busRead(upper, lower, address, data));  // (the main 68000's flags and words)
+		}
+		if (at <= 0x0dffff && !mcd.gpu.active && !mcd.cdc.transfer.active) {
+			return eventReadDone(busRead(upper, lower, address, data));  // (word RAM, which only they change)
+		}
 		settle();
+		data = busRead(upper, lower, address, data);
+		if (at >= 0xff8000 && at <= 0xff800d) {
+			quiet = unitQuiet();  // (the CD controller's registers: a read can end a transfer)
+		}
+		return eventReadDone(data);
 	}
 	data = busRead(upper, lower, address, data);
-	if (unit) {
-		quiet = unitQuiet();  // (a read can start or end a transfer)
-	}
+	return eventReadDone(data);
+}
+
+static inline u16 eventReadDone(u16 data) {
 	finish();
 	if (mcd.logged >= sizeof(mcd.log) / sizeof(mcd.log[0])) {
 		abort();
