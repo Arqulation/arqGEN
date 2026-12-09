@@ -1707,6 +1707,24 @@ static const struct retro_input_descriptor sgDescriptors[] = {
 #undef PAD
 	{ 0, 0, 0, 0, NULL },
 };
+
+// System E's (readSystemE): each player's stick or dial and two buttons, a coin and Start; player 1's
+// wheel and pedal, where the set has them, and the service button and test switch.
+static const struct retro_input_descriptor seDescriptors[] = {
+#define PAD(port)                                                                       \
+	DPAD(port),                                                                         \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "1" },                    \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "2" },                    \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Coin" },            \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" }
+	PAD(0), PAD(1),
+#undef PAD
+	{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, "Wheel" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "Pedal" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Service" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Test" },
+	{ 0, 0, 0, 0, NULL },
+};
 #undef DPAD
 
 // The devices each system's ports take.
@@ -3084,7 +3102,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	}
 	makeColors();
 	previousWidth = previousHeight = 0;
-	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) (megaDrive && mdPico ? picoDescriptors : megaDrive ? mdDescriptors : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors));
+	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) (megaDrive && mdPico ? picoDescriptors : megaDrive ? mdDescriptors : msSystemE ? seDescriptors : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors));
 	giveControllerInfo();
 	if (megaDrive && mdPico) {
 		pico.page = 0;  // (the book shut: games show their title for its cover)
