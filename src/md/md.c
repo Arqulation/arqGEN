@@ -1865,7 +1865,7 @@ static bool hashIs(const u8* data, size_t size, const char* hex) {
 static int identifyRegion(const u8* rom, size_t size, const char* name) {
 	u32 offset = 0;
 	if (!memcmp(&rom[0x180], "GM MK-1563 -00", 14) && size == 4 << 20) {
-		offset = 0x200000;  // Sonic & Knuckles with Sonic 3: Sonic 3's header
+		offset = 0x200000;  // a 1994 lock-on platformer dumped with the game it locks onto: that game's header
 	}
 	// The field as ares's mia takes it: all sixteen bytes whatever they are (nothing, if the first is
 	// zero), less the spaces at the end.
@@ -1967,26 +1967,27 @@ static void identifyStorage(u8* rom, size_t* length) {
 		enable = 1;
 	}
 
-	// Triple Play 96 and Triple Play - Gold Edition: 2 MiB of ROM, 32 KiB of RAM at $200001, and 1 MiB of ROM at $300000.
-	static const char* const triplePlay[2][3] = {
+	// Two editions of a mid-1990s baseball game: 2 MiB of ROM, 32 KiB of RAM at $200001, and 1 MiB of ROM at $300000.
+	static const char* const ramBetweenRoms[2][3] = {
 		{"GM T-172026-04", "2712d5233e7e8f50a5a0ed954c404c16dd4bc20321ac19035bc8d3b07be10b72", "a912d184412f764cef828e36aa44868b1515bfa1730327acbe480c8b95179225"},
 		{"GM T-172116-00", "979531ead09319a57ec6e3a892128782aa9713369ba4e400414ba0d26e6053cf", "306cfa0e742cf6ee5adc1d544fccb2ef3ed3c19716055a4daceb25a2ad5aadcf"},
 	};
 	for (int n = 0; n < 2; ++n) {
-		if (!memcmp(&rom[0x180], triplePlay[n][0], 14) && size >= 3 << 20 && hashIs(rom, 2 << 20, triplePlay[n][1])) {
-			if (hashIs(&rom[2 << 20], 1 << 20, triplePlay[n][2])) {
+		if (!memcmp(&rom[0x180], ramBetweenRoms[n][0], 14) && size >= 3 << 20 && hashIs(rom, 2 << 20, ramBetweenRoms[n][1])) {
+			if (hashIs(&rom[2 << 20], 1 << 20, ramBetweenRoms[n][2])) {
 				if (size < 4 << 20) {
 					memset(&rom[size], 0, (4 << 20) - size);
 				}
 				size = 4 << 20;
 				memcpy(&rom[3 << 20], &rom[2 << 20], 1 << 20);
 				enable = 1;
-			} else if (size == 4 << 20 && hashIs(&rom[3 << 20], 1 << 20, triplePlay[n][2])) {
+			} else if (size == 4 << 20 && hashIs(&rom[3 << 20], 1 << 20, ramBetweenRoms[n][2])) {
 				enable = 1;
 			}
 		}
 	}
-	// QuackShot (World) (Rev A): 512 KiB wired without A18 and A19, A20 as A19: each half four times over.
+	// A 1991 platformer (the World release, revision A): 512 KiB wired without A18 and A19, A20 as A19: each
+	// half four times over.
 	if (hashIs(rom, *length, "44c96f106b966d55131473ea6554522279953c73cf33e2ad34abc73f1bcc465d")) {
 		size = 2 << 20;
 		for (int n = 0; n < 4; ++n) {
@@ -1996,7 +1997,7 @@ static void identifyStorage(u8* rom, size_t* length) {
 			memcpy(&rom[n * (256 << 10)], &rom[0], 256 << 10);
 		}
 	}
-	// Super Bubble Bobble (Taiwan): past its protection.
+	// An unlicensed Taiwanese platformer: past its protection.
 	if (hashIs(rom, *length, "e0a310c89961d781432715f71ce92d2d559fc272a7b46ea7b77383365b27ce21")) {
 		rom[0x0123e4] = 0x60;
 		rom[0x0123e5] = 0x2a;
@@ -2004,7 +2005,8 @@ static void identifyStorage(u8* rom, size_t* length) {
 	*length = size;
 
 	c->board = game && game->realtec ? MD_BOARD_REALTEC : game && game->jcart ? MD_BOARD_JCART : MD_BOARD_STANDARD;
-	// The SVP cartridge, by the name in its header (control characters as spaces, runs of spaces as one).
+	// The SVP cartridge (a 1994 racing game, the one game made for the chip), by the CRC-32 of the name in its
+	// header (control characters as spaces, runs of spaces as one).
 	char title[49] = {0};
 	int titleLength = 0;
 	for (int n = 0; n < 48; ++n) {
@@ -2018,7 +2020,7 @@ static void identifyStorage(u8* rom, size_t* length) {
 		--titleLength;
 	}
 	title[titleLength] = 0;
-	if (!strcmp(title, "Virtua Racing")) {
+	if (titleLength == 13 && arqCrc32(title, 13) == 0x80edc4d5) {
 		c->board = MD_BOARD_SVP;
 		md.svp.haveRom = svpRom != NULL;
 		for (int n = 0; svpRom && n < 1024; ++n) {

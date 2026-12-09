@@ -15,6 +15,7 @@
 #include "sg/sg.h"
 
 #include "composite.h"
+#include "crc32.h"
 #include "files.h"
 #include "inplace.h"
 #include "unpack.h"
@@ -2417,7 +2418,9 @@ static bool loadMd(void) {
 	if (!mdLoad(game, gameSize, name, region)) {
 		return false;
 	}
-	if (optionIs(environment, "arq_gen_lock_on", "On") && !(gameSize >= 0x130 && !memcmp(game + 0x120, "SONIC & KNUCKLES", 16))) {
+	// (Not under itself: the lock-on cartridge's own game, a 1994 platformer, known by the CRC-32 of its
+	// header's domestic name.)
+	if (optionIs(environment, "arq_gen_lock_on", "On") && !(gameSize >= 0x130 && arqCrc32(game + 0x120, 16) == 0x4b9ad626)) {
 		size_t topSize = 0, chipSize = 0;
 		u8* top = systemFile("sk.bin", &topSize);
 		u8* chip = systemFile("sk2chip.bin", &chipSize);
