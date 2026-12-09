@@ -946,6 +946,22 @@ static bool jit68Instruction(struct Jit68Ctx* x, u32 address, u16 opcode) {
 		jit68SetD(x, reg, size, 24);
 		return false;
 	}
+	case JK_BTST_E: {
+		// (Z only; the bit's number from the extension word, taken modulo the size: 32 for a register, 8 for
+		// memory.)
+		u32 index = jit68Word(x) & (jit68Bits[size] - 1);
+		jit68Cycles(x, am == 0 ? 10 : 8 + jit68EaClocks(am, 0));
+		jit68Read(x, am, ar, size);
+		if (index) {
+			a64_lsr_w_imm(e, 9, 24, (int) index);
+			a64_and_w_imm(e, 9, 9, 1);
+		} else {
+			a64_and_w_imm(e, 9, 24, 1);
+		}
+		a64_cmp_w_imm(e, 9, 0);
+		jit68Flag(x, R68(z), A64_EQ);
+		return false;
+	}
 	case JK_CLR_E:
 		jit68Cycles(x, am == 0 ? (size == 2 ? 6 : 4) : (size == 2 ? 12 : 8) + jit68EaClocks(am, size));
 		a64_mov_w_imm(e, 24, 0);
@@ -966,6 +982,9 @@ static bool jit68Knows(u16 opcode) {
 	}
 	unsigned am = op->a >> 3;
 	if ((kind == JK_JSR_E || kind == JK_JMP_E || kind == JK_LEA_EA) && (am < 2 || am == 3 || am == 4 || am == 11)) {
+		return false;
+	}
+	if (kind == JK_BTST_E && (am == 1 || am == 11)) {
 		return false;
 	}
 	if ((kind == JK_CLR_E || kind == JK_ANDI_E || kind == JK_ORI_E) && am == 1) {
