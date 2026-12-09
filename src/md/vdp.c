@@ -3033,6 +3033,10 @@ void mdVdpPower(bool reset) {
 	v.dac.active = -1;
 }
 
+static bool refreshSlot(u32 slot, bool wide, u32 steps) {
+	return (slot < (wide ? 160u : 128u) && (slot & 31) == 25) || (slot == steps - 7 && !displayEnable());
+}
+
 // Whether at (in the threads' time) is on a refresh slot. The line engine has no slots: at is placed in
 // its line as linePlace does, and the slots are line()'s refresh slots.
 bool mdVdpRefreshing(u64 at) {
@@ -3044,5 +3048,29 @@ bool mdVdpRefreshing(u64 at) {
 	u64 len = (u64) lineClocks(wide) * md.vdpThread.scalar, start = lineStart();
 	u64 into = at >= start ? (at - start) % len : len - 1 - (start - at - 1) % len;
 	u32 steps = wide ? 210 : 171, slot = (u32) (into / md.vdpThread.scalar * steps / lineClocks(wide));
-	return (slot < (wide ? 160u : 128u) && (slot & 31) == 25) || (slot == steps - 7 && !displayEnable());
+	return refreshSlot(slot, wide, steps);
+}
+
+// The threads' time up to which mdVdpRefreshing() answers as at at, the VDP left where it is (at when
+// that can't be told, UINT64_MAX when the answer stays).
+u64 mdVdpRefreshUntil(u64 at) {
+	if (!lineEngine()) {
+		return at;
+	}
+	if (v.pc != 1 && v.pc != 2) {
+		return UINT64_MAX;
+	}
+	bool wide = v.latch.displayWidth;
+	u32 clocks = lineClocks(wide), steps = wide ? 210 : 171;
+	u64 scalar = md.vdpThread.scalar, len = (u64) clocks * scalar, start = lineStart();
+	u64 into = at >= start ? (at - start) % len : len - 1 - (start - at - 1) % len;
+	u32 slot = (u32) (into / scalar * steps / clocks);
+	bool now = refreshSlot(slot, wide, steps);
+	for (u32 s = slot + 1; s <= slot + steps; s++) {
+		if (refreshSlot(s % steps, wide, steps) != now) {
+			u64 begin = (u64) (s / steps) * len + ((u64) (s % steps) * clocks + steps - 1) / steps * scalar;
+			return at + (begin - into);
+		}
+	}
+	return UINT64_MAX;
 }

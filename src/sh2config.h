@@ -55,6 +55,10 @@ extern uintptr_t m32xBootMap[2];
 // between slices).
 #define SH2_POLL_RAM_MASK 0xDFFC0000u
 #define SH2_POLL_RAM_BASE 0x06000000u
+// The VDP's registers, where FEN moves with the time alone while a slice runs.
+int32_t m32xPollUntil(unsigned which, uint32_t A, int32_t from);
+#define SH2_POLL_TIMED 0x20004100u
+#define SH2_POLL_UNTIL(W, A, from) m32xPollUntil((W), (A), (from))
 
 static inline __attribute__((format(printf, 1, 2))) void m32xSh2Dbg(const char* format, ...) {
 	(void) format;
