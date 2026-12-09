@@ -18,9 +18,11 @@
 
 static const u16 Unmapped = 0;
 
-// The clocks moved on: what hangs off them.
-static void step(u32 clocks) {
-	mcdGpuStep(clocks);
+// The clocks moved on: what hangs off them (step: the processor's clock too).
+static void stepUnit(u32 clocks) {
+	if (mcd.gpu.active) {
+		mcdGpuStep(clocks);
+	}
 
 	mcd.counter.divider += clocks;
 	while (mcd.counter.divider >= 384) {
@@ -35,9 +37,16 @@ static void step(u32 clocks) {
 	}
 
 	mcd.counter.dma += clocks;
-	while (mcd.counter.dma >= 6) {
-		mcd.counter.dma -= 6;
-		mcdCdcTransferDma();
+	if (mcd.counter.dma >= 6) {
+		u8 to = mcd.cdc.transfer.destination;
+		if (mcd.cdc.transfer.active && (to == 4 || to == 5 || to == 7)) {
+			while (mcd.counter.dma >= 6) {
+				mcd.counter.dma -= 6;
+				mcdCdcTransferDma();
+			}
+		} else {
+			mcd.counter.dma %= 6;  // (no transfer to run: the DMA's turns pass)
+		}
 	}
 
 	mcd.counter.pcm += clocks;
@@ -45,8 +54,31 @@ static void step(u32 clocks) {
 		mcd.counter.pcm -= 12500000 / 44100.0;
 		mcdCddSample();
 	}
+}
 
+static void step(u32 clocks) {
+	stepUnit(clocks);
 	mcd.thread.clock += mcd.thread.scalar * clocks;
+}
+
+// How many clocks the unit can go on without anything happening in it: to the divider's next turn (the
+// CD controller and drive, the timer, the PCM chip), the drive's next sample, the graphics chip's next
+// line and the DMA's next word (rounded down: at worst it's stepped early, with nothing to do).
+static u32 unitQuiet(void) {
+	u32 quiet = 384u - mcd.counter.divider;
+	double sample = 12500000 / 44100.0 - mcd.counter.pcm;
+	u32 toSample = sample > 0 ? (u32) sample : 0;
+	if (toSample < quiet) {
+		quiet = toSample;
+	}
+	if (mcd.gpu.active && mcd.gpu.period - mcd.gpu.counter < quiet) {
+		quiet = mcd.gpu.period - mcd.gpu.counter;
+	}
+	u8 to = mcd.cdc.transfer.destination;
+	if (mcd.cdc.transfer.active && (to == 4 || to == 5 || to == 7) && 6u - mcd.counter.dma < quiet) {
+		quiet = 6u - mcd.counter.dma;
+	}
+	return quiet;
 }
 
 static void resetCpu(void);
@@ -441,12 +473,47 @@ static inline void finish(void) {
 	/* fall through */ \
 case (id):
 
+// Balanced and Fast: the clocks of the instruction under way (owed), added to the processor's clock at
+// its end; and those the rest of the unit hasn't had yet (held), given to it once it has something to do
+// (quiet: unitQuiet), before the processor reaches anything but program RAM (the registers, word RAM, the
+// PCM chip), and before the main 68000 has its turn. So the unit moves on in the instruction it would have
+// at each of its bus cycles, but stepped once for many instructions. (Exact steps at each, as ares does.)
+static u32 owed, held, quiet;
+
+static inline void settle(void) {
+	mcd.thread.clock += mcd.thread.scalar * owed;
+	held += owed;
+	owed = 0;
+	if (held) {
+		u32 clocks = held;
+		held = 0;
+		stepUnit(clocks);
+	}
+	quiet = unitQuiet();
+}
+
+static inline void instructionDone(void) {
+	mcd.thread.clock += mcd.thread.scalar * owed;
+	held += owed;
+	owed = 0;
+	if (held >= quiet) {
+		u32 clocks = held;
+		held = 0;
+		stepUnit(clocks);
+		quiet = unitQuiet();
+	}
+}
+
 static void eventIdle(u32 clocks) {
 	if (replaying()) {
 		mcd.at++;
 		return;
 	}
-	step(clocks);
+	if (arq_genMode != MODE_EXACT) {
+		owed += clocks;
+	} else {
+		step(clocks);
+	}
 	finish();
 }
 
@@ -455,23 +522,46 @@ static void eventWait(u32 clocks) {
 		mcd.at++;
 		return;
 	}
+	if (arq_genMode != MODE_EXACT) {
+		owed += clocks;  // (Balanced and Fast stop only at the end of an instruction: see mcdLoop)
+		finish();
+		return;
+	}
 	switch (mcd.stage) {
 	case 0:
 		step(clocks);
-		if (arq_genMode != MODE_EXACT) {
-			break;  // (Fast stops only at the end of an instruction: see mcdLoop)
-		}
 		YIELD(1);
 	}
 	finish();
 }
+
+static inline u16 eventReadDone(u16 data);
 
 static u16 eventRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (replaying()) {
 		mcd.at++;
 		return mcd.log[mcd.logAt++];
 	}
+	if (arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000) {
+		u32 at = address & 0xffffff;
+		if (at >= 0xff800e && at <= 0xff802f) {
+			return eventReadDone(busRead(upper, lower, address, data));  // (the main 68000's flags and words)
+		}
+		if (at <= 0x0dffff && !mcd.gpu.active && !mcd.cdc.transfer.active) {
+			return eventReadDone(busRead(upper, lower, address, data));  // (word RAM, which only they change)
+		}
+		settle();
+		data = busRead(upper, lower, address, data);
+		if (at >= 0xff8000 && at <= 0xff800d) {
+			quiet = unitQuiet();  // (the CD controller's registers: a read can end a transfer)
+		}
+		return eventReadDone(data);
+	}
 	data = busRead(upper, lower, address, data);
+	return eventReadDone(data);
+}
+
+static inline u16 eventReadDone(u16 data) {
 	finish();
 	if (mcd.logged >= sizeof(mcd.log) / sizeof(mcd.log[0])) {
 		abort();
@@ -488,6 +578,9 @@ static void eventWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	switch (mcd.stage) {
 	case 0:
+		if (arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000) {
+			settle();
+		}
 		// Word RAM that the main 68000 has: held until it is handed over (or this processor is halted).
 		while (!busWrite(upper, lower, address, data)) {
 			step(7);
@@ -495,6 +588,9 @@ static void eventWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 			if (mcd.io.halt) {
 				break;
 			}
+		}
+		if (arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000) {
+			quiet = unitQuiet();  // (a write can start the graphics chip or a transfer)
 		}
 	}
 	finish();
@@ -515,25 +611,25 @@ static u8 choose(void) {
 		return 0;
 	}
 	if (mcd.irq.pending) {
-		if (1 > m68k.r.i && mcdIrqLower(&mcd.gpu.irq)) {
+		if (1 > m68k.r.i && mcd.gpu.irq.pending && mcdIrqLower(&mcd.gpu.irq)) {
 			return 1;
 		}
-		if (2 > m68k.r.i && mcdIrqLower(&mcd.external.irq)) {
+		if (2 > m68k.r.i && mcd.external.irq.pending && mcdIrqLower(&mcd.external.irq)) {
 			return 2;
 		}
-		if (3 > m68k.r.i && mcdIrqLower(&mcd.timer.irq)) {
+		if (3 > m68k.r.i && mcd.timer.irq.pending && mcdIrqLower(&mcd.timer.irq)) {
 			return 3;
 		}
-		if (4 > m68k.r.i && mcdIrqLower(&mcd.cdd.irq)) {
+		if (4 > m68k.r.i && mcd.cdd.irq.pending && mcdIrqLower(&mcd.cdd.irq)) {
 			return 4;
 		}
-		if (5 > m68k.r.i && mcdIrqLower(&mcd.cdc.irq.line)) {
+		if (5 > m68k.r.i && mcd.cdc.irq.line.pending && mcdIrqLower(&mcd.cdc.irq.line)) {
 			return 5;
 		}
-		if (6 > m68k.r.i && mcdIrqLower(&mcd.irq.subcode)) {
+		if (6 > m68k.r.i && mcd.irq.subcode.pending && mcdIrqLower(&mcd.irq.subcode)) {
 			return 6;
 		}
-		if (mcdIrqLower(&mcd.irq.reset)) {
+		if (mcd.irq.reset.pending && mcdIrqLower(&mcd.irq.reset)) {
 			return 7;
 		}
 	}
@@ -541,8 +637,10 @@ static u8 choose(void) {
 }
 
 static NOINLINE void mcdLoop(void) {
+	quiet = unitQuiet();
 	while (true) {
 		if (arq_genMode != MODE_EXACT && !mcd.running && md.cpuThread.clock < mcd.thread.clock) {
+			settle();
 			return;
 		}
 		if (mcd.running) {
@@ -573,6 +671,9 @@ static NOINLINE void mcdLoop(void) {
 			m_prefetch();
 		} else {
 			m68kInstruction();
+		}
+		if (arq_genMode != MODE_EXACT) {
+			instructionDone();
 		}
 		mcd.running = false;
 	}
