@@ -450,12 +450,30 @@ static inline void finish(void) {
 	/* fall through */ \
 case (id):
 
+// Balanced and Fast: the clocks of the instruction under way not yet stepped. They are stepped at its
+// end, and before it reaches anything but program RAM (the registers, word RAM, the PCM chip), so the
+// rest of the unit moves on once an instruction rather than at each of its bus cycles. (Exact steps at
+// each, as ares does.)
+static u32 owed;
+
+static inline void settle(void) {
+	if (owed) {
+		u32 clocks = owed;
+		owed = 0;
+		step(clocks);
+	}
+}
+
 static void eventIdle(u32 clocks) {
 	if (replaying()) {
 		mcd.at++;
 		return;
 	}
-	step(clocks);
+	if (arq_genMode != MODE_EXACT) {
+		owed += clocks;
+	} else {
+		step(clocks);
+	}
 	finish();
 }
 
@@ -464,12 +482,14 @@ static void eventWait(u32 clocks) {
 		mcd.at++;
 		return;
 	}
+	if (arq_genMode != MODE_EXACT) {
+		owed += clocks;  // (Balanced and Fast stop only at the end of an instruction: see mcdLoop)
+		finish();
+		return;
+	}
 	switch (mcd.stage) {
 	case 0:
 		step(clocks);
-		if (arq_genMode != MODE_EXACT) {
-			break;  // (Fast stops only at the end of an instruction: see mcdLoop)
-		}
 		YIELD(1);
 	}
 	finish();
@@ -479,6 +499,9 @@ static u16 eventRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (replaying()) {
 		mcd.at++;
 		return mcd.log[mcd.logAt++];
+	}
+	if ((address & 0xffffff) >= 0x080000) {
+		settle();
 	}
 	data = busRead(upper, lower, address, data);
 	finish();
@@ -497,6 +520,9 @@ static void eventWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	switch (mcd.stage) {
 	case 0:
+		if ((address & 0xffffff) >= 0x080000) {
+			settle();
+		}
 		// Word RAM that the main 68000 has: held until it is handed over (or this processor is halted).
 		while (!busWrite(upper, lower, address, data)) {
 			step(7);
@@ -583,6 +609,7 @@ static NOINLINE void mcdLoop(void) {
 		} else {
 			m68kInstruction();
 		}
+		settle();
 		mcd.running = false;
 	}
 }
