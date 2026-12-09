@@ -1243,7 +1243,7 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	// (A Mega CD's program and word RAM, there, are never in the table: only the 68000's RAM is, so its
 	// writes, a game's all the time, change nothing the table or the compiled code read from.)
 	if ((address <= 0x3fffff && !(md.megaCD && !md.mega32X)) || (address >= 0xa13000 && address <= 0xa130ff) ||
-	    (address >= 0xa14000 && address <= 0xa14fff)) {
+	    (address >= 0xa14000 && address <= 0xa14fff) || (md.megaCD && (address | 1) == 0xa12007)) {
 		mdPagesLost();  // (a bank, the save RAM or the boot ROM may be switched)
 	} else if (md.mega32X && address >= 0xa15100 && address <= 0xa15107) {
 		// The 32X's mapping (the adapter, RV, the bank) changed: games write these registers often for the
@@ -1342,6 +1342,24 @@ static void makePages32x(void) {
 	}
 }
 
+// A Mega CD's boot ROM where the 68000 sees its first 64 KiB: the H-interrupt vector (at $70) is the
+// Mega CD's register there.
+static u16 mcdBiosPage[0x8000];
+
+// With a Mega CD and no cartridge: its boot ROM, at $000000 and its mirrors to $1fffff.
+static void makePagesMcd(void) {
+	if (!md.megaCD || md.mega32X || md.cart.rom || !md.cpu.io.romEnable) {
+		return;
+	}
+	memcpy(mcdBiosPage, mcd.bios, sizeof(mcdBiosPage));
+	mcdBiosPage[0x70 >> 1] = (u16) (mcd.io.vectorLevel4 >> 16);
+	mcdBiosPage[0x72 >> 1] = (u16) mcd.io.vectorLevel4;
+	for (u32 page = 0; page < 0x20; ++page) {
+		u32 address = page << 16 & ~0x1c0000u;
+		readPages[page] = address == 0 ? mcdBiosPage : address == 0x10000 ? &mcd.bios[0x8000] : NULL;
+	}
+}
+
 static void makePages(void) {
 	pagesMade = true;
 	if (arq_genMode == MODE_EXACT) {
@@ -1363,6 +1381,7 @@ static void makePages(void) {
 		}
 		readPages[page] = first;
 	}
+	makePagesMcd();
 }
 
 // The table emptied, to be made again at the next read the long way.
