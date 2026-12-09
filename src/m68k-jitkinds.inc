@@ -1,6 +1,6 @@
 // Made by tools/m68kjitkinds.py from m68k-ops.inc's m68kExecute; edit that, not this.
 
-enum { JK_NONE, JK_BCC_II, JK_BRA_I, JK_BSR_I, JK_DBCC_ID, JK_TST_E, JK_CMP_ED, JK_CMPI_E, JK_CMPA_EA, JK_MOVE_EE, JK_MOVEA_EA, JK_MOVEQ_ID, JK_ADD_ED, JK_SUB_ED, JK_ADDQ_IE, JK_SUBQ_IE, JK_ADDQ_IA, JK_SUBQ_IA, JK_ADDA_EA, JK_SUBA_EA, JK_AND_ED, JK_OR_ED, JK_ANDI_E, JK_ORI_E, JK_LEA_EA, JK_JSR_E, JK_JMP_E, JK_RTS, JK_EXT_D, JK_SWAP_D, JK_NOP, JK_LSL_ID, JK_LSR_ID, JK_ASL_ID, JK_ASR_ID, JK_CLR_E, JK_BTST_E };
+enum { JK_NONE, JK_BCC_II, JK_BRA_I, JK_BSR_I, JK_DBCC_ID, JK_TST_E, JK_CMP_ED, JK_CMPI_E, JK_CMPA_EA, JK_MOVE_EE, JK_MOVEA_EA, JK_MOVEQ_ID, JK_ADD_ED, JK_SUB_ED, JK_ADDQ_IE, JK_SUBQ_IE, JK_ADDQ_IA, JK_SUBQ_IA, JK_ADDA_EA, JK_SUBA_EA, JK_AND_ED, JK_OR_ED, JK_ANDI_E, JK_ORI_E, JK_LEA_EA, JK_JSR_E, JK_JMP_E, JK_RTS, JK_EXT_D, JK_SWAP_D, JK_NOP, JK_LSL_ID, JK_LSR_ID, JK_ASL_ID, JK_ASR_ID, JK_CLR_E, JK_BTST_E, JK_LINK_A, JK_UNLK_A };
 
 // Each handler's kind (JK_) and size (0 byte, 1 word, 2 long).
 static const u8 m68kJitKinds[221][2] = {
@@ -104,7 +104,7 @@ static const u8 m68kJitKinds[221][2] = {
 	{JK_JMP_E, 1},  // JMP_E
 	{JK_JSR_E, 1},  // JSR_E
 	{JK_LEA_EA, 1},  // LEA_EA
-	{JK_NONE, 1},  // LINK_A
+	{JK_LINK_A, 1},  // LINK_A
 	{JK_LSL_ID, 0},  // LSL_ID
 	{JK_LSL_ID, 1},  // LSL_ID
 	{JK_LSL_ID, 2},  // LSL_ID
@@ -224,5 +224,5 @@ static const u8 m68kJitKinds[221][2] = {
 	{JK_TST_E, 0},  // TST_E
 	{JK_TST_E, 1},  // TST_E
 	{JK_TST_E, 2},  // TST_E
-	{JK_NONE, 1},  // UNLK_A
+	{JK_UNLK_A, 1},  // UNLK_A
 };

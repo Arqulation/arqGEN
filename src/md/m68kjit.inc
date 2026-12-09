@@ -962,6 +962,33 @@ static bool jit68Instruction(struct Jit68Ctx* x, u32 address, u16 opcode) {
 		jit68Flag(x, R68(z), A64_EQ);
 		return false;
 	}
+	case JK_LINK_A: {
+		// (An pushed, An = SP, SP += the displacement; A7 itself isn't taken.)
+		u32 disp = (u32) (s16) jit68Word(x);
+		jit68Cycles(x, 16);
+		a64_ldr_w(e, 25, 19, A68(7));
+		a64_sub_w_imm(e, 25, 25, 4);
+		a64_str_w(e, 25, 19, A68(7));
+		a64_mov_w(e, 0, 25);
+		a64_ldr_w(e, 1, 19, A68(ar));
+		jit68Call(x, (const void*) jit68Write32);
+		a64_ldr_w(e, 25, 19, A68(7));
+		a64_str_w(e, 25, 19, A68(ar));
+		a64_mov_w_imm(e, 10, disp);
+		a64_add_w(e, 25, 25, 10);
+		a64_str_w(e, 25, 19, A68(7));
+		return false;
+	}
+	case JK_UNLK_A:
+		// (SP = An, then An popped.)
+		jit68Cycles(x, 12);
+		a64_ldr_w(e, 25, 19, A68(ar));
+		a64_add_w_imm(e, 9, 25, 4);
+		a64_str_w(e, 9, 19, A68(7));
+		a64_mov_w(e, 0, 25);
+		jit68Call(x, (const void*) jit68Read32);
+		a64_str_w(e, 0, 19, A68(ar));
+		return false;
 	case JK_CLR_E:
 		jit68Cycles(x, am == 0 ? (size == 2 ? 6 : 4) : (size == 2 ? 12 : 8) + jit68EaClocks(am, size));
 		a64_mov_w_imm(e, 24, 0);
@@ -982,6 +1009,9 @@ static bool jit68Knows(u16 opcode) {
 	}
 	unsigned am = op->a >> 3;
 	if ((kind == JK_JSR_E || kind == JK_JMP_E || kind == JK_LEA_EA) && (am < 2 || am == 3 || am == 4 || am == 11)) {
+		return false;
+	}
+	if ((kind == JK_LINK_A || kind == JK_UNLK_A) && (op->a & 7) == 7) {
 		return false;
 	}
 	if (kind == JK_BTST_E && (am == 1 || am == 11)) {

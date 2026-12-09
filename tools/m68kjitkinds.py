@@ -6,7 +6,7 @@ import re, sys
 
 KINDS = ['BCC_II', 'BRA_I', 'BSR_I', 'DBCC_ID', 'TST_E', 'CMP_ED', 'CMPI_E', 'CMPA_EA', 'MOVE_EE', 'MOVEA_EA', 'MOVEQ_ID',
          'ADD_ED', 'SUB_ED', 'ADDQ_IE', 'SUBQ_IE', 'ADDQ_IA', 'SUBQ_IA', 'ADDA_EA', 'SUBA_EA', 'AND_ED', 'OR_ED', 'ANDI_E',
-         'ORI_E', 'LEA_EA', 'JSR_E', 'JMP_E', 'RTS', 'EXT_D', 'SWAP_D', 'NOP', 'LSL_ID', 'LSR_ID', 'ASL_ID', 'ASR_ID', 'CLR_E', 'BTST_E']
+         'ORI_E', 'LEA_EA', 'JSR_E', 'JMP_E', 'RTS', 'EXT_D', 'SWAP_D', 'NOP', 'LSL_ID', 'LSR_ID', 'ASL_ID', 'ASR_ID', 'CLR_E', 'BTST_E', 'LINK_A', 'UNLK_A']
 SIZES = {'Byte': 0, 'Word': 1, 'Long': 2}
 src = open(sys.argv[1]).read()
 body = src[src.index('void m68kExecute('):]
