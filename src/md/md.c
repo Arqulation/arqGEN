@@ -1240,7 +1240,10 @@ u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
-	if (address <= 0x3fffff || (address >= 0xa13000 && address <= 0xa130ff) || (address >= 0xa14000 && address <= 0xa14fff)) {
+	// (A Mega CD's program and word RAM, there, are never in the table: only the 68000's RAM is, so its
+	// writes, a game's all the time, change nothing the table or the compiled code read from.)
+	if ((address <= 0x3fffff && !(md.megaCD && !md.mega32X)) || (address >= 0xa13000 && address <= 0xa130ff) ||
+	    (address >= 0xa14000 && address <= 0xa14fff)) {
 		mdPagesLost();  // (a bank, the save RAM or the boot ROM may be switched)
 	} else if (md.mega32X && address >= 0xa15100 && address <= 0xa15107) {
 		// The 32X's mapping (the adapter, RV, the bank) changed: games write these registers often for the

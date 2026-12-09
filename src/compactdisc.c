@@ -452,9 +452,14 @@ void discRead(struct CompactDisc* disc, i32 lba, u8 data[2352]) {
 		memset(data, 0, 2352);  // (the lead-in)
 		return;
 	}
-	u8 sector[2352 + 96];
-	discReadRaw(disc->image, lba, sector);
-	memcpy(data, sector, 2352);
+	if (!disc->cached || disc->cachedLba != lba) {
+		u8 sector[2352 + 96];
+		discReadRaw(disc->image, lba, sector);
+		memcpy(disc->cachedData, sector, 2352);
+		disc->cached = true;
+		disc->cachedLba = lba;
+	}
+	memcpy(data, disc->cachedData, 2352);
 }
 
 bool discLoop(struct CompactDisc* disc, unsigned track, i32* loop, bool* noLoop) {
