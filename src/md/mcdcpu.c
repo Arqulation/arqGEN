@@ -20,7 +20,9 @@ static const u16 Unmapped = 0;
 
 // The clocks moved on: what hangs off them.
 static void step(u32 clocks) {
-	mcdGpuStep(clocks);
+	if (mcd.gpu.active) {
+		mcdGpuStep(clocks);
+	}
 
 	mcd.counter.divider += clocks;
 	while (mcd.counter.divider >= 384) {
@@ -35,9 +37,16 @@ static void step(u32 clocks) {
 	}
 
 	mcd.counter.dma += clocks;
-	while (mcd.counter.dma >= 6) {
-		mcd.counter.dma -= 6;
-		mcdCdcTransferDma();
+	if (mcd.counter.dma >= 6) {
+		u8 to = mcd.cdc.transfer.destination;
+		if (mcd.cdc.transfer.active && (to == 4 || to == 5 || to == 7)) {
+			while (mcd.counter.dma >= 6) {
+				mcd.counter.dma -= 6;
+				mcdCdcTransferDma();
+			}
+		} else {
+			mcd.counter.dma %= 6;  // (no transfer to run: the DMA's turns pass)
+		}
 	}
 
 	mcd.counter.pcm += clocks;
