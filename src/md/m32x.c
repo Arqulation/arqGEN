@@ -817,9 +817,11 @@ static void run(u64 until) {
 	shEnd = eff;
 }
 
-// The mode, and the recompiler set up for it.
+// The mode, and the recompiler set up for it. The SH-2s run a step faster than the console's mode:
+// Balanced in their Fast, Fast in their Turbo (wait loops skipped harder, blocks timed less closely).
+// Exact stays Exact.
 static void modeSet(void) {
-	m32xSh2Mode = arq_genMode == MODE_EXACT ? SH2_MODE_EXACT : SH2_MODE_FAST;
+	m32xSh2Mode = arq_genMode == MODE_EXACT ? SH2_MODE_EXACT : arq_genMode == MODE_FAST ? SH2_MODE_TURBO : SH2_MODE_FAST;
 	sh2JitInit(&shNext);
 	sh2JitEnable(m32xJitOn);
 	setUp = arq_genMode;
