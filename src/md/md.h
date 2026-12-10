@@ -280,7 +280,8 @@ struct MdCart {
 	} spi;
 };
 
-// T5740: Pier Solar's: its last three 512 KiB banks chosen at $a13003, 05 and 07, and an SPI EEPROM.
+// T5740: a 2010 independent role-playing game's: its last three 512 KiB banks chosen at $a13003, 05 and 07,
+// and an SPI EEPROM.
 enum { MD_BOARD_STANDARD, MD_BOARD_JCART, MD_BOARD_REALTEC, MD_BOARD_SVP, MD_BOARD_T5740 };
 
 // The SVP cartridge's SSP1601 and what goes with it (svp.c).

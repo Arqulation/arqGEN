@@ -2,6 +2,7 @@
 # mdgames.py <ares checkout> <out.inc>: makes src/md/games.inc, the Mega Drive games ares's mia knows by
 # their SHA-256 (mia/medium/mega-drive.cpp): save RAM the header doesn't give, EEPROMs and their wiring,
 # J-Carts and boards. The few games it treats by more than a table entry are done by hand in md.c.
+# No names: the hash finds a game.
 import re, sys
 
 ares, out = sys.argv[1], sys.argv[2]
@@ -45,10 +46,10 @@ for digest in order:
 	if board not in ('""', '"REALTEC"'):
 		sys.exit('board ' + board)
 	eeprom = game.get('eeprom.mode', '""').strip('"')
-	lines.append('{{%s}, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d},  // %s' % (
+	lines.append('{{%s}, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d},' % (
 		', '.join('0x' + digest[i:i + 2] for i in range(0, 64, 2)), MODES.get(game.get('ram.mode'), 0), number(game.get('ram.size', '0')),
 		number(game.get('ram.enable', '0')), EEPROMS.index(eeprom), number(game.get('eeprom.size', '0')), number(game.get('eeprom.rsda', '0')),
 		number(game.get('eeprom.wsda', '0')), number(game.get('eeprom.wscl', '0')), number(game.get('peripherals.jcart', '0')),
-		board == '"REALTEC"', game['name']))
+		board == '"REALTEC"'))
 open(out, 'w').write('\n'.join(lines) + '\n')
 print(len(order), 'games')
