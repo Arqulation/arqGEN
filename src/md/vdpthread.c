@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 // Fast's lines drawn on a thread of their own, as arqSNES's renderer is: fed in order through a ring of
@@ -105,6 +106,14 @@ static void command(u64 c) {
 	}
 }
 
+static inline void cpuRelax(void) {
+#if defined(__aarch64__) || (defined(__arm__) && __ARM_ARCH >= 7)
+	__asm__ volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#endif
+}
+
 static void* workerThread(void* arg) {
 	struct Worker* w = arg;
 	for (;;) {
@@ -114,10 +123,21 @@ static void* workerThread(void* arg) {
 			tail++;
 			__atomic_store_n(&w->tail, tail, __ATOMIC_RELEASE);
 		}
-		// (Long enough to span the gap to the next batch most of the time: waking a sleeping worker costs
-		// the main thread more than the yields cost this one.)
-		for (int spin = 0; spin < 500 && tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE); spin++) {
-			sched_yield();
+		// A short spin first, then sleep: 30 us spans the gap to the next batch most of the time, so the
+		// main thread rarely pays for a wake, and a worker with nothing coming sleeps soon instead of
+		// spinning on through the rest of a 60 fps frame (yielding ate a core's worth of time there).
+		if (tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE)) {
+			struct timespec t0, t;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while (tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE)) {
+				for (int i = 0; i < 32; i++) {
+					cpuRelax();
+				}
+				clock_gettime(CLOCK_MONOTONIC, &t);
+				if ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) >= 30000) {
+					break;
+				}
+			}
 		}
 		// Sleeping is set before the ring is looked at again, and publish looks at it after adding to the
 		// ring, both in one order: one of the two sees the other.
