@@ -1194,8 +1194,12 @@ static bool mcdAsked;  // the 68000 has read or written the Mega CD's registers 
 
 // Balanced: the rest brought up to the 68000 before it reaches them.
 // As Exact has them: up to the 68000's last wait (its idle cycles since then aren't waits).
+// (Not for the 32X's registers: nothing behind them waits on the Z80, the sound chips or the VDP but at
+// the VDP's events, which keep catching up anyway, and sync32x brings the SH-2s up. A game polling them
+// otherwise paid for two catch-ups a read.)
 static inline void catchUpFor(u32 address) {
-	if (catchAt && address >= 0xa00000 && address <= 0xdfffff && md.active == MD_ACTIVE_CPU) {
+	if (catchAt && address >= 0xa00000 && address <= 0xdfffff && md.active == MD_ACTIVE_CPU &&
+	    !(md.mega32X && address >= 0xa15100 && address <= 0xa153ff)) {
 		u64 now = md.cpuThread.clock;
 		md.cpuThread.clock = mdSoundDue = waited;
 		catchUp();
@@ -1412,12 +1416,18 @@ static void mdBankSwitched(void) {
 
 
 // Balanced and Fast: the 68000's writes, and its reads past its RAM and a plain cartridge, counted for the
-// idle loops (idleWatch).
-static u32 idleWrites, idleReads;
+// idle loops (idleWatch). Reads of the 32X's communication registers counted apart: a loop waiting on
+// them waits on the SH-2s, which catch up at the next read (sync32x), so it's skipped as one on RAM is.
+// Each pass otherwise left the compiled code and ran the SH-2s a few dozen clocks.
+static u32 idleWrites, idleReads, idleComm;
 
 static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
 	cpuPay();
-	idleReads++;
+	if (md.mega32X && (address & 0xfffff0) == 0xa15120) {
+		idleComm++;
+	} else {
+		idleReads++;
+	}
 	jit68Stop = 1;
 	if (arq_genMode != MODE_EXACT && !pagesMade) {
 		makePages();
@@ -1627,11 +1637,11 @@ static void jit68Checked(const a64ins* code, u32 from) {
 	struct M68000 before = m68k;
 	static u16 ram[0x8000], compiledRam[0x8000];
 	memcpy(ram, md.cpu.ram, sizeof(ram));
-	u32 reads = idleReads, writes = idleWrites, owedBefore = owed;
+	u32 reads = idleReads, comm = idleComm, writes = idleWrites, owedBefore = owed;
 	u64 clockBefore = md.cpuThread.clock;
 	int externalBefore = md.cpu.refresh.external, ramBefore = md.cpu.refresh.ram;
 	((void (*)(void)) (void*) code)();
-	if (idleReads != reads || md.cpuThread.clock < clockBefore) {
+	if (idleReads != reads || idleComm != comm || md.cpuThread.clock < clockBefore) {
 		return;  // (it reached past memory, or a frame ended: not run again)
 	}
 	struct M68000 compiled = m68k;
