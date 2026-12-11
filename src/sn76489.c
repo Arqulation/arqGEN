@@ -119,3 +119,19 @@ void sn76489Power(struct Sn76489* s) {
 	s->tone[0].volume = s->tone[1].volume = s->tone[2].volume = s->noise.volume = 15;
 	s->noise.lfsr = 0x8000;
 }
+
+// The volumes to 0 to 15 (an index into a mixer's table of levels), the latch and the noise's fields to
+// their bits, and the outputs and the noise's flip to 0 or 1.
+void sn76489Loaded(struct Sn76489* s) {
+	for (int n = 0; n < 3; ++n) {
+		s->tone[n].volume &= 15;
+		s->tone[n].output &= 1;
+	}
+	s->noise.volume &= 15;
+	s->noise.rate &= 3;
+	s->noise.enable &= 1;
+	s->noise.flip &= 1;
+	s->noise.output &= 1;
+	s->latch.type &= 1;
+	s->latch.channel &= 3;
+}

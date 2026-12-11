@@ -73,6 +73,9 @@ enum { YM2612_DISCRETE, YM2612_YM3438, YM2612_FULL };
 extern u8 ym2612Chip;
 
 void ym2612Power(struct Ym2612* y);
+// After a save state is put back into y: what picks from a table, sets a shift or counts up to a value it
+// waits for brought into the range the chip's registers give it (a no-op for a state it saved itself).
+void ym2612Loaded(struct Ym2612* y);
 u8 ym2612ReadStatus(const struct Ym2612* y);
 void ym2612WriteAddress(struct Ym2612* y, u16 data);
 void ym2612WriteData(struct Ym2612* y, u8 data);
