@@ -7,6 +7,9 @@ if(NOT CMAKE_BUILD_TYPE)
 	set(CMAKE_BUILD_TYPE Release)
 endif()
 add_compile_options(-Wall -Wextra)
+# No fused multiply-adds: ARM compilers fuse a * b + c by default and x86-64 ones don't, which
+# rounds the sound's filters differently, so the same game would sound a bit different on each.
+add_compile_options(-ffp-contract=off)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 # Arqulators, from the arqulators submodule (git submodule update --init): the disc reader, the
