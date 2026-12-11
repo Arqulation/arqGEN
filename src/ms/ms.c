@@ -1033,7 +1033,9 @@ static void stateSave(u8* state) {
 	at += before;
 	memcpy(at, (const u8*) &ms + after, sizeof(ms) - after);
 	at += sizeof(ms) - after;
-	memcpy(at, ms.cart.ram, h.ram);
+	if (h.ram) {  // (no RAM: ms.cart.ram is NULL)
+		memcpy(at, ms.cart.ram, h.ram);
+	}
 	at += h.ram;
 	memcpy(at, ms.canvas + (size_t) ms.drawnFirst * MS_SCREEN_WIDTH, (size_t) rows * MS_SCREEN_WIDTH * sizeof(u32));
 }
@@ -1101,7 +1103,9 @@ static bool stateLoad(const u8* state, size_t size) {
 	ms.vdp.dac.output = h.output == ~0u ? NULL : ms.canvas + h.output;
 	z80Loaded();
 	sn76489Loaded(&ms.psg.chip);
-	memcpy(ms.cart.ram, at, h.ram);
+	if (h.ram) {  // (no RAM: ms.cart.ram is NULL)
+		memcpy(ms.cart.ram, at, h.ram);
+	}
 	at += h.ram;
 	memset(ms.canvas, 0, sizeof(u32) * MS_SCREEN_WIDTH * MS_SCREEN_HEIGHT_PAL);
 	if (h.rows) {
