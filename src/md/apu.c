@@ -256,6 +256,26 @@ static void opn2Power(void) {
 #include "../z80.inc"
 #undef z80
 
+// After a state is loaded: the Z80, and the one it goes back to while an instruction is under way.
+// An instruction under way keeps its bus events and the values it logged (replayed from log when it
+// is run again). No instruction comes near 32 of either, and log holds 64: a state with more is put back
+// to the instruction's start, to be run afresh; the event and log entry it is at are kept to them.
+void mdApuLoaded(void) {
+	if (md.apu.done > 32 || md.apu.logged > 32) {
+		md.apu.z80 = md.apu.start;
+		md.apu.running = false;
+		md.apu.done = md.apu.at = md.apu.stage = md.apu.logged = md.apu.logAt = 0;
+	}
+	md.apu.at = md.apu.at < md.apu.done ? md.apu.at : md.apu.done;
+	md.apu.logAt = md.apu.logAt < md.apu.logged ? md.apu.logAt : md.apu.logged;
+	struct Z80 now = md.apu.z80;
+	md.apu.z80 = md.apu.start;
+	z80Loaded();
+	md.apu.start = md.apu.z80;
+	md.apu.z80 = now;
+	z80Loaded();
+}
+
 static void apuMain(void) {
 	bool fresh;
 	// Stalled until the 68000 lets go of the bus.

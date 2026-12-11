@@ -371,6 +371,37 @@ void sgVdpControl(u8 data) {
 	}
 }
 
+// After a save state is put back into sg: the line, the stage and the dot to where the VDP can be, the
+// sprites' size bits (shifts) to one bit, the colours to 0 to 15, and the row being drawn worked out
+// again from the line (an offset into the picture), as dacSetup has it. A no-op for a state it saved.
+void sgVdpLoaded(void) {
+	v.io.vcounter %= 262;
+	v.io.videoMode &= 7;
+	v.sprite.io.zoom &= 1;
+	v.sprite.io.size &= 1;
+	v.stage &= 3;
+	if (v.x > 256) {
+		v.x = 256;
+	}
+	if (v.stage == 1 && v.x == 256) {
+		v.stage = 2;
+	}
+	v.background.color &= 15;
+	v.sprite.color &= 15;
+	for (int n = 0; n < 4; ++n) {
+		v.sprite.objects[n].color &= 15;
+	}
+	v.dac.io.colorBackground &= 15;
+	v.dac.io.colorForeground &= 15;
+	// (Before a line's start the row isn't used, as dacSetup sets it then: kept if it is one, so that a
+	// state saved again comes out the same.)
+	if (v.stage) {
+		v.dac.output = (i32) ((v.io.vcounter + 27) % 243 * 284);
+	} else if (v.dac.output < -1 || v.dac.output > 242 * 284) {
+		v.dac.output = -1;
+	}
+}
+
 void sgVdpPower(void) {
 	// (The video RAM is kept: ares clears it only when the system is loaded.)
 	v.stage = 0;

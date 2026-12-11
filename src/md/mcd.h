@@ -197,6 +197,8 @@ void mcdCdcDecode(i32 sector);
 u8 mcdCdcRead(void);
 void mcdCdcWrite(u8 data);
 void mcdCdcPower(void);
+// After a state is loaded: the sub 68000 checked (m68kLoaded).
+void mcdCpuLoaded(void);
 void mcdCdcTransferDma(void);
 u16 mcdCdcTransferRead(void);
 

@@ -60,6 +60,33 @@ static i16 pow2[0x200];
 #define C struct Ym2612Channel* channel
 #define O struct Ym2612Operator* op
 
+void ym2612Loaded(struct Ym2612* y) {
+	y->io.address &= 0x1ff;
+	y->lfo.rate &= 7;
+	y->envelope.divider %= 3;
+	for (int c = 0; c < 6; ++c) {
+		struct Ym2612Channel* channel = &y->channels[c];
+		channel->algorithm &= 7;
+		channel->feedback &= 7;
+		channel->vibrato &= 7;
+		channel->tremolo &= 3;
+		for (int n = 0; n < 4; ++n) {
+			struct Ym2612Operator* op = &channel->operators[n];
+			op->tremoloEnable &= 1;
+			op->keyScale &= 0x1f;
+			op->octave.value &= 7;
+			op->octave.reload &= 7;
+			op->octave.latch &= 7;
+			op->envelope.state &= 3;
+			op->envelope.rateScaling &= 3;
+			// (the shift each step of the envelope waits for: 0 to 11, from envelopeRates)
+			if (op->envelope.divider < 0 || op->envelope.divider > 11) {
+				op->envelope.divider = 11;
+			}
+		}
+	}
+}
+
 static void updateEnvelope(O) {
 	u32 rate = 0;
 	if (op->envelope.state == Attack) {

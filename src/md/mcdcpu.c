@@ -604,6 +604,16 @@ static void eventWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 #define M68K_LOCKABLE true
 #include "m68k.inc"
 
+// After a state is loaded: the sub 68000, and the one it goes back to while an instruction is under way.
+void mcdCpuLoaded(void) {
+	struct M68000 now = m68k;
+	m68k = mcd.start;
+	m68kLoaded();
+	mcd.start = m68k;
+	m68k = now;
+	m68kLoaded();
+}
+
 // What the processor does next, decided once: 0 halted, 1-6 an interrupt of that level, 7 its reset,
 // 8 an instruction.
 static u8 choose(void) {

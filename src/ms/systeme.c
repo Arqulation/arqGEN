@@ -294,6 +294,15 @@ static void cpuOut(u16 address, u8 data) {
 #include "../z80.inc"
 #undef z80
 
+// After a state is loaded: the VDPs' banks, the board's Z80 and its two SN76489s checked (each a no-op for a state it saved).
+void systemELoaded(void) {
+	// (which of its two banks each VDP has in its own video RAM)
+	se.vramIn[0] &= 1, se.vramIn[1] &= 1;
+	z80Loaded();
+	sn76489Loaded(&se.psg[0]);
+	sn76489Loaded(&se.psg[1]);
+}
+
 // The front picture over the back one where its colour isn't 0, into the front console's picture.
 static void compose(void) {
 	u32* front = msConsoles[FRONT].picture;

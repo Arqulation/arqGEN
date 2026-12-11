@@ -2404,6 +2404,15 @@ bool mdStateLoad(const u8* state, size_t size) {
 	memcpy(&md, at, sizeof(md));
 	at += sizeof(md);
 	md.cart.rom = live.cart.rom, md.cart.ram = live.cart.ram, md.cart.m24c = live.cart.m24c, md.cart.upmem = live.cart.upmem, md.cart.replayRom = live.cart.replayRom;
+	// What the cartridge is, from the one plugged in (the same in any state it saved): its memories'
+	// sizes and masks, where its save RAM sits and how, and its board. The SPI EEPROM's address and page
+	// to its 4 KiB and 32 bytes, and its bit counts to a byte's.
+	md.cart.romSize = live.cart.romSize, md.cart.romMask = live.cart.romMask;
+	md.cart.ramSize = live.cart.ramSize, md.cart.ramMask = live.cart.ramMask, md.cart.ramMode = live.cart.ramMode;
+	md.cart.sramAddr = live.cart.sramAddr, md.cart.sramSize = live.cart.sramSize, md.cart.board = live.cart.board;
+	md.cart.spi.address &= SPI_SIZE - 1;
+	md.cart.spi.pageCount = md.cart.spi.pageCount < 32 ? md.cart.spi.pageCount : 32;
+	md.cart.spi.inBits &= 7, md.cart.spi.outBits &= 7;
 	if (md.cart.replayPatched) {
 		md.cart.replayPatched = 0;
 		replayPatch(true);
@@ -2416,6 +2425,10 @@ bool mdStateLoad(const u8* state, size_t size) {
 	padThreads();  // for the devices in the state
 	md.trace = live.trace, md.psgSample = live.psgSample, md.opn2Sample = live.opn2Sample, md.megasdSample = live.megasdSample;
 	memcpy(md.pads, live.pads, sizeof(md.pads));
+	m68kLoaded();
+	mdApuLoaded();
+	sn76489Loaded(&md.vdp.psg.chip);
+	ym2612Loaded(&md.opn2.chip);
 	if (md.megaCD) {
 		struct CompactDisc* disc = mcd.disc;
 		void (*trace)(u32, u32) = mcd.trace;
@@ -2424,6 +2437,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 		memcpy(&mcd, at, sizeof(mcd));
 		at += sizeof(mcd);
 		mcd.disc = disc, mcd.trace = trace, mcd.pcmSample = pcmSample, mcd.cddSample = cddSample;
+		mcdCpuLoaded();
 	}
 	if (md.mega32X) {
 		m32xStateLoad(at);

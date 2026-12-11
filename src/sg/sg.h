@@ -213,6 +213,7 @@ void sf7000StateLoad(const u8* state);
 // vdp.c
 void sgVdpRun(void);
 void sgVdpPower(void);
+void sgVdpLoaded(void);
 u8 sgVdpStatus(void);
 u8 sgVdpDataRead(void);
 void sgVdpDataWrite(u8 data);

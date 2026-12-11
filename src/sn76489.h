@@ -30,6 +30,9 @@ struct Sn76489 {
 };
 
 void sn76489Power(struct Sn76489* s);
+// After a save state is put back into s: what it says brought into range, as the chip's writes leave it
+// (a no-op for a state the chip saved itself).
+void sn76489Loaded(struct Sn76489* s);
 void sn76489Write(struct Sn76489* s, u8 data);
 // One step of the chip: each channel's volume (0 loudest, 15 silent) as it sounds now.
 void sn76489Clock(struct Sn76489* s, u8 output[4]);

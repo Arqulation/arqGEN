@@ -35,6 +35,9 @@ target_link_libraries(arq_gen PUBLIC Threads::Threads)
 # genrun, the headless runner the checks against ares use.
 add_executable(genrun tools/genrun.c)
 target_link_libraries(genrun arq_gen)
+# Save states checked as they load: crafted ones refused or put right (run under the sanitizers).
+add_executable(statefuzz tests/statefuzz.c)
+target_link_libraries(statefuzz arq_gen)
 
 # Each chip alone on random input, to compare with ares's own (tools/ref). The 68000 and its test are
 # Arqulators'.

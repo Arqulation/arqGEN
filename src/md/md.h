@@ -567,6 +567,8 @@ void mdSvpHblank(bool line);
 // apu.c
 void mdApuRun(void);
 void mdApuPower(bool reset);
+// After a state is loaded: the Z80 checked (z80Loaded).
+void mdApuLoaded(void);
 void mdApuSetRES(unsigned line);
 u8 mdApuRead(u16 address);  // for the 68000, which holds the Z80's bus
 void mdApuWrite(u16 address, u8 data);

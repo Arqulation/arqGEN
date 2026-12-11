@@ -468,7 +468,9 @@ void sgStateSave(u8* state) {
 	at += sizeof(h);
 	memcpy(at, &sg, sizeof(sg));
 	at += sizeof(sg);
-	memcpy(at, sg.cart.ram, h.ram);
+	if (h.ram) {  // (no RAM: sg.cart.ram is NULL)
+		memcpy(at, sg.cart.ram, h.ram);
+	}
 	at += h.ram;
 	memcpy(at, sg.canvas + (size_t) sg.drawnFirst * SG_SCREEN_WIDTH, (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32));
 	at += (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32);
@@ -488,16 +490,34 @@ bool sgStateLoad(const u8* state, size_t size) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
+	// The rows of the picture come at the first the state has drawn on: they have to be the rows the
+	// header counts, and in the picture.
+	u32 first, last;
+	memcpy(&first, at + offsetof(struct Sg, drawnFirst), sizeof(first));
+	memcpy(&last, at + offsetof(struct Sg, drawnLast), sizeof(last));
+	if (h.rows != drawnRows(first, last) || (h.rows && last >= SG_SCREEN_HEIGHT)) {
+		return false;
+	}
 	struct Sg live = sg;
 	memcpy(&sg, at, sizeof(sg));
 	at += sizeof(sg);
 	sg.canvas = live.canvas, sg.picture = live.picture, sg.cart.rom = live.cart.rom, sg.cart.ram = live.cart.ram, sg.tape.high = live.tape.high;
+	// What the cartridge is, from the one plugged in (the same in any state it saved): its memories'
+	// sizes and masks, where its RAM ends, its board, and whether it has the tablet.
+	sg.cart.romSize = live.cart.romSize, sg.cart.romMask = live.cart.romMask, sg.cart.board = live.cart.board;
+	sg.cart.ramSize = live.cart.ramSize, sg.cart.ramMask = live.cart.ramMask, sg.cart.ramEnd = live.cart.ramEnd;
+	sg.cart.oekaki = live.cart.oekaki;
 	// (the tape in the deck now, wound to where the state had it, or its end)
 	sg.tape.length = live.tape.length, sg.tape.frequency = live.tape.frequency, sg.tapeThread.scalar = live.tapeThread.scalar;
 	sg.tape.position = sg.tape.position < sg.tape.length ? sg.tape.position : sg.tape.length;
 	memcpy(sg.threads, live.threads, sizeof(sg.threads));
 	sg.psgSample = live.psgSample;
-	memcpy(sg.cart.ram, at, h.ram);
+	z80Loaded();
+	sgVdpLoaded();
+	sn76489Loaded(&sg.psg.chip);
+	if (h.ram) {  // (no RAM: sg.cart.ram is NULL)
+		memcpy(sg.cart.ram, at, h.ram);
+	}
 	at += h.ram;
 	memset(sg.canvas, 0, sizeof(u32) * SG_SCREEN_WIDTH * SG_SCREEN_HEIGHT);
 	if (h.rows) {

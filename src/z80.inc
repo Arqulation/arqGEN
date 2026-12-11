@@ -10,7 +10,9 @@
 //   Z80_STEP(clocks)         the clock moved on and the other parts caught up
 //   Z80_READ(address), Z80_FETCH(address), Z80_WRITE(address, data), Z80_IN(address),
 //   Z80_OUT(address, data)   its bus
-// and gets z80Power, z80Reset, z80Irq, z80Nmi, z80Instruction, z80PackFlags and z80UnpackFlags.
+// and gets z80Power, z80Reset, z80Irq, z80Nmi, z80Instruction, z80PackFlags and z80UnpackFlags, and
+// z80Loaded to call after a save state is put back into z80 (a crafted one checked, a saved one
+// unchanged).
 
 #define AF z80.af.word
 #define BC z80.bc.word
@@ -410,6 +412,27 @@ static void z80Reset(void) {
 	IFF1 = 0;
 	IFF2 = 0;
 	IM = 0;
+}
+
+// After a save state is put back into z80: what a crafted state could leave wrong is put right, and a
+// state the CPU saved stays as it was. The flags are 0 or 1 (z80PackFlags shifts them into F). The
+// prefix and the interrupt mode are one of their three: another prefix is HL's, as the macros take it,
+// and another mode, which no instruction sets, is mode 0, as power and reset leave it. The chip is one
+// of its two, the NMOS one otherwise.
+static __attribute__((cold, unused)) void z80Loaded(void) {
+	u8* const flags[] = { &CF, &NF, &PF, &XF, &HF, &YF, &ZF, &SF, &EI, &P, &Q, &HALT, &IFF1, &IFF2 };
+	for (size_t n = 0; n < sizeof(flags) / sizeof(flags[0]); ++n) {
+		*flags[n] = *flags[n] != 0;
+	}
+	if (z80.prefix > PREFIX_IY) {
+		z80.prefix = PREFIX_HL;
+	}
+	if (IM > 2) {
+		IM = 0;
+	}
+	if (mosfet > MOSFET_NMOS) {
+		mosfet = MOSFET_NMOS;
+	}
 }
 
 static bool z80Irq(u8 extbus) {
