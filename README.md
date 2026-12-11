@@ -21,13 +21,19 @@ The libretro core (`arq_gen_libretro`) plays all of them, with save states (runa
 included), cheats, soft patches, memory maps for achievements and disc changes. Its Mode option picks
 how: **Exact** runs as ares does, clock for clock; **Balanced** runs the Mega Drive a line at a time
 with recompilers for the 68000 and the SH-2s, its picture and sound made on threads of their own;
-**Fast** is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see it. The Master System, Game Gear and SG-1000 run as Exact in every mode.
+**Fast** is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see it, and
+the 32X's SH-2s run in longer turns on their recompiler's leanest path. The Master System, Game Gear
+and SG-1000 run as Exact in every mode.
 Frameskip (off, automatic from the frontend's sound buffer, or a fixed count) skips drawing only, so the game
 runs the same. The FM option picks the chip: the first consoles' YM2612 with its ladder buzz, the later YM3438, or
 the YM3438 with every bit its operators make. Options beyond the console (Balanced and Fast) lift the
 sprite limit, smooth 2-tile column scrolling a tile at a time, and hide layers one by one; they are off
 by default.
-`genrun` runs a game headless for the checks below. The Arqulators app comes later.
+`genrun` runs a game headless for the checks below.
+
+`arqGEN`, the standalone app, is Arqulators' app with this core built in: it finds the games in a
+Games folder, keeps their saves and states, and has the core's options in its menu. The nightly
+builds it as AppImages for x86-64 and 64-bit ARM and as an Android APK, beside the libretro core.
 
 ## Building
 
@@ -36,6 +42,10 @@ git submodule update --init
 cmake -S . -B build
 cmake --build build
 ```
+
+`-DARQ_GEN_APP=ON` builds the app too (`arq_gen-app`; it needs SDL2).
+`arqulators/package/appimage/build.sh`, then `package.sh` beside it, make the AppImages in a Debian 11
+container (Docker), with SDL2 built in; `arqulators/package/android/build.sh` makes the APK.
 
 The `arqulators` submodule is Arqulators, the code the Arqulation emulators share: here the disc reader (CHDs,
 cue sheets with their audio files, ISOs and others), the recompilers' code generators, the libretro core's pieces (options, soft patches, the composite
@@ -52,6 +62,10 @@ YM2413 and the YM2612 alone).
 - `z80fuzz seed count`, `m68kfuzz seed count`, `ymfuzz seed count` and
   `opnfuzz seed count` print what the reference of the same name prints for the same arguments:
   the processors on random code and interrupts, the sound chips on random register writes.
+- `statefuzz SYSTEM DIR craft NAME` saves a state, spoils it as NAME says (rows of the picture past
+  it, cartridge masks, chip fields out of range...) and loads it: built with the sanitizers, it checks
+  that a crafted state is refused or put right. `round` checks that a state saved, loaded and saved
+  again is the same.
 - When a game differs, `PCLOG=file` makes both runners write how many instructions the Mega Drive's
   68000 ran in each frame with a hash of where they were, and `PCTRACE=file PCFRAME=n` every
   instruction of frame n, to find the first one that differs.

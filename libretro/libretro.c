@@ -90,7 +90,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Exact runs as ares does, clock for clock. Balanced runs the Mega Drive a line at a time, as Genesis "
 		"Plus GX does: much faster, with its timing as close as that, its picture and sound made on threads "
 		"of their own. Fast is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see "
-		"it. Saved states load in any mode. (The Master System, Game Gear and SG-1000 run "
+		"it, and the 32X's SH-2s run in longer turns on their recompiler's leanest path. Saved states load in any mode. (The Master System, Game Gear and SG-1000 run "
 		"as Exact in every mode.)",
 		NULL, "system", { { "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
 	{ "arq_gen_cpu_clock", "CPU Clock", NULL,
