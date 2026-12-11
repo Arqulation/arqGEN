@@ -101,9 +101,46 @@ static inline void opn2Sync(void) {
 // Reads past the Z80's RAM and all its writes, counted for the loops it waits in (mdApuRunFast).
 static u32 farReads, writes;
 
+// A round of a loop the Z80 waits in, as it went (mdApuRunFast): the Z80 before each of its instructions
+// and how many clocks into the round that was, and the bytes of its RAM it read (code and data).
+#define ROUND_STEPS 24
+#define ROUND_BYTES 32
+static struct {
+	bool on;  // being written down
+	u8 steps, bytes;
+	bool full;
+	struct Z80 z80[ROUND_STEPS];
+	u64 at[ROUND_STEPS];
+	u16 address[ROUND_BYTES];
+	u8 data[ROUND_BYTES];
+} rec;
+// The head of the last loop found going round the same way. Rounds are written down only from there, as
+// writing them down from every loop's head costs where the loops do something.
+static struct {
+	bool on;
+	u16 pc;
+} proven;
+
+// (out of line, so read() stays as small as it was where nothing is written down)
+static __attribute__((noinline, cold)) void recRead(u16 address) {
+	for (u8 n = 0; n < rec.bytes; ++n) {
+		if (rec.address[n] == address) {
+			return;
+		}
+	}
+	if (rec.bytes == ROUND_BYTES) {
+		rec.full = true;
+		return;
+	}
+	rec.address[rec.bytes] = address;
+	rec.data[rec.bytes++] = md.apu.ram[address];
+}
+
 static u8 read(u16 address) {
 	if (address >= 0x2000) {
 		farReads++;  // (past the RAM's first 8 KiB: its mirror too, to keep the test short)
+	} else if (__builtin_expect(rec.on, 0)) {
+		recRead(address);
 	}
 	if (address >= 0x8000) {
 		return readExternal((u32) md.apu.bank << 15 | (address & 0x7fff));
@@ -150,13 +187,75 @@ static void write(u16 address, u8 data) {
 #pragma GCC diagnostic pop
 #undef z80
 
+// The loop the Z80 was last left waiting in: a round of it as written down (rec), where in it the Z80
+// stands, and how far R has moved on since. While the Z80 and the bytes the round reads are as they were
+// left, it is still going round, and where it is at any clock is worked out instead of run.
+static struct {
+	bool on;
+	u8 steps, bytes, pos;
+	u8 rStep, rAdd;  // R's 7 bits: moved on each round, and since the round written down
+	u64 round;  // (in the thread's clock, as at)
+	struct Z80 z80[ROUND_STEPS];
+	u64 at[ROUND_STEPS];
+	u16 address[ROUND_BYTES];
+	u8 data[ROUND_BYTES];
+	struct Z80 left;
+} idle;
+
+static inline bool idleHolds(void) {
+	// (A bus request since: the Z80 takes one more instruction before it stops, as it runs.)
+	if (!idle.on || !md.apu.resLine || md.apu.busreqLatch || mdApuBusOwnerCPU() || md.apu.nmiLine || md.apu.intLine || memcmp(&idle.left, &md.apu.z80, sizeof(idle.left))) {
+		return false;
+	}
+	for (u8 n = 0; n < idle.bytes; ++n) {
+		if (md.apu.ram[idle.address[n]] != idle.data[n]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// The Z80 put where running would leave it: at the first instruction to start past the 68000's clock.
+static void idleTo(void) {
+	u64 head = md.apuThread.clock - idle.at[idle.pos];
+	u64 d = md.cpuThread.clock - head;
+	u64 k = d / idle.round;
+	u64 rem = d - k * idle.round;
+	u8 i = 0;
+	while (i < idle.steps && idle.at[i] <= rem) {
+		++i;
+	}
+	if (i == idle.steps) {
+		++k, i = 0;
+	}
+	idle.rAdd = (u8) ((idle.rAdd + k * idle.rStep) & 0x7f);
+	idle.pos = i;
+	md.apu.z80 = idle.z80[i];
+	u8 r = md.apu.z80.ir.byte.lo;
+	md.apu.z80.ir.byte.lo = (u8) ((r & 0x80) | ((r + idle.rAdd) & 0x7f));
+	md.apuThread.clock = head + k * idle.round + idle.at[i];
+	md.apu.busreqLatch = mdApuBusOwnerCPU();
+	idle.left = md.apu.z80;
+}
+
 // Until the Z80 is ahead of the 68000, as apu.c's apuMain does it one instruction at a time.
 //
 // Nothing else runs meanwhile: no interrupt comes and nothing else reaches its RAM. So a halt goes on to the
-// end at once, and a short loop back that goes round once to its head with every register as it was
-// (but R), having written nothing and read only its RAM, goes round the same way to the end: the rounds
-// before the last are skipped, their clocks counted at once and R moved on as they move it.
+// end at once, and a loop back that goes round once to its head with every register as it was (but R),
+// having written nothing and read only its RAM, goes round the same way to the end: where it stops is
+// worked out from the round, written down as it went, without running it (idleTo); and so from call to
+// call while it is left the same (idleHolds). Without the round written down (too long, or an interrupt
+// line up), the rounds before the last are skipped, their clocks counted at once and R moved on as they
+// move it.
 void mdApuRunFast(void) {
+	if (md.cpuThread.clock < md.apuThread.clock) {
+		return;
+	}
+	if (idleHolds()) {
+		idleTo();
+		return;
+	}
+	idle.on = false;
 	u8 active = md.active;
 	md.active = MD_ACTIVE_APU;
 	bool watching = false;
@@ -164,6 +263,7 @@ void mdApuRunFast(void) {
 	u32 watchReads = 0, watchWrites = 0;
 	u64 watchClock = 0;
 	struct Z80 watched;
+	rec.on = false;
 	while (!(md.cpuThread.clock < md.apuThread.clock)) {
 		if (!md.apu.resLine || md.apu.busreqLatch) {
 			// Stalled until the 68000 lets go of the bus, which it can't before it runs again.
@@ -184,6 +284,14 @@ void mdApuRunFast(void) {
 			break;
 		}
 		u16 from = md.apu.z80.pc;
+		if (__builtin_expect(rec.on, 0)) {
+			if (rec.steps == ROUND_STEPS) {
+				rec.full = true;
+			} else {
+				rec.z80[rec.steps] = md.apu.z80;
+				rec.at[rec.steps++] = md.apuThread.clock - watchClock;
+			}
+		}
 		z80Instruction();
 		u16 to = md.apu.z80.pc;
 		if (to > from || from - to > 32) {
@@ -195,6 +303,24 @@ void mdApuRunFast(void) {
 			watched.ir.byte.lo = r;
 			if (!memcmp(&watched, &md.apu.z80, sizeof(watched))) {
 				u64 round = md.apuThread.clock - watchClock;
+				proven.on = true, proven.pc = head;
+				if (!rec.full && rec.steps && round && !md.apu.intLine) {
+					// (the Z80 at the round's head again, R moved on by one round)
+					idle.on = true;
+					idle.steps = rec.steps, idle.bytes = rec.bytes, idle.pos = 0;
+					idle.rStep = idle.rAdd = (u8) ((r - r0) & 0x7f);
+					idle.round = round;
+					memcpy(idle.z80, rec.z80, sizeof(rec.z80[0]) * rec.steps);
+					memcpy(idle.at, rec.at, sizeof(rec.at[0]) * rec.steps);
+					memcpy(idle.address, rec.address, sizeof(rec.address[0]) * rec.bytes);
+					memcpy(idle.data, rec.data, rec.bytes);
+					if (md.cpuThread.clock < md.apuThread.clock) {
+						idle.left = md.apu.z80;  // (already past the 68000: left at the head)
+					} else {
+						idleTo();
+					}
+					break;
+				}
 				u64 rounds = round && md.cpuThread.clock > md.apuThread.clock ? (md.cpuThread.clock - md.apuThread.clock) / round : 0;
 				if (rounds > 1) {
 					md.apuThread.clock += (rounds - 1) * round;
@@ -206,6 +332,7 @@ void mdApuRunFast(void) {
 		}
 		watching = true;
 		head = to;
+		rec.on = proven.on && to == proven.pc, rec.full = false, rec.steps = rec.bytes = 0;
 		watchReads = farReads, watchWrites = writes;
 		watchClock = md.apuThread.clock;
 		watched = md.apu.z80;
