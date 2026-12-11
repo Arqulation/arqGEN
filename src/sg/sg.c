@@ -488,6 +488,14 @@ bool sgStateLoad(const u8* state, size_t size) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
+	// The rows of the picture come at the first the state has drawn on: they have to be the rows the
+	// header counts, and in the picture.
+	u32 first, last;
+	memcpy(&first, at + offsetof(struct Sg, drawnFirst), sizeof(first));
+	memcpy(&last, at + offsetof(struct Sg, drawnLast), sizeof(last));
+	if (h.rows != drawnRows(first, last) || (h.rows && last >= SG_SCREEN_HEIGHT)) {
+		return false;
+	}
 	struct Sg live = sg;
 	memcpy(&sg, at, sizeof(sg));
 	at += sizeof(sg);
@@ -497,6 +505,9 @@ bool sgStateLoad(const u8* state, size_t size) {
 	sg.tape.position = sg.tape.position < sg.tape.length ? sg.tape.position : sg.tape.length;
 	memcpy(sg.threads, live.threads, sizeof(sg.threads));
 	sg.psgSample = live.psgSample;
+	z80Loaded();
+	sgVdpLoaded();
+	sn76489Loaded(&sg.psg.chip);
 	memcpy(sg.cart.ram, at, h.ram);
 	at += h.ram;
 	memset(sg.canvas, 0, sizeof(u32) * SG_SCREEN_WIDTH * SG_SCREEN_HEIGHT);
