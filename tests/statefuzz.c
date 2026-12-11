@@ -2,7 +2,8 @@
 //
 //   statefuzz SYSTEM DIR MODE [ARG]
 //
-// SYSTEM is md, x32 (with the 32X's boot ROMs in DIR), ms or sg; DIR holds the game as game.bin. MODE:
+// SYSTEM is md, x32 (with the 32X's boot ROMs in DIR), ms, sg or se (System E, on a blank board ROM: DIR
+// unused); DIR holds the game as game.bin. MODE:
 //   save FILE   300 frames run, then a state written to FILE
 //   load FILE   10 frames run, FILE loaded (it has to load), 120 more run
 //   round       300 frames run, a state saved, loaded and saved again: the same bytes; 120 more run
@@ -52,11 +53,17 @@ static bool readFile(const char* dir, const char* name, u8* to, size_t size, siz
 static bool is(const char* name) {
 	return !strcmp(machine, name);
 }
+// The Master System's state functions: a Master System, or System E's two.
+static bool msLike(void) {
+	return is("ms") || is("se");
+}
 
 static void frames(int count) {
 	for (int n = 0; n < count; ++n) {
 		if (is("ms")) {
 			msRunFrame();
+		} else if (is("se")) {
+			systemERunFrame();
 		} else if (is("sg")) {
 			sgRunFrame();
 		} else {
@@ -66,10 +73,10 @@ static void frames(int count) {
 }
 
 static size_t stateSize(void) {
-	return is("ms") ? msStateSize() : is("sg") ? sgStateSize() : mdStateSize();
+	return msLike() ? msStateSize() : is("sg") ? sgStateSize() : mdStateSize();
 }
 static void stateSave(u8* state) {
-	if (is("ms")) {
+	if (msLike()) {
 		msStateSave(state);
 	} else if (is("sg")) {
 		sgStateSave(state);
@@ -78,10 +85,17 @@ static void stateSave(u8* state) {
 	}
 }
 static bool stateLoad(const u8* state, size_t size) {
-	return is("ms") ? msStateLoad(state, size) : is("sg") ? sgStateLoad(state, size) : mdStateLoad(state, size);
+	return msLike() ? msStateLoad(state, size) : is("sg") ? sgStateLoad(state, size) : mdStateLoad(state, size);
 }
 
 static bool load(const char* dir) {
+	if (is("se")) {
+		// A board ROM of zeros (the Z80 runs NOPs): enough to save, spoil and load its state.
+		static u8 blank[0x30000];
+		msConsoles[0].psgSample = noStereo, msConsoles[0].psgRepeat = NULL;
+		msConsoles[1].psgSample = NULL, msConsoles[1].psgRepeat = NULL;
+		return systemELoad(blank, sizeof(blank), NULL, 0, 0, 0xff, 0xff);
+	}
 	if (!readFile(dir, "game.bin", rom, sizeof(rom), &romSize)) {
 		return false;
 	}
@@ -183,6 +197,12 @@ static int craft(const char* name) {
 			op->envelope.state = 200, op->tremoloEnable = 200;
 			memset(&m->cpu.m68k.r.c, 5, 1);
 			m->cpu.m68k.r.i = 200;
+		} else if (!strcmp(name, "md-apulog")) {
+			// The Z80 said to be inside an instruction with far more bus events done than its log of 64
+			// replayed values could answer, and the log fuller than it holds.
+			m->apu.running = 1, m->apu.stage = 0;
+			m->apu.done = 60000, m->apu.at = 0;
+			m->apu.logged = 200, m->apu.logAt = 0;
 		} else if (strcmp(name, "x32-bus")) {
 			fprintf(stderr, "no such spoiling: %s\n", name);
 			return 2;
@@ -196,6 +216,17 @@ static int craft(const char* name) {
 			memcpy(state + busAt(), &far, 4);
 			memcpy(state + busAt() + 8, &lock, 4);
 		}
+	} else if (is("se")) {
+		if (strcmp(name, "se-vram")) {
+			fprintf(stderr, "no such spoiling: %s\n", name);
+			return 2;
+		}
+		// Which bank each VDP has in its video RAM: neither of its two. (The board's fields end the state.)
+		struct SystemE* e = malloc(sizeof(*e));
+		memcpy(e, state + size - sizeof(*e), sizeof(*e));
+		e->vramIn[0] = e->vramIn[1] = 5;
+		memcpy(state + size - sizeof(*e), e, sizeof(*e));
+		free(e);
 	} else if (is("ms")) {
 		size_t const before = offsetof(struct Ms, screens), after = before + sizeof(ms.screens);
 		struct Ms* m = malloc(sizeof(*m));
@@ -247,6 +278,12 @@ static int craft(const char* name) {
 			m->vdp.dac.output = 0x7fffff00;
 			m->vdp.sprite.io.zoom = 40;
 			m->vdp.io.vcounter = 60000;
+		} else if (!strcmp(name, "sg-cart")) {
+			// The cartridge's masks reaching anywhere, its sizes past its own, and another board.
+			m->cart.romMask = m->cart.ramMask = ~0u;
+			m->cart.romSize = m->cart.ramSize = 0x7fffffff;
+			m->cart.ramEnd = 0x1234;
+			m->cart.board = SG_BOARD_TAIWAN_B;
 		} else if (!strcmp(name, "sg-chips")) {
 			spoilZ80(&m->z80);
 			spoilPsg(&m->psg.chip);
@@ -281,6 +318,12 @@ static int craft(const char* name) {
 		WANT(op->octave.value <= 7 && op->keyScale <= 0x1f && op->envelope.rateScaling <= 3 && op->envelope.divider <= 11 &&
 		     op->envelope.state <= 3 && op->tremoloEnable <= 1);
 		WANT(byteOf(&md.cpu.m68k.r.c) <= 1 && md.cpu.m68k.r.i <= 7);
+	} else if (!strcmp(name, "md-apulog")) {
+		WANT(md.apu.done <= 32 && md.apu.logged <= 32 && md.apu.at <= md.apu.done && md.apu.logAt <= md.apu.logged);
+	} else if (!strcmp(name, "se-vram")) {
+		WANT(se.vramIn[0] <= 1 && se.vramIn[1] <= 1);
+	} else if (!strcmp(name, "sg-cart")) {
+		WANT(sg.cart.romMask != ~0u && sg.cart.ramMask != ~0u && sg.cart.board != SG_BOARD_TAIWAN_B && sg.cart.ramEnd != 0x1234);
 	} else if (!strcmp(name, "x32-bus")) {
 		// Read back from a state saved again.
 		u8* again = malloc(stateSize());
