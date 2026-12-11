@@ -1013,12 +1013,32 @@ size_t m32xStateSize(void) {
 	return sizeof(m32x) + sizeof(m32xSdram) + 3 * sizeof(u32) + 2 * offsetof(struct Sh2, which);
 }
 
+// After a state is loaded, the bus's fields, which the 32X keeps outside the SH-2s' structs (the SH-2s
+// check their own: sh2StateAction), brought back to what the machine itself leaves there. A no-op for any
+// state it saved.
+static __attribute__((cold)) void busLoaded(void) {
+	// The bus time keeps up with the master's, and the frame's end moves both back together. One far from
+	// it would overflow, or have the events run for minutes to catch up: it's kept within 2^21 clocks of
+	// the master's, which the master's own check keeps within 2^21 of 0.
+	enum { NEAR = 1 << 21 };
+	i64 const t = CPU[0].timestamp;
+	i64 at = SH7095_mem_timestamp;
+	SH7095_mem_timestamp = (i32) (at < t - NEAR ? t - NEAR : at > t + NEAR ? t + NEAR : at);
+	// The bus is locked only inside a TAS.B, from its read to its write, and a state holds whole
+	// instructions (sh2SlaveSettle). A lock left on would hold the SH-2s' DMA off for good.
+	SH7095_BusLock = 0;
+	// (SH7095_DB, the last value on the data bus, can be any 32 bits.)
+}
+
 static void stateBus(struct M32xState* sm, bool load) {
 	m32xStateBytes(sm, load, &SH7095_mem_timestamp, sizeof(u32));
 	m32xStateBytes(sm, load, &SH7095_DB, sizeof(u32));
 	m32xStateBytes(sm, load, &SH7095_BusLock, sizeof(u32));
 	sh2StateAction(&CPU[0], sm, load);
 	sh2StateAction(&CPU[1], sm, load);
+	if (load) {
+		busLoaded();
+	}
 }
 
 void m32xStateSave(u8* at) {

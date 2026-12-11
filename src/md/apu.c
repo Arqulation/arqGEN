@@ -256,6 +256,16 @@ static void opn2Power(void) {
 #include "../z80.inc"
 #undef z80
 
+// After a state is loaded: the Z80, and the one it goes back to while an instruction is under way.
+void mdApuLoaded(void) {
+	struct Z80 now = md.apu.z80;
+	md.apu.z80 = md.apu.start;
+	z80Loaded();
+	md.apu.start = md.apu.z80;
+	md.apu.z80 = now;
+	z80Loaded();
+}
+
 static void apuMain(void) {
 	bool fresh;
 	// Stalled until the 68000 lets go of the bus.
