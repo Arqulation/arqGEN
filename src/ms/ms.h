@@ -304,6 +304,7 @@ extern u32 msTransparent;
 bool systemELoad(const u8* rom, size_t size, const u8* decrypted, size_t decryptedSize, int kind, u8 dsw1, u8 dsw2);
 void systemEUnload(void);
 void systemEPower(void);
+void systemELoaded(void);
 void systemERunFrame(void);
 void systemEDial(int axis, int delta);
 

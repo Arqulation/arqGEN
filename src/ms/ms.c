@@ -1038,24 +1038,48 @@ static void stateSave(u8* state) {
 	memcpy(at, ms.canvas + (size_t) ms.drawnFirst * MS_SCREEN_WIDTH, (size_t) rows * MS_SCREEN_WIDTH * sizeof(u32));
 }
 
-static bool stateLoad(const u8* state, size_t size) {
+// Whether a console's state can be loaded into the console msNow is: nothing changed either way, so that
+// a state of two consoles can be checked whole before either is loaded.
+static bool stateFits(const u8* state, size_t size) {
 	struct StateHeader h;
 	if (size < sizeof(h)) {
 		return false;
 	}
 	memcpy(&h, state, sizeof(h));
-	size_t before = offsetof(struct Ms, screens), after = before + sizeof(ms.screens);
 	size_t fixed = sizeof(h) + sizeof(ms) - sizeof(ms.screens);
 	if (memcmp(h.magic, "armGEN", 7) || h.size != size || h.ram != (ms.cart.ram ? ms.cart.ramSize : 0) || h.rows > MS_SCREEN_HEIGHT_PAL ||
 	    size != fixed + h.ram + (size_t) h.rows * MS_SCREEN_WIDTH * sizeof(u32)) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
+	// The rows of the picture come at the first the state has drawn on: they have to be the rows the
+	// header counts, and in the picture. The VDP's place in it is a row's start, or none. (Fields past
+	// the pictures sit that much earlier in the state.)
+	u32 first, last;
+	memcpy(&first, at + offsetof(struct Ms, drawnFirst) - sizeof(ms.screens), sizeof(first));
+	memcpy(&last, at + offsetof(struct Ms, drawnLast) - sizeof(ms.screens), sizeof(last));
+	if (h.rows != drawnRows(first, last) || (h.rows && last >= MS_SCREEN_HEIGHT_PAL) ||
+	    (h.output != ~0u && (h.output % MS_SCREEN_WIDTH || h.output / MS_SCREEN_WIDTH >= MS_SCREEN_HEIGHT_PAL))) {
+		return false;
+	}
+	return true;
+}
+
+static bool stateLoad(const u8* state, size_t size) {
+	if (!stateFits(state, size)) {
+		return false;
+	}
+	struct StateHeader h;
+	memcpy(&h, state, sizeof(h));
+	size_t before = offsetof(struct Ms, screens), after = before + sizeof(ms.screens);
+	const u8* at = state + sizeof(h);
 	u32* canvas = ms.canvas;
 	u32* picture = ms.picture;
 	u8* rom = ms.cart.rom;
 	u8* ram = ms.cart.ram;
 	u8* bios = ms.bios.rom;
+	struct MsCart cart = ms.cart;
+	u32 biosMask = ms.bios.mask;
 	struct Thread* threads[6];
 	memcpy(threads, ms.threads, sizeof(threads));
 	void (*psgSample)(double, double) = ms.psgSample;
@@ -1066,10 +1090,17 @@ static bool stateLoad(const u8* state, size_t size) {
 	memcpy((u8*) &ms + after, at, sizeof(ms) - after);
 	at += sizeof(ms) - after;
 	ms.canvas = canvas, ms.picture = picture, ms.cart.rom = rom, ms.cart.ram = ram, ms.bios.rom = bios;
+	// What the cartridge is, from the one plugged in (the same in any state it saved): its board, and its
+	// memories' sizes and masks; the BIOS's mask too.
+	ms.cart.board = cart.board;
+	ms.cart.romSize = cart.romSize, ms.cart.romMask = cart.romMask, ms.cart.ramSize = cart.ramSize, ms.cart.ramMask = cart.ramMask;
+	ms.bios.mask = biosMask;
 	memcpy(ms.threads, threads, sizeof(threads));
 	deviceThreads();  // for the devices in the state
 	ms.psgSample = psgSample, ms.psgRepeat = psgRepeat, ms.opllSample = opllSample;
 	ms.vdp.dac.output = h.output == ~0u ? NULL : ms.canvas + h.output;
+	z80Loaded();
+	sn76489Loaded(&ms.psg.chip);
 	memcpy(ms.cart.ram, at, h.ram);
 	at += h.ram;
 	memset(ms.canvas, 0, sizeof(u32) * MS_SCREEN_WIDTH * MS_SCREEN_HEIGHT_PAL);
@@ -1127,16 +1158,22 @@ bool msStateLoad(const u8* state, size_t size) {
 			return false;
 		}
 		memcpy(&h2, state + h.size, sizeof(h2));
-		if ((size_t) h.size + h2.size + sizeof(se) != size || !stateLoad(state, h.size)) {
+		if ((size_t) h.size + h2.size + sizeof(se) != size || !stateFits(state, h.size)) {
 			return false;
 		}
 		msNow = &msConsoles[1];
-		bool const ok = stateLoad(state + h.size, h2.size);
+		bool const fits = stateFits(state + h.size, h2.size);
 		msNow = &msConsoles[0];
-		if (ok) {
-			memcpy(&se, state + h.size + h2.size, sizeof(se));
+		if (!fits) {
+			return false;
 		}
-		return ok;
+		stateLoad(state, h.size);
+		msNow = &msConsoles[1];
+		stateLoad(state + h.size, h2.size);
+		msNow = &msConsoles[0];
+		memcpy(&se, state + h.size + h2.size, sizeof(se));
+		systemELoaded();
+		return true;
 	}
 	if (!msLinked) {
 		return stateLoad(state, size);
@@ -1146,13 +1183,20 @@ bool msStateLoad(const u8* state, size_t size) {
 		return false;
 	}
 	memcpy(&h, state, sizeof(h));
-	if (h.size >= size || !stateLoad(state, h.size)) {
+	if (h.size >= size || !stateFits(state, h.size)) {
 		return false;
 	}
 	msNow = &msConsoles[1];
-	bool const ok = stateLoad(state + h.size, size - h.size);
+	bool const fits = stateFits(state + h.size, size - h.size);
 	msNow = &msConsoles[0];
-	return ok;
+	if (!fits) {
+		return false;
+	}
+	stateLoad(state, h.size);
+	msNow = &msConsoles[1];
+	stateLoad(state + h.size, size - h.size);
+	msNow = &msConsoles[0];
+	return true;
 }
 
 static int deviceTypes[2] = {MS_DEVICE_GAMEPAD, MS_DEVICE_GAMEPAD};
