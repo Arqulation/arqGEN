@@ -2303,9 +2303,9 @@ static u32 waitingPictures(u32 pending, u32 heldCount, u32 heldAt) {
 	return pending ? 1 + (heldCount - heldAt) : 0;
 }
 
-size_t mdStateSize(void) {
-	size_t size = sizeof(struct StateHeader) + sizeof(md) + cartRamBytes() + (size_t) drawnRows() * MD_SCREEN_WIDTH * sizeof(u32);
-	size += (size_t) waitingPictures(md.pending, md.heldCount, md.heldAt) * MD_SCREEN_WIDTH * md.rows * sizeof(u32);
+// What a state holds before its pictures: the header, the structs and the save memory.
+static size_t stateBase(void) {
+	size_t size = sizeof(struct StateHeader) + sizeof(md) + cartRamBytes();
 	if (md.megaCD) {
 		size += sizeof(mcd);
 	}
@@ -2321,6 +2321,144 @@ size_t mdStateSize(void) {
 	return size;
 }
 
+// The pictures in a state (the rows drawn since the frame began, then those finished and waiting) are run
+// length coded into a reserve of fixed size, so a state is as long all game as when the game loaded: a
+// frontend sizes its buffers once (netplay's rollback, for one), while a long DMA can hold the 68000 up
+// for frames as the VDP finishes picture after picture. The reserve: the words coded, what it keeps
+// (STATE_ROWS, STATE_PICTURES), then the code, a word each: a run along a row, its length (up to a row's)
+// over the pixel's 21 bits (the canvas holds colour numbers, not colours); or with no length, CODE_SAME
+// (a waiting picture the same as the one before it), CODE_REPEAT and a count (the row before, over
+// again), CODE_RUN with a length and a pixel (a run of a pixel too wide). What doesn't fit is left out,
+// its pixels black after a load: the console itself is all there still, only a frame or two shown are
+// wrong.
+enum { STATE_RESERVE = 256 * 1024, STATE_ROWS = 1, STATE_PICTURES = 2 };
+enum { CODE_PIXEL = 21, CODE_SAME = 0, CODE_REPEAT = 1, CODE_RUN = 2 };
+static u32 stateCode[STATE_RESERVE / sizeof(u32)];
+
+// Words put at *at, up to end: false if they don't fit.
+static bool codePut(u32** at, u32* end, u32 a, u32 b, u32 c, int count) {
+	if (end - *at < count) {
+		return false;
+	}
+	u32 const words[3] = {a, b, c};
+	memcpy(*at, words, sizeof(u32) * (size_t) count);
+	*at += count;
+	return true;
+}
+
+// A picture's rows coded at *at, up to end (before: the picture coded before it, or NULL): false if they
+// don't fit.
+static bool codeRows(u32** at, u32* end, const u32* rows, u32 count, const u32* before) {
+	if (before && count && !memcmp(rows, before, (size_t) count * MD_SCREEN_WIDTH * sizeof(u32))) {
+		return codePut(at, end, CODE_SAME, 0, 0, 1);
+	}
+	for (u32 y = 0; y < count; ++y) {
+		const u32* row = rows + (size_t) y * MD_SCREEN_WIDTH;
+		if (y && !memcmp(row, row - MD_SCREEN_WIDTH, MD_SCREEN_WIDTH * sizeof(u32))) {
+			u32 n = 1;
+			while (y + n < count && !memcmp(row + (size_t) n * MD_SCREEN_WIDTH, row - MD_SCREEN_WIDTH, MD_SCREEN_WIDTH * sizeof(u32))) {
+				++n;
+			}
+			if (!codePut(at, end, CODE_REPEAT, n, 0, 2)) {
+				return false;
+			}
+			y += n - 1;
+			continue;
+		}
+		for (u32 x = 0; x < MD_SCREEN_WIDTH;) {
+			u32 n = 1;
+			while (x + n < MD_SCREEN_WIDTH && row[x + n] == row[x]) {
+				++n;
+			}
+			if (!(row[x] >> CODE_PIXEL ? codePut(at, end, CODE_RUN, n, row[x], 3) : codePut(at, end, n << CODE_PIXEL | row[x], 0, 0, 1))) {
+				return false;
+			}
+			x += n;
+		}
+	}
+	return true;
+}
+
+// Rows decoded from *at, up to end, into rows (NULL: only checked; before: the picture decoded before
+// it, if one was): false if the code is wrong.
+static bool decodeRows(const u32** at, const u32* end, u32* rows, u32 count, bool hasBefore, const u32* before) {
+	if (hasBefore && count && *at < end && **at == CODE_SAME) {
+		++*at;
+		if (rows) {
+			memcpy(rows, before, (size_t) count * MD_SCREEN_WIDTH * sizeof(u32));
+		}
+		return true;
+	}
+	for (u32 y = 0; y < count; ++y) {
+		if (*at < end && **at == CODE_REPEAT) {
+			if (end - *at < 2) {
+				return false;
+			}
+			u32 const n = (*at)[1];
+			if (!y || !n || n > count - y) {
+				return false;
+			}
+			*at += 2;
+			for (u32 k = 0; k < n && rows; ++k) {
+				memcpy(rows + (size_t) (y + k) * MD_SCREEN_WIDTH, rows + (size_t) (y - 1) * MD_SCREEN_WIDTH, MD_SCREEN_WIDTH * sizeof(u32));
+			}
+			y += n - 1;
+			continue;
+		}
+		for (u32 x = 0; x < MD_SCREEN_WIDTH;) {
+			if (*at >= end) {
+				return false;
+			}
+			u32 n = **at >> CODE_PIXEL, pixel = **at & ((1u << CODE_PIXEL) - 1);
+			if (n) {
+				++*at;
+			} else if (**at == CODE_RUN && end - *at >= 3) {
+				n = (*at)[1], pixel = (*at)[2];
+				*at += 3;
+			} else {
+				return false;
+			}
+			if (!n || n > MD_SCREEN_WIDTH - x) {
+				return false;
+			}
+			for (u32 k = 0; k < n && rows; ++k) {
+				rows[(size_t) y * MD_SCREEN_WIDTH + x + k] = pixel;
+			}
+			x += n;
+		}
+	}
+	return true;
+}
+
+// The pictures coded into stateCode: what it keeps.
+static u32 codePictures(void) {
+	u32* const end = stateCode + sizeof(stateCode) / sizeof(u32);
+	u32* at = stateCode + 2;
+	u32 keeps = 0;
+	if (codeRows(&at, end, md.canvas + (size_t) (drawnRows() ? md.drawnFirst : 0) * MD_SCREEN_WIDTH, drawnRows(), NULL)) {
+		keeps = STATE_ROWS;
+		u32* const rowsEnd = at;
+		bool fits = !md.pending || codeRows(&at, end, md.picture, md.rows, NULL);
+		for (u32 n = md.heldAt; fits && md.pending && n < md.heldCount; ++n) {
+			fits = codeRows(&at, end, md.held[n], md.rows, n == md.heldAt ? md.picture : md.held[n - 1]);
+		}
+		if (fits) {
+			keeps |= STATE_PICTURES;
+		} else {
+			at = rowsEnd;
+		}
+	} else {
+		at = stateCode + 2;
+	}
+	stateCode[0] = (u32) (at - stateCode - 2), stateCode[1] = keeps;
+	memset(at, 0, (size_t) (end - at) * sizeof(u32));
+	return keeps;
+}
+
+size_t mdStateSize(void) {
+	return stateBase() + STATE_RESERVE;
+}
+
 bool mdSavesReplay = true;
 
 void mdStateSave(u8* state) {
@@ -2328,7 +2466,7 @@ void mdStateSave(u8* state) {
 	if (mdSavesReplay) {
 		replayPoint(false);  // (what a load puts afresh, put so here too: see md.h)
 	}
-	struct StateHeader h = {"armGEN", (u32) mdStateSize(), md.mega32X, md.megaCD, cartRamBytes()};
+	struct StateHeader h = {"armGEN2", (u32) mdStateSize(), md.mega32X, md.megaCD, cartRamBytes()};
 	memcpy(state, &h, sizeof(h));
 	u8* at = state + sizeof(h);
 	memcpy(at, &md, sizeof(md));
@@ -2356,19 +2494,8 @@ void mdStateSave(u8* state) {
 		memcpy(at, md.cart.ram, size);
 	}
 	at += cartRamBytes();
-	if (drawnRows()) {
-		memcpy(at, md.canvas + (size_t) md.drawnFirst * MD_SCREEN_WIDTH, (size_t) drawnRows() * MD_SCREEN_WIDTH * sizeof(u32));
-		at += (size_t) drawnRows() * MD_SCREEN_WIDTH * sizeof(u32);
-	}
-	size_t const picture = (size_t) MD_SCREEN_WIDTH * md.rows * sizeof(u32);
-	if (md.pending) {
-		memcpy(at, md.picture, picture);
-		at += picture;
-		for (u32 n = md.heldAt; n < md.heldCount; ++n) {
-			memcpy(at, md.held[n], picture);
-			at += picture;
-		}
-	}
+	codePictures();
+	memcpy(at, stateCode, sizeof(stateCode));
 }
 
 bool mdStateLoad(const u8* state, size_t size) {
@@ -2378,7 +2505,9 @@ bool mdStateLoad(const u8* state, size_t size) {
 		return false;
 	}
 	memcpy(&h, state, sizeof(h));
-	if (memcmp(h.magic, "armGEN", 7) || h.size != size || size < sizeof(h) + sizeof(md) || h.mega32X != md.mega32X || h.megaCD != md.megaCD || h.ram != cartRamBytes()) {
+	// (a state from arqGEN 1.0: its pictures as they are, its length theirs)
+	bool const coded = !memcmp(h.magic, "armGEN2", 8);
+	if ((!coded && memcmp(h.magic, "armGEN", 7)) || h.size != size || size < sizeof(h) + sizeof(md) || h.mega32X != md.mega32X || h.megaCD != md.megaCD || h.ram != cartRamBytes()) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
@@ -2390,12 +2519,28 @@ bool mdStateLoad(const u8* state, size_t size) {
 	memcpy(&pending, at + offsetof(struct Md, pending), sizeof(pending));
 	memcpy(&heldCount, at + offsetof(struct Md, heldCount), sizeof(heldCount));
 	memcpy(&heldAt, at + offsetof(struct Md, heldAt), sizeof(heldAt));
-	size_t const picture = (size_t) MD_SCREEN_WIDTH * md.rows * sizeof(u32);
+	u32 const pictureRows = md.rows;  // (the pictures' size, from the game loaded)
+	size_t const picture = (size_t) MD_SCREEN_WIDTH * pictureRows * sizeof(u32);
 	u32 const pictures = heldAt <= heldCount ? waitingPictures(pending, heldCount, heldAt) : 0;
-	if (heldAt > heldCount || pictures > 64 ||
-	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? m32xStateSize() : 0) + (mdPico ? sizeof(pico) : 0) + (mdPicoKeyboard ? sizeof(picoKeyboard) : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
+	size_t const base = stateBase();
+	if (heldAt > heldCount || pictures > 64 || size != base + (coded ? STATE_RESERVE : rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture)
 	    || (rows && (u64) last * MD_SCREEN_WIDTH >= (u64) MD_SCREEN_WIDTH * md.rows)) {
 		return false;
+	}
+	u32 keeps = STATE_ROWS | STATE_PICTURES;
+	if (coded) {
+		memcpy(stateCode, state + base, sizeof(stateCode));
+		const u32* code = stateCode + 2;
+		const u32* const end = code + (stateCode[0] <= sizeof(stateCode) / sizeof(u32) - 2 ? stateCode[0] : 0);
+		keeps = stateCode[1];
+		bool ok = stateCode[0] <= sizeof(stateCode) / sizeof(u32) - 2 && !(keeps & ~(STATE_ROWS | STATE_PICTURES)) && (keeps & STATE_ROWS || !(keeps & STATE_PICTURES));
+		ok = ok && (!(keeps & STATE_ROWS) || decodeRows(&code, end, NULL, (u32) rows, false, NULL));
+		for (u32 n = 0; ok && keeps & STATE_PICTURES && n < pictures; ++n) {
+			ok = decodeRows(&code, end, NULL, pictureRows, n > 0, NULL);
+		}
+		if (!ok || code != end) {
+			return false;
+		}
 	}
 	catchAt = 0;
 	mdVdpUnsettle();
@@ -2461,21 +2606,32 @@ bool mdStateLoad(const u8* state, size_t size) {
 	}
 	at += h.ram;
 	memset(md.canvas, 0, sizeof(u32) * MD_SCREEN_WIDTH * md.rows);
-	if (drawnRows()) {
-		memcpy(md.canvas + (size_t) md.drawnFirst * MD_SCREEN_WIDTH, at, (size_t) drawnRows() * MD_SCREEN_WIDTH * sizeof(u32));
-		at += (size_t) drawnRows() * MD_SCREEN_WIDTH * sizeof(u32);
+	const u32* code = stateCode + 2;
+	const u32* const end = stateCode + sizeof(stateCode) / sizeof(u32);
+	if (drawnRows() && keeps & STATE_ROWS) {
+		u32* const rowsAt = md.canvas + (size_t) md.drawnFirst * MD_SCREEN_WIDTH;
+		if (coded) {
+			decodeRows(&code, end, rowsAt, drawnRows(), false, NULL);
+		} else {
+			memcpy(rowsAt, at, (size_t) drawnRows() * MD_SCREEN_WIDTH * sizeof(u32));
+			at += (size_t) drawnRows() * MD_SCREEN_WIDTH * sizeof(u32);
+		}
 	}
 	md.heldAt = md.heldCount = 0;
-	if (pictures) {
-		memcpy(md.picture, at, picture);
-		at += picture;
-		for (u32 n = 1; n < pictures; ++n) {
-			if (md.heldCount == md.heldCapacity) {
-				md.held = realloc(md.held, sizeof(u32*) * ++md.heldCapacity);
-				md.held[md.heldCount] = malloc(picture);
-			}
-			memcpy(md.held[md.heldCount++], at, picture);
+	for (u32 n = 0; n < pictures; ++n) {
+		if (n && md.heldCount == md.heldCapacity) {
+			md.held = realloc(md.held, sizeof(u32*) * ++md.heldCapacity);
+			md.held[md.heldCount] = malloc(picture);
+		}
+		u32* const into = n ? md.held[md.heldCount++] : md.picture;
+		const u32* const before = n == 1 ? md.picture : n ? md.held[md.heldCount - 2] : NULL;
+		if (!coded) {
+			memcpy(into, at, picture);
 			at += picture;
+		} else if (keeps & STATE_PICTURES) {
+			decodeRows(&code, end, into, pictureRows, n > 0, before);
+		} else {
+			memset(into, 0, picture);
 		}
 	}
 	mdRenderSync();

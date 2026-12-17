@@ -203,6 +203,18 @@ static int craft(const char* name) {
 			m->apu.running = 1, m->apu.stage = 0;
 			m->apu.done = 60000, m->apu.at = 0;
 			m->apu.logged = 200, m->apu.logAt = 0;
+		} else if (!strcmp(name, "md-code") || !strcmp(name, "md-code-run") || !strcmp(name, "md-code-repeat")) {
+			// The coded pictures at the state's end (256 KiB: their word count, what they keep, the code):
+			// said to run past the reserve; a run past a row's end; a row "over again" with none before.
+			u32 words[4] = {~0u, 3, 0, 0};
+			if (!strcmp(name, "md-code-run")) {
+				words[0] = 2, words[2] = 1494u << 21 | 5, words[3] = 5u << 21 | 5;
+			} else if (!strcmp(name, "md-code-repeat")) {
+				words[0] = 2, words[2] = 1, words[3] = 1;
+			}
+			m->drawnFirst = 0, m->drawnLast = 3;  // rows to decode
+			memcpy(state + size - 256 * 1024, words, sizeof(words));
+			refusable = true;
 		} else if (strcmp(name, "x32-bus")) {
 			fprintf(stderr, "no such spoiling: %s\n", name);
 			return 2;
@@ -299,6 +311,10 @@ static int craft(const char* name) {
 	if (!loaded) {
 		printf("%s %s: refused\n", machine, name);
 		return refusable ? 0 : 1;
+	}
+	if (!strncmp(name, "md-code", 7)) {
+		printf("%s %s: loaded, and it had to be refused\n", machine, name);
+		return 1;
 	}
 	// What the load left, read back.
 	if (!strcmp(name, "md-cart")) {

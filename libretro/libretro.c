@@ -3282,8 +3282,9 @@ void retro_reset(void) {
 }
 
 // Save states: the system's own, after a header giving its length, then what the sound mixing carries
-// from one frame to the next; padded to the size the frontend was told (a state can be a little longer
-// for the rows of a picture drawn on since the frame began).
+// from one frame to the next; padded to the size the frontend was told (a Master System or SG-1000
+// state can be a little longer for the rows of a picture drawn on since the frame began; a Mega Drive
+// state is the same length all game).
 
 enum { STATE_SLACK = 32 * 1495 * 4, MIXER = sizeof(double) + STREAMS * 2 * sizeof(float) };
 
@@ -3313,7 +3314,7 @@ static size_t stateSize(void) {
 }
 
 size_t retro_serialize_size(void) {
-	return loaded ? stateSize() + 8 + MIXER + STATE_SLACK : 0;
+	return loaded ? stateSize() + 8 + MIXER + (megaDrive() ? 0 : STATE_SLACK) : 0;
 }
 
 bool retro_serialize(void* data, size_t size) {

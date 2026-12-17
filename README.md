@@ -17,10 +17,11 @@ checked against ares itself, frame by frame and sample by sample.
 | Pico | Runs: the Mega Drive's 68000 and VDP with the tablet (its buttons, the pen on the drawing pad and on the storyware, the book's pages) and the speech chip. A game is taken for a Pico one by its header, or by the Sega Pico option. Checked against PicoDrive on every game of MAME's software list: they show the screens it shows, some a moment sooner or later, and a few it leaves black run here. The Keyboard Pico is plugged in for the games made for it (or always, by its option), typed on the frontend's keyboard. |
 | 32X | Runs: both SH-2s with their cache, timers, DMA and serial link (Arqulators' SH-2, which arqSAT uses too: a port of Mednafen's, with its recompiler), the frame buffer and the PWM sound. A disc made for the Mega CD and the 32X together gets both (the Mega CD 32X option), with the 32X's boot ROMs in the system folder. |
 
-The libretro core (`arq_gen_libretro`) plays all of them, with save states (runahead and rewind
-included), cheats, soft patches, memory maps for achievements and disc changes. Its Mode option picks
-how: **Exact** runs as ares does, clock for clock; **Balanced** runs the Mega Drive a line at a time
-with recompilers for the 68000 and the SH-2s, its picture and sound made on threads of their own;
+The libretro core (`arq_gen_libretro`) plays all of them, with save states (runahead, rewind and
+netplay included: a Mega Drive state stays one size all game), cheats, soft patches, memory maps for
+achievements and disc changes. Its Mode option picks how: **Exact** runs as ares does, clock for
+clock; **Balanced** runs the Mega Drive a line at a time with recompilers for the 68000 and the
+SH-2s, its picture and sound made on threads of their own;
 **Fast** is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see it, and
 the 32X's SH-2s run in longer turns on their recompiler's leanest path. The Master System, Game Gear
 and SG-1000 run as Exact in every mode.
