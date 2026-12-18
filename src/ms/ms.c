@@ -12,12 +12,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cable.h"
+
 // The console: its Z80, memory, ports, controls and sound chips, and the order its parts run in
 // (ares/ms/system, cpu, psg, opll, controller).
 
 struct Ms msConsoles[2];
 struct Ms* msNow = &msConsoles[0];
 bool msLinked;
+bool msLinkPort;
 bool msScreenOnly;
 
 static bool deviceGameGear(void) {
@@ -43,10 +46,16 @@ static u64 linkByteTime(u8 baudRate) {
 
 // A line of the other console's port as this one reads it across the cable: high unless the other
 // drives it low (its serial transmitter keeps PC4 high between bytes).
+static const struct ArqCable* cable;
+static u8 cableLines = 0x7f;  // (the other's levels as it drives them, on the cable)
+
 static unsigned linkLine(int n) {
 	static const u8 crossed[7] = {2, 3, 0, 1, 5, 4, 6};
-	const struct Ms* o = other();
 	int const from = crossed[n];
+	if (cable) {
+		return BIT(cableLines, from);
+	}
+	const struct Ms* o = other();
 	if (BIT(o->sio.dataDirection, from) || (from == 4 && BIT(o->sio.unknown, 1)) || o->model != MS_GAME_GEAR || o->gameGearMs) {
 		return 1;
 	}
@@ -70,10 +79,124 @@ static NOINLINE void linkArrive(void) {
 	}
 }
 
+// Link Mode Separate's cable (in ticks of 1 << 31 a second, link.time's top bits, counted on from
+// cableBase as each frame takes them off): what this console drives on its lines, sent as it changes,
+// and what's come from the other, taken a lookahead's quarter at a time and each at the tick it arrives.
+enum { CABLE_SHIFT = 32, CABLE_LINES = 16 };
+static u64 cableBase, cableWake = ~0ull;
+static u8 cableDriven = 0x7f;
+static struct ArqCableEvent cableComing[CABLE_LINES];
+static u32 cableComingCount;
+
+u64 msCableLookahead(void) {
+	return linkByteTime(0) >> CABLE_SHIFT;  // (a byte at 4800 bits a second, the quickest)
+}
+
+static u64 cableTick(u64 time) {
+	return cableBase + (time >> CABLE_SHIFT);
+}
+
+static u64 cableTime(u64 tick) {
+	u64 const ahead = tick > cableBase ? tick - cableBase : 0;
+	return ahead >= 1ull << (63 - CABLE_SHIFT) ? ~0ull >> 1 : ahead << CABLE_SHIFT;
+}
+
+// The levels this console drives on its seven lines, as the other reads them (high where it doesn't)
+static u8 linkDriven(void) {
+	u8 levels = 0;
+	for (int from = 0; from < 7; ++from) {
+		bool high = BIT(ms.sio.dataDirection, from) || (from == 4 && BIT(ms.sio.unknown, 1)) || !modeGameGear() || BIT(ms.sio.parallelData, from);
+		levels |= (u8) (high << from);
+	}
+	return levels;
+}
+
+static void cableLinesChanged(void) {
+	u8 const levels = linkDriven();
+	if (levels != cableDriven) {
+		cableDriven = levels;
+		u64 const now = cableTick(ms.link.time);
+		struct ArqCableEvent const e = {now + msCableLookahead(), ARQ_CABLE_LINE, levels, 0};
+		cable->send(cable->context, now, &e);
+	}
+}
+
+// The lines' levels due by now taken, and the next look's time (the soonest of a quarter lookahead on
+// and the next level due)
+static void cableDue(u64 now) {
+	u32 taken = 0;
+	while (taken < cableComingCount && cableComing[taken].arrive <= now) {
+		cableLines = cableComing[taken++].value;
+	}
+	if (taken) {
+		cableComingCount -= taken;
+		memmove(cableComing, cableComing + taken, cableComingCount * sizeof(cableComing[0]));
+	}
+}
+
+static NOINLINE void cableLook(void) {
+	cableLinesChanged();  // (in case a reset or a state changed them)
+	u64 const now = cableTick(ms.link.time);
+	cable->progress(cable->context, now);
+	u64 const checkAt = now + msCableLookahead() / 4 + 1;
+	struct ArqCableEvent e;
+	while (cable->receive(cable->context, checkAt, true, &e)) {
+		if (e.kind == ARQ_CABLE_BYTE) {
+			if (ms.link.coming < 4) {
+				ms.link.due[ms.link.coming] = cableTime(e.arrive);
+				ms.link.byte[ms.link.coming] = e.value;
+				++ms.link.coming;
+			}
+		} else if (e.kind == ARQ_CABLE_LINE) {
+			if (cableComingCount == CABLE_LINES) {
+				cableDue(cableComing[0].arrive);
+			}
+			cableComing[cableComingCount++] = e;
+		}
+	}
+	cableDue(now);
+	u64 wake = checkAt;
+	if (cableComingCount && cableComing[0].arrive < wake) {
+		wake = cableComing[0].arrive;
+	}
+	cableWake = cableTime(wake);
+}
+
+void msCableSet(const struct ArqCable* to) {
+	cable = to;
+	msLinkPort = msLinked || cable;
+	cableBase = 0;
+	cableLines = cableDriven = 0x7f;
+	cableComingCount = 0;
+	memset(&ms.link, 0, sizeof(ms.link));
+	cableWake = cable ? 0 : ~0ull;
+}
+
+// The frame's whole ticks taken off link.time, so it never runs out
+void msCableFrameEnd(void) {
+	if (!cable) {
+		return;
+	}
+	u64 const whole = ms.link.time >> CABLE_SHIFT, gone = whole << CABLE_SHIFT;
+	cableBase += whole;
+	ms.link.time -= gone;
+	ms.link.sentAt = ms.link.sentAt > gone ? ms.link.sentAt - gone : 0;
+	for (int k = 0; k < ms.link.coming; ++k) {
+		ms.link.due[k] = ms.link.due[k] > gone ? ms.link.due[k] - gone : 0;
+	}
+	cableWake = cableWake > gone ? cableWake - gone : 0;
+}
+
 // A byte written to send: on its way to the other console, there as its last bit is.
 static void linkSend(u8 data) {
 	u64 const start = ms.link.sentAt > ms.link.time ? ms.link.sentAt : ms.link.time;
 	ms.link.sentAt = start + linkByteTime(ms.sio.baudRate);
+	if (cable) {
+		u64 const now = cableTick(ms.link.time), soonest = now + msCableLookahead(), arrive = cableTick(ms.link.sentAt);
+		struct ArqCableEvent const e = {arrive > soonest ? arrive : soonest, ARQ_CABLE_BYTE, data, ms.sio.baudRate};
+		cable->send(cable->context, now, &e);
+		return;
+	}
 	struct Ms* o = other();
 	if (o->link.coming < 4) {
 		o->link.due[o->link.coming] = ms.link.sentAt;
@@ -168,6 +291,18 @@ static void opllRun(void) {
 	} while (!(ms.cpuThread.clock < ms.opllThread.clock));
 }
 
+// The link's clock on with the CPU's, and what's due on Separate's cable taken (out of line: unlinked and
+// Together play pay only for the tests)
+static NOINLINE void cableStep(u32 clocks) {
+	ms.link.time += ms.cpuThread.scalar * clocks;
+	if (ms.link.coming && ms.link.due[0] <= ms.link.time) {
+		linkArrive();
+	}
+	if (ms.link.time >= cableWake) {
+		cableLook();
+	}
+}
+
 static bool deviceTimed(int type);
 static void deviceThreads(void);
 static void deviceRun(int n);
@@ -175,10 +310,14 @@ static void deviceRun(int n);
 // The CPU's clock moved on, and every other part caught up, in the order ares's scheduler has them.
 static inline void cpuStep(u32 clocks) {
 	ms.cpuThread.clock += ms.cpuThread.scalar * clocks;
-	if (msLinked) {
-		ms.link.time += ms.cpuThread.scalar * clocks;
-		if (ms.link.coming && ms.link.due[0] <= ms.link.time) {
-			linkArrive();
+	if (msLinkPort) {
+		if (cable) {
+			cableStep(clocks);
+		} else {
+			ms.link.time += ms.cpuThread.scalar * clocks;
+			if (ms.link.coming && ms.link.due[0] <= ms.link.time) {
+				linkArrive();
+			}
 		}
 	}
 	for (int n = 0; n < 2; ++n) {
@@ -548,7 +687,7 @@ static void cpuWrite(u16 address, u8 data) {
 // drives it to; else what was written.
 static unsigned sioLine(int n) {
 	if (BIT(ms.sio.dataDirection, n)) {
-		return msLinked && modeGameGear() ? linkLine(n) : 1;
+		return msLinkPort && modeGameGear() ? linkLine(n) : 1;
 	}
 	return BIT(ms.sio.parallelData, n);
 }
@@ -570,11 +709,11 @@ static u8 cpuIn(u16 address) {
 		data = ms.sio.transmitData;
 	} else if (port == 0x04 && gg) {
 		data = ms.sio.receiveData;
-		if (msLinked) {
+		if (msLinkPort) {
 			ms.sio.receiveFull = 0;  // taken: the next byte can come in
 		}
 	} else if (port == 0x05 && gg) {
-		if (msLinked) {
+		if (msLinkPort) {
 			ms.sio.transmitFull = ms.link.sentAt > ms.link.time;
 		}
 		data = (u8) (ms.sio.transmitFull | ms.sio.receiveFull << 1 | ms.sio.framingError << 2 | ms.sio.unknown << 3 | ms.sio.baudRate << 6);
@@ -636,26 +775,35 @@ static void cpuOut(u16 address, u8 data) {
 		switch (port) {
 		case 0x01:
 			ms.sio.parallelData = data;
+			if (cable) {
+				cableLinesChanged();
+			}
 			break;
 		case 0x02:
 			ms.sio.dataDirection = BITS(data, 0, 6);
 			ms.sio.nmiEnable = BIT(data, 7);
+			if (cable) {
+				cableLinesChanged();
+			}
 			break;
 		case 0x03:
 			ms.sio.transmitData = data;
-			if (msLinked && modeGameGear() && BIT(ms.sio.unknown, 1)) {
+			if (msLinkPort && modeGameGear() && BIT(ms.sio.unknown, 1)) {
 				linkSend(data);
 			}
 			break;
 		case 0x05:
 			// (on the cable, a byte going out or come in stays)
-			if (!msLinked) {
+			if (!msLinkPort) {
 				ms.sio.transmitFull = 0;
 				ms.sio.receiveFull = 0;
 			}
 			ms.sio.framingError = 0;
 			ms.sio.unknown = BITS(data, 3, 5);
 			ms.sio.baudRate = BITS(data, 6, 7);
+			if (cable) {
+				cableLinesChanged();
+			}
 			break;
 		case 0x06:
 			psgSync();
@@ -833,12 +981,14 @@ static void linkOffset(void) {
 
 void msLinkStart(void) {
 	msLinked = true;
+	msLinkPort = true;
 	linkOffset();
 }
 
 void msLinkStop(void) {
 	if (msLinked) {
 		msLinked = false;
+		msLinkPort = cable != NULL;
 		msNow = &msConsoles[1];
 		msUnload();
 		msNow = &msConsoles[0];
@@ -1180,7 +1330,16 @@ bool msStateLoad(const u8* state, size_t size) {
 		return true;
 	}
 	if (!msLinked) {
-		return stateLoad(state, size);
+		if (!cable) {
+			return stateLoad(state, size);
+		}
+		// (on Separate's cable, its time goes on from where it was: nothing in a state is on it)
+		u64 const tick = cableTick(ms.link.time);
+		bool const loaded = stateLoad(state, size);
+		memset(&ms.link, 0, sizeof(ms.link));
+		cableBase = tick;
+		cableWake = 0;
+		return loaded;
 	}
 	struct StateHeader h;
 	if (size < sizeof(h)) {

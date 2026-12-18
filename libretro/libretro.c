@@ -19,6 +19,7 @@
 #include "crc32.h"
 #include "files.h"
 #include "inplace.h"
+#include "linkmode.h"
 #include "unpack.h"
 
 #include <math.h>
@@ -166,11 +167,18 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_gen_gg_extended", "Game Gear Wider Screen", NULL,
 		"The Game Gear's whole picture, 256 by 192, of which its screen shows the middle.",
 		NULL, "video", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
-	{ "arq_gen_gg_link", "Gear-to-Gear Cable (applies on restart)", NULL,
-		"A second Game Gear on the cable to the first, playing the same game with the frontend's second pad: "
-		"two-player games on one device. (The Two Game Gears subsystem gives it a game of its own.) Its save is "
-		"kept in the save folder's arqGEN/Player 2.",
-		NULL, "link", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_gg_link", "Gear-to-Gear Link Mode (applies on restart)", NULL,
+		"Two Game Gears on the Gear-to-Gear cable, for games two play. Together: both on every device, the second "
+		"playing the same game with the frontend's second pad (two on one device, or RetroArch's netplay, which "
+		"keeps them in step); the Two Game Gears subsystem gives it a game of its own, and its save is kept in the "
+		"save folder's arqGEN/Player 2. Separate: one Game Gear on each device, joined through RetroArch's netplay.",
+		NULL, "link", { { "Off", NULL }, { "Together", NULL }, { "Separate", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_gg_link_timing", "Separate Timing (applies on restart)", NULL,
+		"With Link Mode Separate. Standard: each Game Gear runs at its own pace, and what one sends comes in when "
+		"the network brings it, a frame or more late. Exact: the one that sent last leads and the other keeps just "
+		"behind it, so what's sent comes in exactly when a real cable would bring it; the network's delay slows "
+		"both, so it wants a short ping. Both players should pick the same.",
+		NULL, "link", { { "Standard", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Standard" },
 	{ "arq_gen_gg_screens", "Linked Screens", NULL,
 		"The two Game Gears' screens side by side (one above the other when two wide ones don't fit), one above "
 		"the other, or one alone, which is then the one heard.",
@@ -2906,8 +2914,14 @@ static bool loadMs(void) {
 		return false;
 	}
 	// a second Game Gear on the cable: the subsystem's must start; the option's is left out if it can't
-	if (gg && (linkGame[0] || optionIs(environment, "arq_gen_gg_link", "On"))) {
+	// (an older "On" is Together)
+	if (gg && (linkGame[0] || optionIs(environment, "arq_gen_gg_link", "Together") || optionIs(environment, "arq_gen_gg_link", "On"))) {
 		return startLink(model, region, &identity) || !linkGame[0];
+	}
+	// or the cable to one on another device, through netplay
+	if (gg && optionIs(environment, "arq_gen_gg_link", "Separate")) {
+		msCableSet(arqCableSeparate(environment, true, optionIs(environment, "arq_gen_gg_link_timing", "Exact"), msCableLookahead(),
+			"arqGEN Gear-to-Gear 1", "Gear-to-Gear cable"));
 	}
 	return true;
 }
@@ -3268,6 +3282,8 @@ void retro_unload_game(void) {
 	} else if (systemKind == SYSTEM_MS || systemKind == SYSTEM_GG) {
 		twoSaveWrite();
 		msLinkStop();
+		msCableSet(NULL);
+		arqCableSeparate(environment, false, false, 0, NULL, NULL);
 		linkGame[0] = 0;
 		msUnload();
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
@@ -3300,7 +3316,16 @@ unsigned retro_get_region(void) {
 	return pal ? RETRO_REGION_PAL : RETRO_REGION_NTSC;
 }
 
+static void runFrame(void);
+
+// (Link Mode Separate's cable told where each frame begins and ends)
 void retro_run(void) {
+	arqCableFrameBegin();
+	runFrame();
+	arqCableFrameEnd();
+}
+
+static void runFrame(void) {
 	bool updated = false;
 	if (environment(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
 		optionsForget();
@@ -3337,6 +3362,7 @@ void retro_run(void) {
 			}
 		} else {
 			msRunFrame();
+			msCableFrameEnd();
 		}
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		if (updated || deckDone < 0) {
