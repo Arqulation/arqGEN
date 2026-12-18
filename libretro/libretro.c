@@ -2344,7 +2344,7 @@ void retro_deinit(void) {
 void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqGEN";
-	info->library_version = "1.1";
+	info->library_version = "1.2";
 	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|sf7|omv|zip|7z";
 	info->need_fullpath = true;
 	info->block_extract = true;
