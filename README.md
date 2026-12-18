@@ -30,6 +30,11 @@ runs the same. The FM option picks the chip: the first consoles' YM2612 with its
 the YM3438 with every bit its operators make. Options beyond the console (Balanced and Fast) lift the
 sprite limit, smooth 2-tile column scrolling a tile at a time, and hide layers one by one; they are off
 by default.
+HD Sega CD Graphics Chip (Balanced and Fast) draws what the Mega CD's graphics chip rotates and scales
+2 to 4 times finer each way. The chip draws each image again at that scale, kept by its tiles; a tile in
+VRAM with the same contents as one of them, however the game put it there, is drawn from the finer one,
+and the lines showing such tiles are drawn at that scale, the rest of the picture made larger. Sprites
+and windows stay as they are; interlace, borders and the NTSC filter keep the picture at its own size.
 `genrun` runs a game headless for the checks below.
 
 `arqGEN`, the standalone app, is Arqulators' app with this core built in: it finds the games in a

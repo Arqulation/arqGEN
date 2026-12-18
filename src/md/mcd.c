@@ -5,6 +5,8 @@
  * Ported from ares (ISC); see LICENSES/ISC-ares.txt. */
 #include "mcd.h"
 
+#include "hd.h"
+
 #include <math.h>
 #include <string.h>
 
@@ -398,19 +400,71 @@ static inline void gpuWrite(u32 address, u32 data) {
 	mcd.wram[address >> 2] = (u16) ((mcd.wram[address >> 2] & ~(15u << shift)) | (data & 15) << shift);
 }
 
-static void gpuRender(u32 address, u32 width) {
-	u32 stampShift = 4;
-	u32 mapShift = 4u << gpu.stamp.map.size;
-	u32 indexMask = 0x7ff;
-	u32 pixelOffsetMask = 0x0f;
+// What the chip draws at a point of its stamps (13.11 fixed point each way): a stamp's pixel, or 0.
+struct GpuSetup {
+	u32 stampShift, mapShift, indexMask, pixelOffsetMask, mapMask;
+};
+
+static inline u32 gpuSample(const struct GpuSetup* c, u32 x, u32 y) {
+	if (gpu.stamp.repeat) {
+		x &= c->mapMask;
+		y &= c->mapMask;
+	}
+	if ((x | y) & ~c->mapMask) {
+		return 0;
+	}
+	u32 xtrunc = x >> 11, ytrunc = y >> 11;
+	u32 xstamp = xtrunc >> c->stampShift, ystamp = ytrunc >> c->stampShift;
+	u16 mapEntry = mcd.wram[(gpu.stamp.map.address + (ystamp << c->mapShift) + xstamp) & 0x1ffff];
+	u32 index = mapEntry & c->indexMask;
+	bool lroll = BIT(mapEntry, 13);  // 90 degrees
+	bool hroll = BIT(mapEntry, 14);  // 180 degrees
+	bool hflip = BIT(mapEntry, 15);
+	if (!index) {
+		return 0;
+	}
+	if (hflip) {
+		xtrunc = ~xtrunc;
+	}
+	if (hroll) {
+		xtrunc = ~xtrunc;
+		ytrunc = ~ytrunc;
+	}
+	if (lroll) {
+		u32 t = xtrunc;
+		xtrunc = ~ytrunc;
+		ytrunc = t;
+	}
+	u32 xpixel = xtrunc & c->pixelOffsetMask, ypixel = ytrunc & c->pixelOffsetMask;
+	return gpuRead(index << 8 | (xpixel & ~7u) << c->stampShift | ypixel << 3 | (xpixel & 7));
+}
+
+// The pixel drawn over what word RAM holds, as its priority mode has it.
+static inline u32 gpuOver(u32 output, u32 input) {
+	switch (mcd.io.wramPriority) {
+	case 1:
+		return input ? input : output;
+	case 2:
+		return output ? output : input;
+	case 3:
+		return input;
+	}
+	return output;
+}
+
+// The HD chip's line before: how its start moved from the one before (for the last line's finer rows).
+static i32 hdLastDx, hdLastDy;
+
+static void gpuRender(u32 address, u32 width, bool last) {
+	struct GpuSetup c = {4, 4u << gpu.stamp.map.size, 0x7ff, 0x0f, 0};
 	if (gpu.stamp.tile.size) {
-		stampShift++;
-		mapShift--;
-		indexMask &= ~3u;
-		pixelOffsetMask |= 0x10;
+		c.stampShift++;
+		c.mapShift--;
+		c.indexMask &= ~3u;
+		c.pixelOffsetMask |= 0x10;
 	}
 	u32 imageWidth = ((gpu.image.vcells + 1u) << 6) & 0x7ffff;
-	u32 mapMask = !gpu.stamp.map.size ? 0x07ffff : 0x7fffff;
+	c.mapMask = !gpu.stamp.map.size ? 0x07ffff : 0x7fffff;
 
 	// 13.3 fixed point made 13.11.
 	u32 x = ((u32) mcd.wram[gpu.vector.address] << 8) & 0xffffff;
@@ -422,50 +476,40 @@ static void gpuRender(u32 address, u32 width) {
 	i16 ystep = (i16) mcd.wram[gpu.vector.address];
 	gpu.vector.address = (gpu.vector.address + 1) & 0x1ffff;
 
-	while (width--) {
-		if (gpu.stamp.repeat) {
-			x &= mapMask;
-			y &= mapMask;
+	// HD: each pixel's finer samples, the rows between this line's start and the next's.
+	u32 const n = mdHdScale;
+	i32 dx = 0, dy = 0;
+	if (n > 1) {
+		if (!last) {
+			u32 nx = ((u32) mcd.wram[gpu.vector.address] << 8) & 0xffffff;
+			u32 ny = ((u32) mcd.wram[(gpu.vector.address + 1) & 0x1ffff] << 8) & 0xffffff;
+			// (the shorter way round the 24 bits)
+			dx = (i32) ((nx - x) << 8) >> 8;
+			dy = (i32) ((ny - y) << 8) >> 8;
+			hdLastDx = dx, hdLastDy = dy;
+		} else {
+			dx = hdLastDx, dy = hdLastDy;
 		}
-		u32 output = 0;
-		if (!((x | y) & ~mapMask)) {
-			u32 xtrunc = x >> 11, ytrunc = y >> 11;
-			u32 xstamp = xtrunc >> stampShift, ystamp = ytrunc >> stampShift;
-			u16 mapEntry = mcd.wram[(gpu.stamp.map.address + (ystamp << mapShift) + xstamp) & 0x1ffff];
-			u32 index = mapEntry & indexMask;
-			bool lroll = BIT(mapEntry, 13);  // 90 degrees
-			bool hroll = BIT(mapEntry, 14);  // 180 degrees
-			bool hflip = BIT(mapEntry, 15);
-			if (index) {
-				if (hflip) {
-					xtrunc = ~xtrunc;
-				}
-				if (hroll) {
-					xtrunc = ~xtrunc;
-					ytrunc = ~ytrunc;
-				}
-				if (lroll) {
-					u32 t = xtrunc;
-					xtrunc = ~ytrunc;
-					ytrunc = t;
-				}
-				u32 xpixel = xtrunc & pixelOffsetMask, ypixel = ytrunc & pixelOffsetMask;
-				output = gpuRead(index << 8 | (xpixel & ~7u) << stampShift | ypixel << 3 | (xpixel & 7));
+	}
+	// (each finer sample's place from its pixel's, the same for the whole line)
+	u32 offX[MD_HD_MOST * MD_HD_MOST], offY[MD_HD_MOST * MD_HD_MOST];
+	for (u32 j = 0; j < n; ++j) {
+		for (u32 i = 0; i < n; ++i) {
+			offX[j * n + i] = (u32) (dx * (i32) j / (i32) n) + (u32) (xstep * (i32) i / (i32) n);
+			offY[j * n + i] = (u32) (dy * (i32) j / (i32) n) + (u32) (ystep * (i32) i / (i32) n);
+		}
+	}
+
+	while (width--) {
+		u32 input = gpuRead(address);
+		u32 output = gpuOver(gpuSample(&c, x, y), input);
+		gpuWrite(address, output);
+		if (n > 1) {
+			u8* s = mdHdPixel(address);
+			for (u32 k = 0; k < n * n; ++k) {
+				s[k] = (u8) gpuOver(gpuSample(&c, (x + offX[k]) & 0xffffff, (y + offY[k]) & 0xffffff), s[k]);
 			}
 		}
-		u32 input = gpuRead(address);
-		switch (mcd.io.wramPriority) {
-		case 1:
-			output = input ? input : output;
-			break;
-		case 2:
-			output = output ? output : input;
-			break;
-		case 3:
-			output = input;
-			break;
-		}
-		gpuWrite(address, output);
 		address = (address + 1) & 0x7ffff;
 		if (!(address & 7)) {
 			address = (address + imageWidth - 8) & 0x7ffff;
@@ -482,10 +526,13 @@ void mcdGpuStep(u32 clocks) {
 	gpu.counter += clocks;
 	while (gpu.counter >= gpu.period) {
 		gpu.counter -= gpu.period;
-		gpuRender(gpu.image.address, gpu.image.hdots);
+		gpuRender(gpu.image.address, gpu.image.hdots, gpu.image.vdots == 1);
 		gpu.image.address = (gpu.image.address + 8) & 0x7ffff;
 		if (!--gpu.image.vdots) {
 			gpu.active = 0;
+			if (mdHdScale > 1) {
+				mdHdJobDone(mcd.wram);
+			}
 			mcdIrqRaise(&gpu.irq);
 			break;
 		}
