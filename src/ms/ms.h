@@ -228,6 +228,14 @@ void msLinkStart(void);
 void msLinkStop(void);
 // Both consoles restarted, player 2's half a frame on again.
 void msLinkPower(void);
+// The cable to a Game Gear on another device instead (Link Mode Separate, Arqulators' common/cable.h,
+// in ticks of 1 << 31 a second), or NULL: msCableFrameEnd after each of its frames. msLinkPort: the
+// port is on a cable, either way.
+struct ArqCable;
+extern bool msLinkPort;
+void msCableSet(const struct ArqCable* cable);
+u64 msCableLookahead(void);
+void msCableFrameEnd(void);
 // Player 1's frame, with player 2's console running alongside it: player 2's picture is its last
 // finished, as it is half a frame on.
 void msLinkRunFrame(void);
