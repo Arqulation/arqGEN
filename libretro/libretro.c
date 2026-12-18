@@ -8,6 +8,7 @@
 #include "archive.h"
 #include "compactdisc.h"
 #include "md/m32x.h"
+#include "md/hd.h"
 #include "md/mcd.h"
 #include "md/md.h"
 #include "ms/ms.h"
@@ -153,6 +154,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The border round the picture, as a TV showed some of it: all of it, or only above and below or at "
 		"the sides.",
 		NULL, "video", { { "Hidden", NULL }, { "Top and bottom", NULL }, { "Sides", NULL }, { "Shown", NULL }, { NULL, NULL } }, "Hidden" },
+	{ "arq_gen_hd_chip", "HD Sega CD Graphics Chip", NULL,
+		"The Sega CD's graphics chip, which rotates and scales pictures, drawing them 2 to 4 times finer each "
+		"way, and the lines that show them drawn as finely (the others made larger). Balanced and Fast, "
+		"without the NTSC filter, borders or interlace. Takes more CPU time, and memory for 4x.",
+		NULL, "video", { { "Off", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { NULL, NULL } }, "Off" },
 	{ "arq_gen_left_bar", "Master System Left Bar", NULL,
 		"The blank column many Master System games leave on the left when they scroll, hidden, or both "
 		"sides cut to keep the picture centred.",
@@ -307,6 +313,7 @@ static int cpuQuarters = 4;  // the CPU Clock option, in quarters of the console
 static int gunOffsetX, gunOffsetY;
 static int frameskip;  // 0 off, -1 Auto, else frames skipped of each one more
 static int eyeShown;  // the 3-D glasses' eye whose frames are shown (bit 0 of the shutters), or -1: both
+static u8 hdWanted = 1;  // the HD Sega CD Graphics Chip option's scale (1: off)
 static int linkScreens;  // on the Gear-to-Gear cable: 0 side by side, 1 one above the other, 2 player 1's alone, 3 player 2's
 
 static int percent(const char* key) {
@@ -330,6 +337,7 @@ static void readOptions(void) {
 	linkScreens = optionIs(environment, "arq_gen_gg_screens", "Top and bottom") ? 1 : optionIs(environment, "arq_gen_gg_screens", "Player 1") ? 2
 	              : optionIs(environment, "arq_gen_gg_screens", "Player 2") ? 3 : 0;
 	singleField = optionIs(environment, "arq_gen_interlace", "Single field");
+	hdWanted = optionIs(environment, "arq_gen_hd_chip", "2x") ? 2 : optionIs(environment, "arq_gen_hd_chip", "3x") ? 3 : optionIs(environment, "arq_gen_hd_chip", "4x") ? 4 : 1;
 	aspect = optionIs(environment, "arq_gen_aspect", "4:3") ? 1 : optionIs(environment, "arq_gen_aspect", "1:1") ? 2 : 0;
 	lcdGhosting = optionIs(environment, "arq_gen_lcd_ghosting", "On");
 	ntscFilter = optionIs(environment, "arq_gen_ntsc_filter", "Composite") ? COMPOSITE : optionIs(environment, "arq_gen_ntsc_filter", "S-Video") ? COMPOSITE_SVIDEO : COMPOSITE_OFF;
@@ -870,6 +878,7 @@ struct PictureRows {
 	u32 rows, first, step, x, width;
 	bool weave;
 	u32 drawn;
+	u16* hd;  // HD Sega CD Graphics Chip: the picture made mdHdScale times larger here as well (NULL: not)
 };
 
 static struct PictureRows picture;
@@ -926,6 +935,97 @@ static void lineDrawn(const struct MdLine* l) {
 	aheadMade[r] = 1;
 }
 
+// HD Sega CD Graphics Chip: the picture mdHdScale times larger each way, its rows drawn finer where they
+// were, the others' pixels made larger (from output, made first).
+static u16* hdPictures[2];
+static u32 hdPictureNext;
+
+// Four pixels made five across a row of count (a multiple of 40): pixel c from c * 4 / 5.
+static void stretchRow(u16* to, const u16* from, u32 count) {
+	u32 c = 0;
+#if defined(__aarch64__)
+	// (the bytes of the 40 pixels from 32, eight a vector)
+	static const u8 pick[5][16] = {
+		{0, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11},
+		{12, 13, 14, 15, 16, 17, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25},
+		{24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 32, 33, 34, 35, 36, 37},
+		{38, 39, 40, 41, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 48, 49},
+		{50, 51, 52, 53, 54, 55, 56, 57, 56, 57, 58, 59, 60, 61, 62, 63},
+	};
+	for (; c + 40 <= count; c += 40) {
+		uint8x16x4_t in = vld1q_u8_x4((const u8*) (from + c * 4 / 5));
+		for (u32 v = 0; v < 5; ++v) {
+			vst1q_u8((u8*) (to + c + v * 8), vqtbl4q_u8(in, vld1q_u8(pick[v])));
+		}
+	}
+#endif
+	for (; c < count; ++c) {
+		to[c] = from[c * 4 / 5];
+	}
+}
+
+static void hdPicture(const struct PictureRows* p) {
+	u32 const n = mdHdScale, width = 320 * n;
+	int slot = mdHdSlotOf(p->canvas);
+	for (u32 r = 0; r < p->rows && r < OUTPUT_HEIGHT; ++r) {
+		u32 canvasRow = p->first + r * p->step, drawn = mdHdRowWidth(slot, canvasRow);
+		u16* to = p->hd + (size_t) r * n * width;
+		if (drawn) {
+			const u32* from = mdHdRow((u32) slot, canvasRow);
+			for (u32 j = 0; j < n; ++j, to += width, from += drawn * n) {
+				if (drawn == 320) {
+					convertRow(to, from, 1, width);
+				} else {
+					// (256 pixels across the 320's width, as the canvas's dots have them)
+					static u16 narrow[256 * MD_HD_MOST];
+					convertRow(narrow, from, 1, drawn * n);
+					stretchRow(to, narrow, width);
+				}
+			}
+			continue;
+		}
+		const u16* row = output + (size_t) r * OUTPUT_WIDTH;
+		u32 c = 0;
+#if defined(__aarch64__)
+		for (; c < 320; c += 8) {
+			uint16x8_t v = vld1q_u16(row + c);
+			if (n == 2) {
+				vst2q_u16(to + c * 2, ((uint16x8x2_t) {{v, v}}));
+			} else if (n == 3) {
+				vst3q_u16(to + c * 3, ((uint16x8x3_t) {{v, v, v}}));
+			} else {
+				vst4q_u16(to + c * 4, ((uint16x8x4_t) {{v, v, v, v}}));
+			}
+		}
+#endif
+		for (; c < 320; ++c) {
+			for (u32 i = 0; i < n; ++i) {
+				to[c * n + i] = row[c];
+			}
+		}
+		for (u32 j = 1; j < n; ++j) {
+			memcpy(to + (size_t) j * width, to, width * sizeof(u16));
+		}
+	}
+}
+
+// The HD chip as the options and the game have it: from the next frame, the drawing thread stopped first.
+static void applyHd(void) {
+	bool live = loaded && systemKind == SYSTEM_MCD && arq_genMode != MODE_EXACT && ntscFilter == COMPOSITE_OFF && hdWanted > 1;
+	if (live == mdHdLive && (!live || hdWanted == mdHdScale)) {
+		return;
+	}
+	mdRenderSync();
+	if (live && !hdPictures[0]) {
+		for (int n = 0; n < 2; ++n) {
+			hdPictures[n] = malloc((size_t) 320 * MD_HD_MOST * OUTPUT_HEIGHT / 2 * MD_HD_MOST * sizeof(u16));
+		}
+	}
+	if (!live || !hdPictures[0] || !hdPictures[1] || !mdHdSet(hdWanted, true)) {
+		mdHdSet(1, false);
+	}
+}
+
 static void pictureRows(void* arg) {
 	const struct PictureRows* p = arg;
 	bool made = aheadValid && aheadCanvas == p->canvas && ahead.rows == p->rows && ahead.first == p->first &&
@@ -937,6 +1037,9 @@ static void pictureRows(void* arg) {
 		if (!(made && aheadMade[r])) {
 			pictureRow(p, p->canvas, r);
 		}
+	}
+	if (p->hd) {
+		hdPicture(p);
 	}
 	ahead = *p;
 	// (Balanced draws its lines here, the 32X's dots straight on the canvas)
@@ -982,13 +1085,21 @@ static struct Shown drawPicture(void) {
 		bool weave = interlace && !singleField && wasInterlaced && shown.width == wovenWidth;
 		u32 drawn = md.vdp.state.field ^ 1;
 		wasInterlaced = interlace, wovenWidth = shown.width;
-		picture = (struct PictureRows) {md.shown, rows, first, step, x, shown.width, weave, drawn};
+		picture = (struct PictureRows) {md.shown, rows, first, step, x, shown.width, weave, drawn, NULL};
+		if (mdHdLive && !wide && !tall && !interlace && hdPictures[0]) {
+			picture.hd = hdPictures[hdPictureNext ^= 1];
+		}
 		pictureLater = mdRenderJob(pictureRows, &picture);  // (on the drawing thread, whose own the rows are)
 		if (!pictureLater) {
 			pictureRows(&picture);
 		}
 		// 320 dots of H40 make a 4:3 picture 224 lines high; the borders keep that pixel shape
 		shown.aspect = (double) shown.width / (double) height * (4.0 / 3.0) / (320.0 / 224.0);
+		if (picture.hd) {
+			shown.pixels = picture.hd;
+			shown.width *= mdHdScale, shown.height *= mdHdScale;
+			shown.pitch = shown.width * sizeof(u16);
+		}
 		return shown;
 	}
 	const u32* picture;
@@ -2236,8 +2347,8 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 	bool megaDrive = systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
 	info->geometry.base_width = megaDrive ? 320 : systemKind == SYSTEM_GG ? 160 : 256;
 	info->geometry.base_height = megaDrive ? 224 : systemKind == SYSTEM_GG ? 144 : 192;
-	info->geometry.max_width = FILTERED_WIDTH;
-	info->geometry.max_height = OUTPUT_HEIGHT;
+	info->geometry.max_width = FILTERED_WIDTH > 320 * MD_HD_MOST ? FILTERED_WIDTH : 320 * MD_HD_MOST;
+	info->geometry.max_height = OUTPUT_HEIGHT > 240 * MD_HD_MOST ? OUTPUT_HEIGHT : 240 * MD_HD_MOST;
 	info->geometry.aspect_ratio = systemKind == SYSTEM_GG ? 10.0f / 9.0f : 4.0f / 3.0f;
 	info->timing.fps = framesPerSecond;
 	info->timing.sample_rate = RATE;
@@ -3120,6 +3231,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	applyCpuClock();
 	giveMemoryMaps();
 	loaded = true;
+	applyHd();
 	return true;
 }
 
@@ -3167,8 +3279,15 @@ void retro_unload_game(void) {
 		tapePath[0] = 0;
 		sgUnload();
 	} else if (systemKind) {
+		mdRenderSync();
+		mdHdFree();
 		mdUnload();
 	}
+	for (int n = 0; n < 2; ++n) {
+		free(hdPictures[n]);
+		hdPictures[n] = NULL;
+	}
+	picture.hd = NULL;
 	disc = NULL;  // closed by the core
 	free(game);
 	game = NULL;
@@ -3186,6 +3305,7 @@ void retro_run(void) {
 	if (environment(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
 		optionsForget();
 		readOptions();
+		applyHd();
 		applyGains();
 		applyCpuClock();
 		if (loaded) {
@@ -3250,7 +3370,7 @@ void retro_run(void) {
 	if (lcdGhosting) {
 		ghost(&shown);
 	}
-	for (int gun = 0; crosshair && gun < 4; ++gun) {
+	for (int gun = 0; crosshair && shown.pixels != picture.hd && gun < 4; ++gun) {
 		drawCrosshair(&shown, gun);
 	}
 	double ratio = aspect == 1 ? 4.0 / 3.0 : aspect == 2 ? (double) shown.width / shown.height : shown.aspect;

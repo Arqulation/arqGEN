@@ -5,6 +5,8 @@
  * Ported from ares (ISC); see LICENSES/ISC-ares.txt. */
 #include "md.h"
 
+#include "hd.h"
+
 #include "m32x.h"
 
 #include <math.h>
@@ -1914,8 +1916,196 @@ static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, 
 	}
 }
 
+// HD graphics chip: where each pixel of a layer comes from one of the chip's finer tiles, the first of
+// its finer samples (its pixel's row and column in the tile made finer), and its flips.
+struct HdRef {
+	const u8* at;
+	u8 hflip, vflip;
+};
+
+// The layer's pixels' finer tiles, laid out as drawLayer lays out its pixels (without a window, or the
+// VRAM's 8-bit mode). False if none is from one.
+static bool hdLayer(const struct MdLine* l, int which, struct HdRef* refs, const u16* vram, const u16* vsram) {
+	bool const a = which == 0;
+	u32 const columns = l->wide ? 20 : 16;
+	u32 const n = mdHdScale, side = 8 * n;
+	memset(refs, 0, 352 * sizeof(*refs));
+	if (l->hidden & (a ? MD_HIDE_A : MD_HIDE_B)) {
+		return false;
+	}
+	for (u32 k = 0; a && k < columns; ++k) {
+		if ((((i32) k << 4 < l->windowHoffset) ^ l->windowHdirection) || (((i32) l->vcounter < l->windowVoffset) ^ l->windowVdirection)) {
+			return false;
+		}
+	}
+	u32 const y = l->vcounter;
+	u32 const hscroll = l->layers[which].hscroll;
+	u32 hmask = 32 * (1u + l->nametableWidth) - 1, vmask = 32 * (1u + l->nametableHeight) - 1;
+	if (l->nametableHeight == 2) {
+		vmask = (32 * (1 + 3) - 1) & ~(1u << 6);
+	}
+	if (l->nametableWidth == 2) {
+		hmask = 31, vmask = 0;
+	}
+	u32 const planeAddress = l->layers[which].nametable & 0x7fff;
+	u32 const generator = l->layers[which].generator;
+	u32 const fullVscroll = l->layers[which].vscroll;
+	u32 const fine = hscroll & 15;
+	// (the last few tiles looked up, as a line shows the same ones again)
+	u32 seenAt[4] = {~0u, ~0u, ~0u, ~0u};
+	const u8* seen[4] = {NULL, NULL, NULL, NULL};
+	u32 seenNext = 0;
+	bool any = false;
+	for (i32 k = -1; k < (i32) columns; ++k) {
+		u32 vscroll = fullVscroll;
+		if (l->vscrollMode) {
+			vscroll = k < 0 ? (l->h40 ? lineVsram(vsram, 38) & lineVsram(vsram, 39) : 0) & 0x3ff : lineVsram(vsram, (u32) k << 1 | !a) & 0x3ff;
+		}
+		i32 x = k * 16 - (i32) (hscroll & ~15u);
+		u32 ly = y + vscroll;
+		i32 tileX = x >> 3 & (i32) hmask;
+		u32 tileY = ly >> 3 & vmask;
+		u32 mapAddress = (planeAddress + ((tileY * (1u + hmask) + (u32) tileX) & 0xfff)) & 0x7fff;
+		for (u32 t = 0; t < 2; ++t) {
+			if (t && l->tileVscroll && k >= 0 && k + 1 < (i32) columns) {
+				u32 next = lineVsram(vsram, (u32) (k + 1) << 1 | !a) & 0x3ff;
+				i32 apart = (i32) ((next - vscroll + 0x200) & 0x3ff) - 0x200;
+				ly = y + ((vscroll + (u32) (apart / 2)) & 0x3ff);
+				tileY = ly >> 3 & vmask;
+				mapAddress = ((planeAddress + ((tileY * (1u + hmask) + (u32) tileX) & 0xfff)) - 1) & 0x7fff;
+			}
+			u16 data = vram[(mapAddress + t) & 0x7fff];
+			u32 tileAddress = (generator | ((BITS(data, 0, 10) << 4) & 0x7fff)) & 0x7fff;
+			const u8* tile = NULL;
+			u32 m = 0;
+			while (m < 4 && seenAt[m] != tileAddress) {
+				m++;
+			}
+			if (m < 4) {
+				tile = seen[m];
+			} else {
+				tile = mdHdTile(&vram[tileAddress]);
+				seenAt[seenNext] = tileAddress, seen[seenNext] = tile;
+				seenNext = (seenNext + 1) & 3;
+			}
+			if (!tile) {
+				continue;
+			}
+			u32 pixelY = ly & 7;
+			bool vflip = BIT(data, 12), hflip = BIT(data, 11);
+			if (vflip) {
+				pixelY ^= 7;
+			}
+			i32 first = (k + 1) * 16 + (i32) fine + (i32) t * 8;
+			for (u32 p = 0; p < 8; ++p) {
+				u32 px = hflip ? 7 - p : p;
+				struct HdRef* r = &refs[first + (i32) p];
+				r->at = &tile[pixelY * n * side + px * n];
+				r->hflip = hflip, r->vflip = vflip;
+			}
+			any = true;
+		}
+	}
+	return any;
+}
+
+// The line drawn again mdHdScale times finer where its layers show the chip's finer tiles, each finer
+// sample put through the same priorities as its pixel; the row marked as not drawn finer otherwise.
+static void hdLine(const struct MdLine* l, const u16* vram, const u16* vsram, const u16* cram) {
+	u32 slot, row;
+	if (!mdHdRowOf(l->out, &slot, &row)) {
+		return;
+	}
+	mdHdRowSet(slot, row, 0);
+	if (!mdHdKept || l->dot || !l->den || l->top || l->interlace || l->vramMode || l->m32x) {
+		return;
+	}
+	static struct HdRef refs[2][352];
+	bool hasA = hdLayer(l, 0, refs[0], vram, vsram);
+	bool hasB = hdLayer(l, 1, refs[1], vram, vsram);
+	if (!hasA && !hasB) {
+		return;
+	}
+	u8 a[352], b[352], fa[352], fb[352];
+	drawLayer(l, 0, a, vram, vsram);
+	drawLayer(l, 1, b, vram, vsram);
+	static const u8 noSprites[320];
+	const u8* sprites = l->hidden & MD_HIDE_SPRITES ? noSprites : l->sprites;
+	struct CramLookup t;
+	cramLookup(&t, cram);
+	u32 const n = mdHdScale, side = 8 * n, pixels = l->wide ? 320 : 256, stride = pixels * n;
+	u32* to = mdHdRow(slot, row);
+	// The pixels showing finer tiles, a list for each layer: where, and their tile pixel's samples and flips.
+	u8* layers[2] = {fa, fb};
+	static u16 where[2][320];
+	static const u8* samples[2][320];
+	static u8 flips[2][320];
+	u32 count[2] = {0, 0};
+	for (u32 k = 0; k < 2; ++k) {
+		for (u32 x = 16; x < 16 + pixels; ++x) {
+			const struct HdRef* r = &refs[k][x];
+			if (r->at) {
+				where[k][count[k]] = (u16) x;
+				samples[k][count[k]] = r->at;
+				flips[k][count[k]++] = (u8) (r->hflip | r->vflip << 1);
+			}
+		}
+	}
+	memcpy(fa, a, sizeof(fa));
+	memcpy(fb, b, sizeof(fb));
+	u32 colors[MD_HD_MOST][320];
+	for (u32 j = 0; j < n; ++j) {
+		for (u32 i = 0; i < n; ++i) {
+			// (a sample's place in its tile pixel's, by the flips: none, h, v, both)
+			u32 const offsets[4] = {j * side + i, j * side + n - 1 - i, (n - 1 - j) * side + i, (n - 1 - j) * side + n - 1 - i};
+			for (u32 k = 0; k < 2; ++k) {
+				u8* layer = layers[k];
+				const u8* low = k ? b : a;
+				for (u32 e = 0; e < count[k]; ++e) {
+					u32 x = where[k][e];
+					layer[x] = (u8) ((low[x] & 0xf0) | samples[k][e][offsets[flips[k][e]]]);
+				}
+			}
+			for (u32 x = 0; x < pixels; x += 16) {
+				if (l->shadowHighlight) {
+					composeShadow(&colors[i][x], &fa[16 + x], &fb[16 + x], &sprites[x], l->background, cram, &t);
+				} else {
+					composeColumn(&colors[i][x], &fa[16 + x], &fb[16 + x], &sprites[x], l->background, cram, &t, l->wide, true);
+				}
+			}
+		}
+		// The row's samples side by side: pixel x's i'th at x * n + i.
+		u32* out = &to[j * stride];
+		u32 x = 0;
+#if defined(VDP_NEON)
+		if (n == 2) {
+			for (; x < pixels; x += 4) {
+				vst2q_u32(&out[x * 2], ((uint32x4x2_t) {{vld1q_u32(&colors[0][x]), vld1q_u32(&colors[1][x])}}));
+			}
+		} else if (n == 3) {
+			for (; x < pixels; x += 4) {
+				vst3q_u32(&out[x * 3], ((uint32x4x3_t) {{vld1q_u32(&colors[0][x]), vld1q_u32(&colors[1][x]), vld1q_u32(&colors[2][x])}}));
+			}
+		} else if (n == 4) {
+			for (; x < pixels; x += 4) {
+				vst4q_u32(&out[x * 4], ((uint32x4x4_t) {{vld1q_u32(&colors[0][x]), vld1q_u32(&colors[1][x]), vld1q_u32(&colors[2][x]), vld1q_u32(&colors[3][x])}}));
+			}
+		}
+#endif
+		for (; x < pixels; ++x) {
+			for (u32 i = 0; i < n; ++i) {
+				out[x * n + i] = colors[i][x];
+			}
+		}
+	}
+	mdHdRowSet(slot, row, pixels);
+}
+
 void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const u16* cram) {
 	drawLine(l, vram, vsram, cram);
+	if (mdHdLive) {
+		hdLine(l, vram, vsram, cram);
+	}
 	if (!l->dot && l->m32x) {
 		m32xLineCompose(l->out + l->m32xOffset, l->m32xLine, l->m32xFlip, l->m32xDots);
 	}
