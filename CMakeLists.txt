@@ -11,6 +11,10 @@ add_compile_options(-Wall -Wextra)
 # rounds the sound's filters differently, so the same game would sound a bit different on each.
 add_compile_options(-ffp-contract=off)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+# Everything is linked into the core, which exports only libretro's entry points: with the rest hidden,
+# the compiler reaches globals and calls functions directly instead of through the GOT and the PLT
+# (Exact, which reads the CPUs' state all the time, runs a few percent faster).
+set(CMAKE_C_VISIBILITY_PRESET hidden)
 
 # Arqulators, from the arqulators submodule (git submodule update --init): the disc reader, the
 # recompilers' code generators, the CRC-32, the libretro core's pieces (options, soft patches, files, the
