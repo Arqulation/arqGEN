@@ -613,9 +613,13 @@ static void cartWriteIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (c->board == MD_BOARD_T5740) {
 		// Its registers by the address's low byte: $a13001 the mode, 03, 05 and 07 the banks at
-		// $280000, $300000 and $380000 (of sixteen), 09 the EEPROM's pins.
+		// $280000, $300000 and $380000 (of sixteen), 09 the EEPROM's pins. The game sets the mode's
+		// bit 1 around each bank it chooses and clears it after; its attract demo then writes other
+		// values to 03 and 05 many times a frame, which mustn't move the banks.
 		u8 const reg = (u8) (address & 0xfe);
-		if (reg >= 0x02 && reg <= 0x06) {
+		if (reg == 0x00) {
+			c->t5740Mode = (u8) data;
+		} else if (reg >= 0x02 && reg <= 0x06 && BIT(c->t5740Mode, 1)) {
 			c->romBank[5 + ((reg - 2) >> 1)] = data & 0x0f;
 		} else if (reg == 0x08) {
 			spiWrite(c, (u8) data);
@@ -648,6 +652,7 @@ static void cartPower(void) {
 	c->eepromEnable = c->m24c && c->wscl != 8;
 	memset(&c->spi, 0, sizeof(c->spi));
 	c->spi.select = c->spi.hold = c->spi.out = 1;
+	c->t5740Mode = 0;
 	if (c->m24c) {
 		m24cPower(c->m24c);
 	}

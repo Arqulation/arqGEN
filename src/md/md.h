@@ -270,6 +270,7 @@ struct MdCart {
 	struct {
 		u8 bank, size, enable;
 	} realtec;
+	u8 t5740Mode;  // the T-5740 board's mode, as last written at $a13001
 	// The T-5740 board's SPI EEPROM (an M95320's 4 KiB, in ram): its pins as last written (select,
 	// clock, hold), the bit it drives, and where it is in a command.
 	struct {
