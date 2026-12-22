@@ -6,6 +6,7 @@
 #include "ms.h"
 
 #include "../memory.h"
+#include "oldopll.h"
 #include "sha256.h"
 
 #include <math.h>
@@ -22,6 +23,11 @@ struct Ms* msNow = &msConsoles[0];
 bool msLinked;
 bool msLinkPort;
 bool msScreenOnly;
+
+// The FM unit's YM2413
+#define OPLL_NAME(x) msOpll##x
+#define OPLL_WRITTEN(y, address, data) (soundWrite ? soundWrite(SOUND_YM2413, (u8) (address), data) : (void) 0)
+#include "opll.inc"
 
 static bool deviceGameGear(void) {
 	return ms.model == MS_GAME_GEAR;
@@ -280,7 +286,7 @@ static inline void psgSync(void) {
 
 static void opllRun(void) {
 	do {
-		double output = ym2413Clock(&ms.opll.chip) / 32768.0 * 4.0;
+		double output = msOpllClock(&ms.opll.chip) / 32768.0 * 4.0;
 		if (ms.opll.mute) {
 			output = 0.0;
 		}
@@ -856,9 +862,9 @@ static void cpuOut(u16 address, u8 data) {
 	} else if ((port & 0xc1) == 0x81) {
 		msVdpControl(data);
 	} else if (port == 0xf0 && ms.hasOpll) {
-		ym2413Address(&ms.opll.chip, data);
+		msOpllAddress(&ms.opll.chip, data);
 	} else if (port == 0xf1 && ms.hasOpll) {
-		ym2413Write(&ms.opll.chip, data);
+		msOpllWrite(&ms.opll.chip, data);
 	} else if (port == 0xf2 && ms.hasOpll) {
 		if (ms.model == MS_MARK_III) {
 			data &= (u8) ~2;
@@ -1049,7 +1055,7 @@ void msPower(void) {
 	}
 	// opll
 	if (ms.hasOpll) {
-		ym2413Power(&ms.opll.chip);
+		msOpllPower(&ms.opll.chip);
 		threadFrequency(&ms.opllThread, ms.colorburst / 72.0);
 		ms.opll.mute = 1;
 	}
@@ -1253,6 +1259,9 @@ static bool stateLoad(const u8* state, size_t size) {
 	ms.vdp.dac.output = h.output == ~0u ? NULL : ms.canvas + h.output;
 	z80Loaded();
 	sn76489Loaded(&ms.psg.chip);
+	if (ms.hasOpll) {  // (else it's all zeros)
+		msOpllLoaded(&ms.opll.chip);
+	}
 	if (h.ram) {  // (no RAM: ms.cart.ram is NULL)
 		memcpy(ms.cart.ram, at, h.ram);
 	}
@@ -1263,6 +1272,97 @@ static bool stateLoad(const u8* state, size_t size) {
 	}
 	mapUpdate();
 	return true;
+}
+
+// The FM unit's YM2413 from an older state's: its registers and where its voices were. Its notes play on
+// from there.
+static void opllFromOld(struct Opll* y, const struct OldYm2413* old) {
+	msOpllPower(y);
+	memcpy(y->gain, old->gain, sizeof(y->gain));
+	y->address = old->io.address;
+	memcpy(y->regs, old->customTone, sizeof(old->customTone));
+	bool const rhythm = old->io.rhythmMode & 1;
+	y->regs[0x0e] = (u8) (rhythm << 5);
+	for (unsigned n = 0; n < 9; ++n) {
+		const struct OldYm2413Operator* const from[2] = {&old->voices[n].modulator, &old->voices[n].carrier};
+		bool const drums = rhythm && n >= 6;
+		y->regs[0x10 + n] = (u8) old->voices[n].fnumber;
+		y->regs[0x20 + n] = (u8) ((from[1]->sustainOn & 1) << 5 | (drums ? 0 : (from[1]->keyOn & 1) << 4) | (old->voices[n].block & 7) << 1 |
+		                          (old->voices[n].fnumber >> 8 & 1));
+		y->regs[0x30 + n] = (u8) (old->voices[n].tone << 4 | (old->voices[n].level & 15));
+		for (unsigned k = 0; k < 2; ++k) {
+			struct OpllSlot* const s = &y->slots[2 * n + k];
+			s->phase = from[k]->phase;
+			s->output = from[k]->output, s->prior = from[k]->prior;
+			s->envelope = from[k]->envelope;
+			s->state = from[k]->state;  // (the same five in the same order)
+			s->key = drums && n > 6 ? from[k]->keyOn : from[1]->keyOn;
+		}
+	}
+	if (rhythm) {
+		static const u8 slots[5] = {14, 17, 16, 15, 13};  // the drum of each of the register's bits
+		for (unsigned n = 0; n < 5; ++n) {
+			y->regs[0x0e] |= (u8) ((y->slots[slots[n]].key & 1) << n);
+		}
+	}
+	y->clock = (u16) old->io.clock;
+	y->tremoloClock = (u16) (old->io.clock % (210 * 64));
+	y->vibratoClock = old->io.clock & 0x1fff;
+	y->noise = old->io.noise;
+	msOpllLoaded(y);
+}
+
+// States up to arqGEN 1.2 have the FM unit as it was then, a bigger one (oldopll.h), and are otherwise the
+// same: with consoles of them, each a console's and so many bytes more after them, one as it would be saved
+// now (to be freed), and its size. NULL if they aren't.
+static u8* stateOlder(const u8* state, size_t* size, unsigned consoles, size_t more) {
+	size_t const before = offsetof(struct Ms, opll), extra = sizeof(struct OldOpll) - sizeof(ms.opll);
+	size_t const rest = sizeof(ms) - sizeof(ms.screens) - before - sizeof(ms.opll);  // (the pictures come after)
+	_Static_assert(offsetof(struct Ms, screens) > offsetof(struct Ms, opll), "stateOlder has the pictures after the FM unit");
+	_Static_assert(sizeof(struct OldOpll) > sizeof(msConsoles[0].opll), "stateOlder makes a state smaller");
+	_Static_assert((sizeof(struct OldOpll) - sizeof(msConsoles[0].opll)) % 8 == 0, "What comes after the FM unit moves by its alignment");
+	size_t left = *size;
+	u8* const now = malloc(left ? left : 1);
+	if (!now) {
+		return NULL;
+	}
+	u8* to = now;
+	for (unsigned n = 0; n < consoles; ++n) {
+		struct StateHeader h;
+		if (left < sizeof(h)) {
+			free(now);
+			return NULL;
+		}
+		memcpy(&h, state, sizeof(h));
+		size_t const fixed = sizeof(h) + sizeof(ms) - sizeof(ms.screens) + extra;
+		if (memcmp(h.magic, "armGEN", 7) || h.size > left || h.rows > MS_SCREEN_HEIGHT_PAL ||
+		    h.size != fixed + h.ram + (size_t) h.rows * MS_SCREEN_WIDTH * sizeof(u32)) {
+			free(now);
+			return NULL;
+		}
+		size_t const whole = h.size, tail = rest + h.ram + (size_t) h.rows * MS_SCREEN_WIDTH * sizeof(u32);
+		h.size -= (u32) extra;
+		memcpy(to, &h, sizeof(h));
+		memcpy(to + sizeof(h), state + sizeof(h), before);
+		struct OldOpll old;
+		memcpy(&old, state + sizeof(h) + before, sizeof(old));
+		__typeof__(ms.opll) opll;
+		memset(&opll, 0, sizeof(opll));
+		if (old.chip.io.noise) {  // (else there was none: all zeros)
+			opllFromOld(&opll.chip, &old.chip);
+		}
+		opll.mute = old.mute;
+		memcpy(to + sizeof(h) + before, &opll, sizeof(opll));
+		memcpy(to + sizeof(h) + before + sizeof(opll), state + sizeof(h) + before + sizeof(old), tail);
+		state += whole, left -= whole, to += h.size;
+	}
+	if (left != more) {
+		free(now);
+		return NULL;
+	}
+	memcpy(to, state, more);
+	*size = (size_t) (to - now) + more;
+	return now;
 }
 
 // On the cable, player 1's console's state and then player 2's.
@@ -1301,7 +1401,16 @@ void msStateSave(u8* state) {
 	}
 }
 
+static bool stateLoadNow(const u8* state, size_t size);
+
 bool msStateLoad(const u8* state, size_t size) {
+	u8* const older = stateOlder(state, &size, msSystemE || msLinked ? 2 : 1, msSystemE ? sizeof(se) : 0);
+	bool const loaded = stateLoadNow(older ? older : state, size);
+	free(older);
+	return loaded;
+}
+
+static bool stateLoadNow(const u8* state, size_t size) {
 	if (msSystemE) {
 		struct StateHeader h, h2;
 		if (size < sizeof(h) + sizeof(se)) {

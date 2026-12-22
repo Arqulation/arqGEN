@@ -41,13 +41,10 @@ target_link_libraries(m68kref PRIVATE ares ares::nall)
 add_executable(opnref opnref.cpp)
 target_include_directories(opnref PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/ares)
 target_link_libraries(opnref PRIVATE ares ares::nall)
-add_executable(ymref ymref.cpp)
-target_include_directories(ymref PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/ares)
-target_link_libraries(ymref PRIVATE ares ares::nall)
 CMAKE
 cmake -S . -B ../b -DCMAKE_BUILD_TYPE=Release -DARES_CORES="ms;md;sg" -DARES_ENABLE_CHD=ON -DARES_ENABLE_LIBRASHADER=OFF > ../configure.log 2>&1
-cmake --build ../b --target aresrun z80ref ymref m68kref opnref -j"${JOBS:-4}"
+cmake --build ../b --target aresrun z80ref m68kref opnref -j"${JOBS:-4}"
 # mia wants a game database to exist. An empty one leaves every game to mia's own tables, as this core reads them.
 mkdir -p ../b/Database
 for system in "Master System" "Game Gear" "Mega Drive" "Mega CD" "Mega 32X" "SG-1000"; do : > "../b/Database/$system.bml"; done
-echo "$out/b/aresrun $out/b/z80ref $out/b/ymref $out/b/m68kref $out/b/opnref"
+echo "$out/b/aresrun $out/b/z80ref $out/b/m68kref $out/b/opnref"

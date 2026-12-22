@@ -54,20 +54,20 @@ cmake --build build
 container (Docker), with SDL2 built in; `arqulators/package/android/build.sh` makes the APK.
 
 The `arqulators` submodule is Arqulators, the code the Arqulation emulators share: here the disc reader (CHDs,
-cue sheets with their audio files, ISOs and others), the recompilers' code generators, the libretro core's pieces (options, soft patches, the composite
+cue sheets with their audio files, ISOs and others), the recompilers' code generators, the YM2413 (`snd/opll`), the libretro core's pieces (options, soft patches, the composite
 filter) and `retrorun`, which runs any libretro core headless.
 
 ## Checking against ares
 
 `tools/ref/build.sh` builds the references from ares at the commit the port was made from:
-`aresrun` (whole games), and `z80ref`, `m68kref`, `ymref` and `opnref` (the Z80, the 68000, the
-YM2413 and the YM2612 alone).
+`aresrun` (whole games), and `z80ref`, `m68kref` and `opnref` (the Z80, the 68000 and the YM2612 alone).
 
 - `tools/gate.sh list [frames]` runs each game of a list in `aresrun` and `genrun` and compares
-  every frame's picture and every sound chip's samples.
-- `z80fuzz seed count`, `m68kfuzz seed count`, `ymfuzz seed count` and
-  `opnfuzz seed count` print what the reference of the same name prints for the same arguments:
-  the processors on random code and interrupts, the sound chips on random register writes.
+  every frame's picture and every sound chip's samples, but for the YM2413's: that chip is Arqulators'
+  (`snd/opll`), which goes by Yamaha's manual and measurements of the chip where ares differs.
+- `z80fuzz seed count`, `m68kfuzz seed count` and `opnfuzz seed count` print what the reference of
+  the same name prints for the same arguments: the processors on random code and interrupts, the
+  YM2612 on random register writes.
 - `statefuzz SYSTEM DIR craft NAME` saves a state, spoils it as NAME says (rows of the picture past
   it, cartridge masks, chip fields out of range...) and loads it: built with the sanitizers, it checks
   that a crafted state is refused or put right. `round` checks that a state saved, loaded and saved
@@ -80,5 +80,6 @@ YM2413 and the YM2612 alone).
 
 GPL-2.0-or-later (`LICENSE`). The cores are ported from ares, which is under the ISC licence
 (`LICENSES/ISC-ares.txt`). libchdr, in Arqulators' `deps/libchdr`, is BSD-3-Clause
-(`LICENSES/BSD-3-Clause-libchdr.txt`). The decryption of System E's encrypted CPUs (`src/ms/segacrypt.c`) is
+(`LICENSES/BSD-3-Clause-libchdr.txt`). The YM2413, in Arqulators' `snd/opll`, is made from emu2413
+(MIT, `LICENSES/MIT-emu2413.txt`) and ares's. The decryption of System E's encrypted CPUs (`src/ms/segacrypt.c`) is
 ported from MAME and is BSD-3-Clause (`LICENSES/BSD-3-Clause-MAME.txt`).

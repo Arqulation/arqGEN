@@ -26,11 +26,12 @@ set(ARQULATORS_TOOLS ON)
 add_subdirectory(arqulators)
 
 # The emulator: the chips the consoles share, then each console.
-add_library(arq_gen STATIC src/memory.c src/sound.c src/sn76489.c src/m24c.c src/ym2413.c src/ym2612.c src/ms/ms.c src/ms/vdp.c src/ms/cart.c src/ms/systeme.c src/ms/segacrypt.c src/md/md.c src/md/vdp.c src/md/vdpthread.c src/md/hd.c src/md/apu.c src/md/apufast.c src/md/svp.c src/md/megasd.c src/md/mcd.c src/md/mcdcpu.c src/md/m32x.c src/md/pico.c src/compactdisc.c src/sg/sg.c src/sg/sf7000.c src/sg/vdp.c)
+add_library(arq_gen STATIC src/memory.c src/sound.c src/sn76489.c src/m24c.c src/ym2612.c src/ms/ms.c src/ms/vdp.c src/ms/cart.c src/ms/systeme.c src/ms/segacrypt.c src/md/md.c src/md/vdp.c src/md/vdpthread.c src/md/hd.c src/md/apu.c src/md/apufast.c src/md/svp.c src/md/megasd.c src/md/mcd.c src/md/mcdcpu.c src/md/m32x.c src/md/pico.c src/compactdisc.c src/sg/sg.c src/sg/sf7000.c src/sg/vdp.c)
 target_include_directories(arq_gen PUBLIC src)
-# The recompilers' code generators, the 68000 (cpu/m68k: the Mega Drive's and the Mega CD's), and the disc
-# reader (CHDs, cue sheets with their audio files, ISOs...).
-target_link_libraries(arq_gen PUBLIC arqulators-emit arqulators-common arqulators-m68k arqulators-disc m)
+# The recompilers' code generators, the 68000 (cpu/m68k: the Mega Drive's and the Mega CD's), the YM2413
+# (snd/opll: the Master System's FM unit), and the disc reader (CHDs, cue sheets with their audio files,
+# ISOs...).
+target_link_libraries(arq_gen PUBLIC arqulators-emit arqulators-common arqulators-m68k arqulators-opll arqulators-disc m)
 # The 32X's SH-2s (cpu/sh2, set up by src/sh2config.h), built into arq_gen alone.
 target_link_libraries(arq_gen PRIVATE arqulators-sh2)
 target_include_directories(arq_gen PRIVATE arqulators/cpu/sh2)
@@ -47,12 +48,10 @@ add_executable(statefuzz tests/statefuzz.c)
 target_link_libraries(statefuzz arq_gen)
 
 # Each chip alone on random input, to compare with ares's own (tools/ref). The 68000 and its test are
-# Arqulators'.
+# Arqulators', and the YM2413 and its tests are in Arqulators alone.
 add_executable(z80fuzz tests/z80fuzz.c)
 add_executable(m68kfuzz arqulators/tests/m68kfuzz.c)
 target_link_libraries(m68kfuzz arqulators-m68k)
-add_executable(ymfuzz tests/ymfuzz.c src/ym2413.c src/sound.c)
-target_link_libraries(ymfuzz m)
 add_executable(opnfuzz tests/opnfuzz.c src/ym2612.c src/sound.c)
 target_link_libraries(opnfuzz m)
 

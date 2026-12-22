@@ -8,8 +8,8 @@
 
 #include "../common.h"
 #include "../sn76489.h"
-#include "../ym2413.h"
 #include "../z80.h"
+#include "opll.h"
 
 // Sega Master System and Game Gear, ares's (ares/ms).
 
@@ -163,8 +163,8 @@ struct Ms {
 		double volume[16];
 	} psg;
 	struct {
-		struct Ym2413 chip;
-		u8 mute;
+		struct Opll chip;  // the YM2413, Arqulators' (snd/opll)
+		u8 mute, spare[7];
 	} opll;
 	struct {
 		u8 trDirection, thDirection, trLevel, thLevel;

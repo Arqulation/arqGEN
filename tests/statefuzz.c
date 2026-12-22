@@ -161,6 +161,16 @@ static void wantPsg(const struct Sn76489* p) {
 	WANT(p->tone[0].volume <= 15 && p->noise.volume <= 15 && p->latch.channel <= 3 && p->noise.rate <= 3);
 }
 
+static void spoilOpll(struct Opll* y) {
+	y->tremoloClock = y->vibratoClock = 0xffff, y->noise = 0;
+	memset(y->slots, 0xc8, sizeof(y->slots));
+}
+static void wantOpll(const struct Opll* y) {
+	const struct OpllSlot* s = &y->slots[3];
+	WANT(y->tremoloClock < 210 * 64 && y->vibratoClock < 8192 && y->noise && s->state <= 4 && s->low <= 3 && s->divider <= 13 && s->waveform <= 1 &&
+	     s->feedback <= 7 && s->envelope <= 127 && s->phase < 1u << 19);
+}
+
 // A field of a machine's struct as it sits in the state, rows of the picture left out (ms.c).
 static size_t rowsGone(const struct Ms* m) {
 	u32 const rows = m->drawnFirst <= m->drawnLast ? m->drawnLast - m->drawnFirst + 1 : 0;
@@ -265,6 +275,9 @@ static int craft(const char* name) {
 		} else if (!strcmp(name, "ms-chips")) {
 			spoilZ80(&m->z80);
 			spoilPsg(&m->psg.chip);
+			if (m->hasOpll) {
+				spoilOpll(&m->opll.chip);
+			}
 		} else {
 			fprintf(stderr, "no such spoiling: %s\n", name);
 			return 2;
@@ -359,6 +372,9 @@ static int craft(const char* name) {
 	} else if (!strcmp(name, "ms-chips")) {
 		wantZ80(&ms.z80);
 		wantPsg(&ms.psg.chip);
+		if (ms.hasOpll) {
+			wantOpll(&ms.opll.chip);
+		}
 	} else if (!strcmp(name, "sg-vdp")) {
 		WANT(sg.vdp.dac.output >= -1 && sg.vdp.dac.output <= 242 * 284 && sg.vdp.sprite.io.zoom <= 1 && sg.vdp.io.vcounter < 262);
 	} else if (!strcmp(name, "sg-chips")) {
