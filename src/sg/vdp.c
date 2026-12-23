@@ -16,7 +16,12 @@ static inline u8 vramRead(u32 address) {
 }
 
 static void poll(void) {
-	sg.irqLine = v.irqFrame.pending && v.irqFrame.enable;
+	bool const line = v.irqFrame.pending && v.irqFrame.enable;
+	if (sg.model == SG_COLECO) {
+		colecoVdpLine(line);
+		return;
+	}
+	sg.irqLine = line;
 }
 
 // The background.

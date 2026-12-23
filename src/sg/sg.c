@@ -26,8 +26,12 @@ static void psgRun(void) {
 		output += sn76489Level(&sg.psg.chip, sg.psg.volume, channels, 1);
 		output += sn76489Level(&sg.psg.chip, sg.psg.volume, channels, 2);
 		output += sn76489Level(&sg.psg.chip, sg.psg.volume, channels, 3);
+		output /= 4.0;
+		if (sg.model == SG_COLECO) {
+			output += colecoAySample();
+		}
 		if (sg.psgSample) {
-			sg.psgSample(output / 4.0);
+			sg.psgSample(output);
 		}
 		sg.psgThread.clock += sg.psgThread.scalar;
 	} while (!(sg.cpuThread.clock < sg.psgThread.clock));
@@ -276,6 +280,9 @@ static void ppiWrite(unsigned port, u8 data) {
 
 static u8 cpuRead(u16 address) {
 	u8 data = 0xff;
+	if (sg.model == SG_COLECO) {
+		return colecoRead(address);
+	}
 	if (sf7000On) {
 		return sf7000Read(address);
 	}
@@ -289,6 +296,10 @@ static u8 cpuRead(u16 address) {
 }
 
 static void cpuWrite(u16 address, u8 data) {
+	if (sg.model == SG_COLECO) {
+		colecoWrite(address, data);
+		return;
+	}
 	if (sf7000On) {
 		sf7000Write(address, data);
 		return;
@@ -314,6 +325,9 @@ static u8 keypadRead(unsigned row) {
 }
 
 static u8 cpuIn(u16 address) {
+	if (sg.model == SG_COLECO) {
+		return colecoIn(address);
+	}
 	switch (address >> 6 & 3) {
 	case 2:
 		return !(address & 1) ? sgVdpDataRead() : sgVdpStatus();
@@ -342,6 +356,13 @@ static u8 cpuIn(u16 address) {
 }
 
 static void cpuOut(u16 address, u8 data) {
+	if (sg.model == SG_COLECO) {
+		colecoOut(address, data);
+		if (colecoWaits && (address & 0xe0) == 0xe0) {
+			cpuStep(COLECO_PSG_WAIT);
+		}
+		return;
+	}
 	switch (address >> 6 & 3) {
 	case 1:
 		sn76489Write(&sg.psg.chip, data);
@@ -365,10 +386,17 @@ static void cpuOut(u16 address, u8 data) {
 	}
 }
 
+static u8 cpuFetch(u16 address) {
+	if (sg.model == SG_COLECO && colecoWaits) {
+		cpuStep(1);
+	}
+	return cpuRead(address);
+}
+
 #define z80 sg.z80
 #define Z80_STEP(clocks) cpuStep(clocks)
 #define Z80_READ(address) cpuRead(address)
-#define Z80_FETCH(address) cpuRead(address)
+#define Z80_FETCH(address) cpuFetch(address)
 #define Z80_WRITE(address, data) cpuWrite((address), (data))
 #define Z80_IN(address) cpuIn(address)
 #define Z80_OUT(address, data) cpuOut((address), (data))
@@ -380,6 +408,9 @@ void sgRunFrame(void) {
 	while (!sg.frame) {
 		if (sg.nmiLine) {
 			sg.nmiLine = 0;  // edge-sensitive
+			if (sg.model == SG_COLECO && colecoWaits) {
+				cpuStep(1);
+			}
 			z80Nmi();
 		}
 		if (sg.irqLine) {
@@ -400,6 +431,9 @@ void sgPower(void) {
 	sg.z80.pc = 0x0000;
 	sg.nmiLine = sg.irqLine = false;
 
+	if (sg.model == SG_COLECO) {
+		colecoPower();
+	}
 	sgVdpPower();
 	if (sf7000On) {
 		sf7000Power();
@@ -458,7 +492,7 @@ static u32 drawnRows(u32 first, u32 last) {
 // (with an SF-7000, its own after them, the disk too)
 size_t sgStateSize(void) {
 	return sizeof(struct StateHeader) + sizeof(sg) + (sg.cart.ram ? sg.cart.ramSize : 0) + (size_t) drawnRows(sg.drawnFirst, sg.drawnLast) * SG_SCREEN_WIDTH * sizeof(u32) +
-	       sf7000StateSize();
+	       sf7000StateSize() + (sg.model == SG_COLECO ? sizeof(coleco) : 0);
 }
 
 void sgStateSave(u8* state) {
@@ -477,6 +511,9 @@ void sgStateSave(u8* state) {
 	if (sf7000On) {
 		sf7000StateSave(at);
 	}
+	if (sg.model == SG_COLECO) {
+		memcpy(at, &coleco, sizeof(coleco));
+	}
 }
 
 bool sgStateLoad(const u8* state, size_t size) {
@@ -486,7 +523,7 @@ bool sgStateLoad(const u8* state, size_t size) {
 	}
 	memcpy(&h, state, sizeof(h));
 	if (memcmp(h.magic, "armGEN", 7) || h.size != size || h.ram != (sg.cart.ram ? sg.cart.ramSize : 0) || h.rows > SG_SCREEN_HEIGHT ||
-	    size != sizeof(h) + sizeof(sg) + h.ram + (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32) + sf7000StateSize()) {
+	    size != sizeof(h) + sizeof(sg) + h.ram + (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32) + sf7000StateSize() + (sg.model == SG_COLECO ? sizeof(coleco) : 0)) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
@@ -526,6 +563,13 @@ bool sgStateLoad(const u8* state, size_t size) {
 	at += (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32);
 	if (sf7000On) {
 		sf7000StateLoad(at);
+	}
+	if (sg.model == SG_COLECO) {
+		u8 const board = coleco.board;
+		u16 const banks = coleco.banks;
+		memcpy(&coleco, at, sizeof(coleco));
+		coleco.board = board, coleco.banks = banks;
+		colecoLoaded();
 	}
 	return true;
 }
@@ -715,6 +759,9 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 	if (!size) {
 		return false;
 	}
+	if (sg.model == SG_COLECO && !colecoBiosSet()) {
+		return false;
+	}
 	sg.region = (u8) (region == SG_PAL ? SG_PAL : SG_NTSC);
 	sg.colorburst = sg.region == SG_PAL ? 4433618.75 * 4.0 / 5.0 : 315.0 / 88.0 * 1000000.0;
 
@@ -722,7 +769,7 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 	arqSha256(rom, size, digest);
 	u32 ram = 0;
 	for (size_t n = 0; n < sizeof(sgGames) / sizeof(sgGames[0]); ++n) {
-		if (!memcmp(sgGames[n].sha256, digest, 32)) {
+		if (sg.model != SG_COLECO && !memcmp(sgGames[n].sha256, digest, 32)) {
 			sg.cart.board = sgGames[n].board;
 			ram = sgGames[n].ram;
 		}
@@ -734,6 +781,9 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 	sg.cart.rom = memoryMake(rom, (u32) size, &sg.cart.romMask);
 	if (sg.cart.board != SG_BOARD_LINEAR) {
 		ram = 8192;
+	}
+	if (sg.model == SG_COLECO) {
+		colecoInsert(size, digest);
 	}
 	if (ram) {
 		sg.cart.ramSize = ram;

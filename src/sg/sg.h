@@ -9,6 +9,7 @@
 #include "../common.h"
 #include "../sn76489.h"
 #include "../z80.h"
+#include "../../arqulators/snd/ay8910/ay8910.h"
 
 // Sega SG-1000, ares's (ares/sg, with its TMS9918). The Z80 drives; the VDP and the PSG each keep a
 // clock and are run when the Z80's passes theirs.
@@ -16,7 +17,8 @@
 enum { SG_NTSC, SG_PAL };
 // The console, the computer with its keyboard, or Tsukuda Original's Othello Multivision (an SG-1000 with
 // its stick and a keypad on it, 2 KiB of RAM, and a built-in game where no cartridge is in).
-enum { SG_SG1000, SG_SC3000, SG_OMV };
+// Or Coleco's ColecoVision (coleco.c), the same chips put together another way.
+enum { SG_SG1000, SG_SC3000, SG_OMV, SG_COLECO };
 enum { SG_UP = 1 << 0, SG_DOWN = 1 << 1, SG_LEFT = 1 << 2, SG_RIGHT = 1 << 3, SG_1 = 1 << 4, SG_2 = 1 << 5 };
 enum { SG_SCREEN_WIDTH = 284, SG_SCREEN_HEIGHT = 243 };
 enum { SG_BOARD_LINEAR, SG_BOARD_TAIWAN_A, SG_BOARD_TAIWAN_B };
@@ -209,6 +211,39 @@ void sf7000Out(u16 address, u8 data);
 size_t sf7000StateSize(void);
 void sf7000StateSave(u8* state);
 void sf7000StateLoad(const u8* state);
+
+// coleco.c: the ColecoVision, with a Super Game Module in it.
+enum { COLECO_LINEAR, COLECO_MEGACART, COLECO_XIN1 };
+struct Coleco {
+	u8 board;
+	u8 stick;            // the controllers read their stick (1) or their keypad (0)
+	u8 nmiLevel;         // the VDP's interrupt line as it was
+	u8 ramOn, biosOff;   // the module's RAM at $2000-$7fff, and in the BIOS's place
+	u8 ayUsed;
+	u16 bank, banks;
+	struct Ay8910 ay;
+	u8 ram[32768];
+};
+extern struct Coleco coleco;
+// The keys each controller's keypad holds down, set by the frontend: bit n for 0 to 9, 10 for * and 11 for #.
+// (sg.pads has its stick, SG_1 its left button and SG_2 its right.)
+extern u16 colecoKeys[2];
+// The console holds the Z80 a clock longer at each opcode fetch, and while the SN76489 takes a byte (its READY
+// line). ares does neither: off, for comparing with it.
+extern bool colecoWaits;
+enum { COLECO_PSG_WAIT = 32 };
+// The ColecoVision's BIOS (8 KiB), for games loaded from now on; it doesn't run without.
+void sgSetColecoBios(const u8* rom, size_t size);
+bool colecoBiosSet(void);
+void colecoInsert(size_t size, const u8 sha256[32]);
+void colecoPower(void);
+void colecoLoaded(void);
+u8 colecoRead(u16 address);
+void colecoWrite(u16 address, u8 data);
+u8 colecoIn(u16 address);
+void colecoOut(u16 address, u8 data);
+void colecoVdpLine(bool line);
+double colecoAySample(void);
 
 // vdp.c
 void sgVdpRun(void);

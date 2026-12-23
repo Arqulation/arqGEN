@@ -25,7 +25,7 @@ static uint32_t cheevosConsole(const uint8_t* data, size_t size) {
 		{ "bin", RC_CONSOLE_MEGA_DRIVE },   { "32x", RC_CONSOLE_SEGA_32X },     { "cue", RC_CONSOLE_SEGA_CD },
 		{ "chd", RC_CONSOLE_SEGA_CD },      { "iso", RC_CONSOLE_SEGA_CD },      { "m3u", RC_CONSOLE_SEGA_CD },
 		{ "sms", RC_CONSOLE_MASTER_SYSTEM }, { "gg", RC_CONSOLE_GAME_GEAR },    { "sg", RC_CONSOLE_SG1000 },
-		{ "sc", RC_CONSOLE_SG1000 },
+		{ "sc", RC_CONSOLE_SG1000 },        { "col", RC_CONSOLE_COLECOVISION },
 	};
 	const char* dot = strrchr(app.gamePath, '.');
 	for (size_t i = 0; dot && i < sizeof(consoles) / sizeof(consoles[0]); ++i) {
