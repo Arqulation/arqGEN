@@ -1628,10 +1628,7 @@ static const a64ins* jit68Block(u32 from) {
 		return NULL;
 	}
 	struct Jit68Block* b = &jit68Table[(from & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];  // (the PC's 32 bits kept)
-	if (b->address != from || !jit68Current(b)) {
-		jit68Compile(b, from);
-	}
-	b->entered = jit68Replays;
+	jit68Entered(b, from);
 	return b->code;
 }
 

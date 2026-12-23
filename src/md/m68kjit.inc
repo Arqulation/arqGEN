@@ -36,7 +36,9 @@
 #include "a64emit.h"
 #endif
 
-enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 8 << 20, JIT68_LINKS = 1 << 15 };
+// JIT68_ROUND: how much is compiled before every block goes (jit68Entered), in instructions, a block's entry
+// and exit counted as JIT68_AROUND of them. JIT68_CODE holds two such rounds of either machine's code.
+enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 24 << 20, JIT68_LINKS = 1 << 15, JIT68_ROUND = 1 << 16, JIT68_AROUND = 4 };
 
 struct Jit68Block {
 	u32 address;
@@ -71,6 +73,7 @@ static u32 jit68Rom = 1;
 static u32 jit68PieceWrites[JIT68_PIECES];
 static a64ins* jit68LinkSite;  // an exit not linked yet, taken: the run loop links it to jit68LinkTo
 static u32 jit68Replays = 1;  // replay points since power on (jit68Replay)
+static u32 jit68Spent;        // this round's instructions so far
 static u32 jit68LinkTo;
 bool m68kJitOn = true;
 
@@ -1097,9 +1100,10 @@ static bool jit68Knows(u16 opcode) {
 	return true;
 }
 
-// The code memory full: every block and link goes.
+// Every block and link goes.
 static void jit68Flush(void) {
 	jit68Next = jit68Code;
+	jit68Spent = 0;
 	jit68Lost();
 	memset(jit68LinkCount, 0, sizeof(jit68LinkCount));
 	memset(jit68Table, 0, sizeof(jit68Table));
@@ -1120,6 +1124,31 @@ static void jit68Replay(void) {
 			jit68PieceWrites[piece]++;
 		}
 	}
+	jit68Spent = 0;
+	if (jit68Code && jit68End - jit68Next < (jit68End - jit68Code) / 2) {
+		jit68Flush();  // (room for a whole round: here it changes nothing, the links being gone)
+	}
+}
+
+// The run loop at a block, compiled if it isn't yet or its code changed. After JIT68_ROUND instructions'
+// worth of blocks entered for the first time since the last flush or replay point, everything compiled
+// goes, to make room. That takes the links, and so moves where runs end and what the sound is made up to:
+// so it goes by the game's instructions, not by the bytes they became, which differ between ARM and x86,
+// nor by what was compiled before a replay point.
+static void jit68Compile(struct Jit68Block* b, u32 start);
+static void jit68Entered(struct Jit68Block* b, u32 from) {
+	bool stale = b->address != from || !jit68Current(b);
+	if (stale || b->entered != jit68Replays) {
+		if (jit68Spent >= JIT68_ROUND) {
+			jit68Flush();
+			stale = true;
+		}
+		if (stale) {
+			jit68Compile(b, from);
+		}
+		jit68Spent += b->count + JIT68_AROUND;
+	}
+	b->entered = jit68Replays;
 }
 
 static void jit68Compile(struct Jit68Block* b, u32 start) {
@@ -1142,7 +1171,7 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 		jit68End = jit68Code + JIT68_CODE / sizeof(a64ins);
 	}
 	if (jit68End - jit68Next < (ptrdiff_t) (32 << 10)) {
-		jit68Flush();
+		jit68Flush();  // (a round too big for the memory: not known to happen)
 		b->address = start;
 		b->generation = jit68Rom;
 	}
