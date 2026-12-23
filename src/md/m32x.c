@@ -743,10 +743,49 @@ void m32xBusCs12(unsigned which, u32 A, u32* DB, unsigned size, bool write, i32*
 		return;
 	}
 	const unsigned shift = A & 2 ? 0 : 16;
-	const u16 v = busWord(A & ~1u, size == 2 || !(A & 1), size == 2 || (A & 1), (u16) (*DB >> shift), write, dmaHax);
+	u16 data = (u16) (*DB >> shift);
+	if (size == 1) {
+		// (A byte is on both halves: the frame buffer tells a zero one from the word, whose other half
+		// here is whatever the bus last had.)
+		data = (u16) ((A & 1 ? data & 0xff : data >> 8) * 0x101);
+	}
+	const u16 v = busWord(A & ~1u, size == 2 || !(A & 1), size == 2 || (A & 1), data, write, dmaHax);
 	if (!write) {
 		*DB = (*DB & ~(0xffffu << shift)) | (u32) v << shift;
 	}
+}
+
+// A CPU's write of the frame buffer as m32xBusCs12 has it, in one step (sh2config.h SH2_DIRECT_WRITE).
+int32_t m32xFramebufferWrite(uint32_t A, uint32_t V, unsigned size, int32_t t) {
+	if (!m32x.vdp.framebufferAccess || (m32x.vdp.latch.mode != 0 && m32x.vdp.framebufferSelect != m32x.vdp.framebufferActive) || t < m32x.fillUntil) {
+		return t;
+	}
+	const bool overwrite = A & 0x20000;
+	u16* const words = &m32x.vdp.dram[m32x.vdp.bbram];
+	const u32 at = A >> 1 & 0xffff;
+	if (size == 1) {
+		if (!V) {
+			return overwrite ? t + 4 : t;  // a zero byte doesn't go through
+		}
+		words[at] = (u16) (A & 1 ? (words[at] & 0xff00) | V : (words[at] & 0x00ff) | V << 8);
+		return t + 4;
+	}
+	if (overwrite) {
+		if (size == 4) {
+			writeFramebuffer(1, 1, A, (u16) (V >> 16), true);
+			writeFramebuffer(1, 1, A | 2, (u16) V, true);
+			return t + 8;
+		}
+		writeFramebuffer(1, 1, A, (u16) V, true);
+		return t + 4;
+	}
+	if (size == 4) {
+		words[at] = (u16) (V >> 16);
+		words[at | 1] = (u16) V;
+		return t + 8;
+	}
+	words[at] = (u16) V;
+	return t + 4;
 }
 
 // CS3: SDRAM, 256 KiB at 0x06000000. Its timing is in the SH-2's bus controller.

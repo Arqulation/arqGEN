@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static uint64_t audioHash = 14695981039346656037ull;
 static FILE* psgOut;
@@ -523,6 +524,7 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 		return 1;
 	}
 	printf("board=%s region=%s\n", md.cart.board == MD_BOARD_REALTEC ? "REALTEC" : "", regionNames[md.region]);
+	FILE* timeLog = getenv("TIMELOG") ? fopen(getenv("TIMELOG"), "w") : NULL;  // each frame's microseconds
 	FILE* frameLog = getenv("FRAMELOG") ? fopen(getenv("FRAMELOG"), "w") : NULL;
 	if (getenv("AUDIOOUT")) {
 		char out[4096];
@@ -570,7 +572,13 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 			struct Lock const l = {mdLockSize, mdStateSave, mdStateLoad, mdRunFrame, mdLockPicture, pixels, md.cpu.ram, sizeof(md.cpu.ram)};
 			lockFrame(frame + 1, &l);
 		} else {
+			struct timespec from, to;
+			clock_gettime(CLOCK_MONOTONIC, &from);
 			mdRunFrame();
+			clock_gettime(CLOCK_MONOTONIC, &to);
+			if (timeLog) {
+				fprintf(timeLog, "%lld\n", (long long) (to.tv_sec - from.tv_sec) * 1000000 + (to.tv_nsec - from.tv_nsec) / 1000);
+			}
 		}
 		if (pcLog) {
 			fprintf(pcLog, "%llu %llu %016llx\n", (unsigned long long) (frame + 1), (unsigned long long) pcCount, (unsigned long long) pcHash);

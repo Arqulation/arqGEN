@@ -54,6 +54,7 @@ struct Jit68Block {
 	// it is current whenever that bank is switched in again).
 	bool banked;
 	u32 bank;
+	bool rv;  // from the cartridge: the 32X's RV then, which changes where the 68000 sees it
 	u32 entered;  // jit68Replays when the run loop last entered it (a link is made only to one entered since)
 };
 
@@ -159,10 +160,17 @@ static void jit68BankSwitched(void) {
 	jit68Unlink(1 << JIT68_TO_BANK, jit68Any, 0);
 }
 
+// The 32X's RV switched (a game sets it around each DMA from the cartridge, some many times a frame, from
+// code in RAM): the same for all the cartridge's code, which waits for its RV; the RAM's stays.
+static void jit68RvSwitched(void) {
+	jit68Stop = 1;
+	jit68Unlink(1 << JIT68_TO_ROM | 1 << JIT68_TO_BANK, jit68Any, 0);
+}
+
 // Whether a block is still the code where it was compiled from.
 static bool jit68Current(const struct Jit68Block* b) {
 	if (!b->ram) {
-		return b->generation == jit68Rom && (!b->banked || b->bank == m32x.io.romBank);
+		return b->generation == jit68Rom && b->rv == m32x.dreq.vram && (!b->banked || b->bank == m32x.io.romBank);
 	}
 	u32 sum = 0;
 	for (u32 piece = b->firstPiece; piece <= b->lastPiece; piece++) {
@@ -1157,6 +1165,7 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 	}
 	b->address = start;
 	b->generation = jit68Rom;
+	b->rv = m32x.dreq.vram;
 	b->code = NULL;
 	b->count = 0;
 	b->ram = false;
@@ -1174,6 +1183,7 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 		jit68Flush();  // (a round too big for the memory: not known to happen)
 		b->address = start;
 		b->generation = jit68Rom;
+		b->rv = m32x.dreq.vram;
 	}
 	struct Jit68Ctx x = { .e = { .p = jit68Next, .end = jit68End }, .pc = start, .start = start };
 	u16 first = jit68Word(&x);
@@ -1268,6 +1278,9 @@ static void jit68Replay(void) {
 }
 
 static void jit68BankSwitched(void) {
+}
+
+static void jit68RvSwitched(void) {
 }
 
 #endif

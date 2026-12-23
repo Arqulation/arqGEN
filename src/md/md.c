@@ -1236,6 +1236,7 @@ static inline void sync32x(u32 address) {
 }
 
 static void mdBankSwitched(void);
+static void mdRvSwitched(void);
 
 u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	catchUpFor(address);
@@ -1267,8 +1268,10 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 			mdBusRefreshEnd(address);
 		}
 		mdBusAccessWrite(upper, lower, address, data);
-		if (adapter != m32x.io.adapterEnable || rv != m32x.dreq.vram) {
+		if (adapter != m32x.io.adapterEnable) {
 			mdPagesLost();
+		} else if (rv != m32x.dreq.vram) {
+			mdRvSwitched();
 		} else if (bank != m32x.io.romBank) {
 			mdBankSwitched();
 		}
@@ -1396,6 +1399,7 @@ static void makePages(void) {
 // The table emptied, to be made again at the next read the long way.
 static void jit68Lost(void);
 static void jit68BankSwitched(void);
+static void jit68RvSwitched(void);
 
 // Exact: whether that was done with nothing made since (Exact makes no pages and compiles nothing, and a
 // change of mode comes here): a Mega CD's 68000 writes its program RAM all the time.
@@ -1417,6 +1421,14 @@ static void mdBankSwitched(void) {
 		makePages();
 	}
 	jit68BankSwitched();
+}
+
+// The 32X's RV switched: the pages made again, and only the links to the cartridge's code gone.
+static void mdRvSwitched(void) {
+	if (pagesMade) {
+		makePages();
+	}
+	jit68RvSwitched();
 }
 
 

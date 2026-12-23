@@ -44,6 +44,14 @@ extern uint16_t m32xSdram[0x20000];
 // Plain memory (A: the low 27 bits): SDRAM, and the cartridge's ROM up to its end or its save RAM.
 extern uint32_t m32xRomPlain;
 #define SH2_PLAIN(A) (((A) & 0x07FC0000) == 0x06000000 || ((A) >= 0x02000000 && (A) < 0x02000000 + m32xRomPlain))
+// The cartridge's part of it, for compiled code: from here, this long.
+#define SH2_JIT_ROM 0x02000000u
+#define SH2_JIT_ROM_SIZE m32xRomPlain
+// Writes of the frame buffer past the cache, most of what a game writes over the bus: the bus's time
+// after one that starts at t.
+int32_t m32xFramebufferWrite(uint32_t A, uint32_t V, unsigned size, int32_t t);
+#define SH2_DIRECT_WRITE(A) ((A) >> 25 == 0x24000000u >> 25)
+#define SH2_DIRECT_WRITE_AT(A, V, size, t) m32xFramebufferWrite((A), (V), (size), (t))
 // Each CPU's own boot ROM over the first 64 KiB (code up to 0x3fff).
 extern uintptr_t m32xBootMap[2];
 #define SH2_FETCH_MAP(c, A) (((A) & 0x1FFF0000) ? SH7095_FastMap[(A) >> SH7095_EXT_MAP_GRAN_BITS] : m32xBootMap[(c)->which] - ((A) & 0xE0000000))
