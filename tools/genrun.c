@@ -713,7 +713,7 @@ static int sg1000(const char* path, uint64_t count) {
 	}
 	sgTapePlay(true);
 	static const char* const boards[] = { "Linear", "Taiwan-A", "Taiwan-B" };
-	static const char* const colecoBoards[] = {"coleco", "megacart", "xin1"};
+	static const char* const colecoBoards[] = {"coleco", "megacart", "xin1", "activision", "flash"};
 	printf("board=%s region=%s\n", sg.model == SG_COLECO ? colecoBoards[coleco.board] : boards[sg.cart.board], sg.region == SG_PAL ? "PAL" : "NTSC");
 	FILE* frameLog = getenv("FRAMELOG") ? fopen(getenv("FRAMELOG"), "w") : NULL;
 	if (getenv("AUDIOOUT")) {

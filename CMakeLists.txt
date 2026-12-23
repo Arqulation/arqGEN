@@ -46,6 +46,8 @@ target_link_libraries(genrun arq_gen)
 # Save states checked as they load: crafted ones refused or put right (run under the sanitizers).
 add_executable(statefuzz tests/statefuzz.c)
 target_link_libraries(statefuzz arq_gen)
+add_executable(colecotest tests/colecotest.c)
+target_link_libraries(colecotest arq_gen)
 
 # Each chip alone on random input, to compare with ares's own (tools/ref). The 68000 and its test are
 # Arqulators', and the YM2413 and its tests are in Arqulators alone.

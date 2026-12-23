@@ -213,7 +213,7 @@ void sf7000StateSave(u8* state);
 void sf7000StateLoad(const u8* state);
 
 // coleco.c: the ColecoVision, with a Super Game Module in it.
-enum { COLECO_LINEAR, COLECO_MEGACART, COLECO_XIN1 };
+enum { COLECO_LINEAR, COLECO_MEGACART, COLECO_XIN1, COLECO_ACTIVISION, COLECO_FLASH };
 struct Coleco {
 	u8 board;
 	u8 stick;            // the controllers read their stick (1) or their keypad (0)
@@ -221,6 +221,9 @@ struct Coleco {
 	u8 ramOn, biosOff;   // the module's RAM at $2000-$7fff, and in the BIOS's place
 	u8 ayUsed;
 	u16 bank, banks;
+	u8 slots[4];         // the flash cartridge's 8 KiB banks,
+	u8 flashHigh;        // its writes' top address line,
+	u8 flashStep;        // and how far into a command they are
 	struct Ay8910 ay;
 	// Each port's spinner (colecoSpin): samples until its next notch, and how long the last one's pulse and
 	// interrupt still last.
@@ -251,6 +254,13 @@ bool colecoBiosSet(void);
 void colecoInsert(size_t size, const u8 sha256[32]);
 void colecoPower(void);
 void colecoLoaded(void);
+// A board that isn't told by the cartridge (colecoInsert), and the EEPROM on it (m24c.h).
+void colecoBoard(int board, int eeprom, size_t size);
+// What the cartridge keeps with the power off: its EEPROM, or the flash it's made of. NULL if it keeps nothing.
+u8* colecoSave(size_t* size);
+u32 colecoStateSize(void);
+u8* colecoStateSave(u8* to);
+void colecoStateLoad(const u8* from);
 u8 colecoRead(u16 address);
 void colecoWrite(u16 address, u8 data);
 u8 colecoIn(u16 address);

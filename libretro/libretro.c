@@ -3701,6 +3701,9 @@ void* retro_get_memory_data(unsigned id) {
 		if (systemKind == SYSTEM_MD || systemKind == SYSTEM_32X) {
 			return mdSaveMemory(&size);
 		}
+		if (systemKind == SYSTEM_SG) {
+			return colecoSave(&size);
+		}
 		if (systemKind == SYSTEM_SC) {
 			return sgDisk(&size);  // (the SF-7000's disk, as the computer has written it)
 		}
@@ -3728,6 +3731,8 @@ size_t retro_get_memory_size(unsigned id) {
 			mdBackupRam(&size);
 		} else if (systemKind == SYSTEM_MD || systemKind == SYSTEM_32X) {
 			mdSaveMemory(&size);
+		} else if (systemKind == SYSTEM_SG) {
+			colecoSave(&size);
 		} else if (systemKind == SYSTEM_SC) {
 			sgDisk(&size);
 		}

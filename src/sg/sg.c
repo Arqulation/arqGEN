@@ -493,7 +493,7 @@ static u32 drawnRows(u32 first, u32 last) {
 // (with an SF-7000, its own after them, the disk too)
 size_t sgStateSize(void) {
 	return sizeof(struct StateHeader) + sizeof(sg) + (sg.cart.ram ? sg.cart.ramSize : 0) + (size_t) drawnRows(sg.drawnFirst, sg.drawnLast) * SG_SCREEN_WIDTH * sizeof(u32) +
-	       sf7000StateSize() + (sg.model == SG_COLECO ? sizeof(coleco) : 0);
+	       sf7000StateSize() + (sg.model == SG_COLECO ? colecoStateSize() : 0);
 }
 
 void sgStateSave(u8* state) {
@@ -513,7 +513,7 @@ void sgStateSave(u8* state) {
 		sf7000StateSave(at);
 	}
 	if (sg.model == SG_COLECO) {
-		memcpy(at, &coleco, sizeof(coleco));
+		colecoStateSave(at);
 	}
 }
 
@@ -524,7 +524,7 @@ bool sgStateLoad(const u8* state, size_t size) {
 	}
 	memcpy(&h, state, sizeof(h));
 	if (memcmp(h.magic, "armGEN", 7) || h.size != size || h.ram != (sg.cart.ram ? sg.cart.ramSize : 0) || h.rows > SG_SCREEN_HEIGHT ||
-	    size != sizeof(h) + sizeof(sg) + h.ram + (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32) + sf7000StateSize() + (sg.model == SG_COLECO ? sizeof(coleco) : 0)) {
+	    size != sizeof(h) + sizeof(sg) + h.ram + (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32) + sf7000StateSize() + (sg.model == SG_COLECO ? colecoStateSize() : 0)) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
@@ -566,11 +566,7 @@ bool sgStateLoad(const u8* state, size_t size) {
 		sf7000StateLoad(at);
 	}
 	if (sg.model == SG_COLECO) {
-		u8 const board = coleco.board;
-		u16 const banks = coleco.banks;
-		memcpy(&coleco, at, sizeof(coleco));
-		coleco.board = board, coleco.banks = banks;
-		colecoLoaded();
+		colecoStateLoad(at);
 	}
 	return true;
 }

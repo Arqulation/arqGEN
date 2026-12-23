@@ -5,6 +5,7 @@
  * Ported from ares (ISC); see LICENSES/ISC-ares.txt. */
 #include "sg.h"
 
+#include "../m24c.h"
 #include "../memory.h"
 
 #include <math.h>
@@ -67,7 +68,42 @@ int colecoGameDevice(void) {
 
 // The cartridge: 32 KiB at $8000. A bigger one switches a bank in by a read of its last 64 bytes: the
 // MegaCart keeps its last 16 KiB at $8000 and has the bank at $c000; the pirate carts of many games in one
-// switch all 32 KiB.
+// switch all 32 KiB. A few boards are told by the game's CRC-32: one with its first 16 KiB at $8000, a bank
+// at $c000 switched by writes and perhaps a serial EEPROM, and one that is a flash chip in four banks of 8 KiB.
+
+static struct M24c eeprom;
+
+static const struct {
+	u32 crc;
+	u8 board, eeprom;
+} boardGames[] = {
+	{ 0xbb0f6678, COLECO_ACTIVISION, M24C_NONE },
+	{ 0xdddd1396, COLECO_ACTIVISION, M24C_M24C02 },
+	{ 0x62dacf07, COLECO_ACTIVISION, M24C_M24C256 },
+	{ 0x30d337e4, COLECO_FLASH, M24C_NONE },
+	{ 0xefe6a1a5, COLECO_FLASH, M24C_NONE },
+};
+
+static u32 crc32Of(const u8* data, size_t size) {
+	u32 crc = ~0u;
+	for (size_t n = 0; n < size; ++n) {
+		crc ^= data[n];
+		for (int bit = 0; bit < 8; ++bit) {
+			crc = crc >> 1 ^ (crc & 1 ? 0xedb88320 : 0);
+		}
+	}
+	return ~crc;
+}
+
+void colecoBoard(int board, int type, size_t size) {
+	coleco.board = (u8) board;
+	coleco.banks = (u16) (board == COLECO_XIN1 ? size / 0x8000 : board == COLECO_FLASH ? size / 0x2000 : (size + 0x3fff) / 0x4000);
+	memset(&eeprom, 0, sizeof(eeprom));
+	if (type != M24C_NONE) {
+		m24cLoad(&eeprom, type);
+	}
+}
+
 void colecoInsert(size_t size, const u8 sha256[32]) {
 	static const u8 many[2][32] = {
 		{0x8c, 0x05, 0x10, 0x91, 0x6f, 0x99, 0x0a, 0x69, 0xb4, 0x69, 0x9d, 0x70, 0xd4, 0x7e, 0x09, 0xa1,
@@ -75,10 +111,18 @@ void colecoInsert(size_t size, const u8 sha256[32]) {
 		{0x74, 0x13, 0x8e, 0x16, 0x4b, 0x0e, 0x60, 0x42, 0x6a, 0x9d, 0xcc, 0x71, 0xeb, 0x37, 0xe1, 0x1b,
 		 0xe6, 0x0f, 0x7d, 0x87, 0x94, 0xf5, 0xaa, 0xa6, 0xe6, 0x37, 0x1b, 0x24, 0x75, 0xda, 0xce, 0x1a},
 	};
-	coleco.board = size > 0x8000 ? COLECO_MEGACART : COLECO_LINEAR;
+	int board = size > 0x8000 ? COLECO_MEGACART : COLECO_LINEAR, type = M24C_NONE;
 	for (unsigned n = 0; n < 2; ++n) {
 		if (!memcmp(sha256, many[n], 32)) {
-			coleco.board = COLECO_XIN1;
+			board = COLECO_XIN1;
+		}
+	}
+	if (size == 0x10000 || size == 0x20000) {
+		u32 const crc = crc32Of(sg.cart.rom, size);
+		for (size_t n = 0; n < sizeof(boardGames) / sizeof(boardGames[0]); ++n) {
+			if (crc == boardGames[n].crc) {
+				board = boardGames[n].board, type = boardGames[n].eeprom;
+			}
 		}
 	}
 	gameDevice = COLECO_HAND;
@@ -87,7 +131,7 @@ void colecoInsert(size_t size, const u8 sha256[32]) {
 			gameDevice = deviceGames[n].device;
 		}
 	}
-	coleco.banks = (u16) (coleco.board == COLECO_XIN1 ? size / 0x8000 : (size + 0x3fff) / 0x4000);
+	colecoBoard(board, type, size);
 }
 
 void colecoPower(void) {
@@ -99,11 +143,64 @@ void colecoPower(void) {
 	coleco.bank = (u16) (board == COLECO_XIN1 && banks ? banks - 1 : 0);
 	memset(sg.ram, 0, sizeof(sg.ram));
 	colecoAyPower(&coleco.ay);
+	if (eeprom.type != M24C_NONE) {
+		m24cPower(&eeprom);
+	}
+}
+
+u8* colecoSave(size_t* size) {
+	*size = 0;
+	if (sg.model != SG_COLECO) {
+		return NULL;
+	}
+	if (coleco.board == COLECO_FLASH) {
+		*size = sg.cart.romSize;
+		return sg.cart.rom;
+	}
+	if (eeprom.type != M24C_NONE) {
+		*size = m24cSize(&eeprom);
+		return eeprom.memory;
+	}
+	return NULL;
+}
+
+// The state: the console's part, and the cartridge's EEPROM or flash.
+u32 colecoStateSize(void) {
+	return (u32) (sizeof(coleco) + (eeprom.type != M24C_NONE ? sizeof(eeprom) : 0) + (coleco.board == COLECO_FLASH ? sg.cart.romSize : 0));
+}
+
+u8* colecoStateSave(u8* to) {
+	memcpy(to, &coleco, sizeof(coleco)), to += sizeof(coleco);
+	if (eeprom.type != M24C_NONE) {
+		memcpy(to, &eeprom, sizeof(eeprom)), to += sizeof(eeprom);
+	}
+	if (coleco.board == COLECO_FLASH) {
+		memcpy(to, sg.cart.rom, sg.cart.romSize), to += sg.cart.romSize;
+	}
+	return to;
+}
+
+void colecoStateLoad(const u8* from) {
+	u8 const board = coleco.board, type = eeprom.type;
+	u16 const banks = coleco.banks;
+	memcpy(&coleco, from, sizeof(coleco)), from += sizeof(coleco);
+	coleco.board = board, coleco.banks = banks;
+	if (type != M24C_NONE) {
+		memcpy(&eeprom, from, sizeof(eeprom)), from += sizeof(eeprom);
+		eeprom.type = type;
+	}
+	if (board == COLECO_FLASH) {
+		memcpy(sg.cart.rom, from, sg.cart.romSize);
+	}
+	colecoLoaded();
 }
 
 // (after a state: what it says brought into range)
 void colecoLoaded(void) {
 	coleco.bank = (u16) (coleco.banks ? coleco.bank % coleco.banks : 0);
+	for (unsigned n = 0; n < 4; ++n) {
+		coleco.slots[n] = (u8) (coleco.banks ? coleco.slots[n] % coleco.banks : 0);
+	}
 	colecoAyLoaded(&coleco.ay);
 }
 
@@ -123,8 +220,76 @@ static u8 cartRead(u16 address) {
 			coleco.bank = (u16) ((address - 0x7fc0) % coleco.banks);
 		}
 		return romRead(coleco.bank * 0x8000u + address);
+	case COLECO_ACTIVISION:
+		if (address == 0x7f80 && eeprom.type != M24C_NONE) {
+			return m24cRead(&eeprom);
+		}
+		if (address >= 0x7f80) {
+			return 0xff;
+		}
+		return romRead(address >= 0x4000 ? coleco.bank * 0x4000u + (address - 0x4000u) : address);
+	case COLECO_FLASH:
+		return romRead(coleco.slots[address >> 13] * 0x2000u + (address & 0x1fff));
 	}
 	return romRead(address);
+}
+
+// The flash chip (SST's 39SF010): $aa at $5555 and $55 at $2aaa, then at $5555 $a0 to write a byte (which only
+// clears bits), or $80 and the two again to erase 4 KiB ($30) or everything ($10 at $5555).
+static void flashWrite(u32 address, u8 data) {
+	u32 const command = address & 0x7fff;
+	address &= sg.cart.romMask;
+	switch (coleco.flashStep) {
+	case 0: case 3:
+		coleco.flashStep = (u8) (command == 0x5555 && data == 0xaa ? coleco.flashStep + 1 : 0);
+		return;
+	case 1: case 4:
+		coleco.flashStep = (u8) (command == 0x2aaa && data == 0x55 ? coleco.flashStep + 1 : 0);
+		return;
+	case 2:
+		coleco.flashStep = (u8) (command != 0x5555 ? 0 : data == 0xa0 ? 6 : data == 0x80 ? 3 : 0);
+		return;
+	case 5:
+		if (data == 0x30) {
+			memset(sg.cart.rom + (address & ~0xfffu), 0xff, 0x1000);
+		} else if (data == 0x10 && command == 0x5555) {
+			memset(sg.cart.rom, 0xff, sg.cart.romSize);
+		}
+		break;
+	case 6:
+		sg.cart.rom[address] &= data;
+		break;
+	}
+	coleco.flashStep = 0;
+}
+
+static void cartWrite(u16 address, u8 data) {
+	if (coleco.board == COLECO_ACTIVISION) {
+		bool const line = address >> 4 & 1;
+		switch (address) {
+		case 0x7f90: case 0x7fa0: case 0x7fb0:
+			coleco.bank = (u16) ((address >> 4 & 3) % coleco.banks);
+			return;
+		case 0x7fc0: case 0x7fd0: case 0x7fe0: case 0x7ff0:
+			if (eeprom.type != M24C_NONE) {
+				// (the line not written stays as it was)
+				m24cSet(&eeprom.clock, address < 0x7fe0 ? line : eeprom.clock.value);
+				m24cSet(&eeprom.data, address < 0x7fe0 ? eeprom.data.value : line);
+				m24cWrite(&eeprom);
+			}
+			return;
+		}
+	} else if (coleco.board == COLECO_FLASH) {
+		if (address == 0x7fff) {
+			coleco.flashHigh = data & 1;
+		} else if (address >= 0x7ffc) {
+			if (data < coleco.banks) {
+				coleco.slots[address - 0x7ffb] = data;
+			}
+		} else {
+			flashWrite((u32) coleco.flashHigh << 16 | (coleco.slots[address >> 13] * 0x2000u + (address & 0x1fff)), data);
+		}
+	}
 }
 
 u8 colecoRead(u16 address) {
@@ -142,6 +307,7 @@ u8 colecoRead(u16 address) {
 
 void colecoWrite(u16 address, u8 data) {
 	if (address >= 0x8000) {
+		cartWrite(address & 0x7fff, data);
 		return;
 	}
 	if (address <= 0x1fff) {
