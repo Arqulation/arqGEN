@@ -129,6 +129,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The Pico's keyboard, typed on the frontend's keyboard: plugged in for the games made for it, or "
 		"always, or never. Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_gen_c2_refresh", "System C2 Refresh Rate (applies on restart)", NULL,
+		"The arcade board's frames a second: about 61, as its games set up the picture chip, or 60 for a "
+		"60 Hz screen to show without skips. At 60 Hz the games run 1.7% slower, with their sound at its own pitch.",
+		NULL, "system", { { "61 Hz", NULL }, { "60 Hz", NULL }, { NULL, NULL } }, "61 Hz" },
 	{ "arq_gen_tape", "SC-3000 Tape Deck", NULL,
 		"The SC-3000's cassette deck: its tape is a .wav or .bit beside the cartridge with the cartridge's "
 		"name, or the subsystem's. Record keeps what the computer sends to the tape, and as it stops it is "
@@ -3121,6 +3125,7 @@ static bool loadC2(const struct C2Set* set) {
 	mdPsgRepeat = psgRepeat;
 	md.opn2Sample = fmC2;
 	mdC2Sample = speechC2;
+	c2Hz60 = optionIs(environment, "arq_gen_c2_refresh", "60 Hz");
 	char problem[256] = "Can't load the game.";
 	if (!c2Load(gamePath, set, problem, sizeof(problem))) {
 		loadError("%s", problem);
@@ -3560,7 +3565,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	bool megaDrive = systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
 	if (megaDrive) {
 		// (A System C2's games use the VDP's own dot clock, a line of 420 dots of 8 clocks each.)
-		framesPerSecond = mdC2 ? md.frequency / (3360.0 * 262.0) : md.region == MD_PAL ? 53203424.0 / (3420.0 * 313.0) : 53693175.0 / (3420.0 * 262.0);
+		framesPerSecond = mdC2 ? md.frequency / ((c2Hz60 ? 3420.0 : 3360.0) * 262.0) : md.region == MD_PAL ? 53203424.0 / (3420.0 * 313.0) : 53693175.0 / (3420.0 * 262.0);
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		framesPerSecond = sg.region == SG_PAL ? 3546895.0 / (228.0 * 313.0) : 3579545.0 / (228.0 * 262.0);
 	} else {

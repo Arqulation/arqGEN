@@ -537,6 +537,7 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32, bool a
 		}
 		printf("set=%s ", set->name);
 		mdC2Sample = c2SpeechSample;
+		c2Hz60 = getenv("HZ60");  // (a console's line length, as MAME has it)
 		ym2612Chip = YM2612_YM3438;
 		if (getenv("AUDIOOUT")) {
 			char out[4096];

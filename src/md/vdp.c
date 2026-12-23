@@ -2394,7 +2394,7 @@ static bool line(void) {
 	case 0:
 		plain = 0;
 		v.latch.displayWidth = v.io.displayWidth;
-		v.latch.clockSelect = v.io.clockSelect;
+		v.latch.clockSelect = v.io.clockSelect || (mdC2 && c2Hz60);
 		v.state.edclkPos = 0;
 		wide = v.latch.displayWidth;
 
@@ -2731,7 +2731,7 @@ static void lineRun(void) {
 				lineTakeOver();
 			}
 			v.latch.displayWidth = v.io.displayWidth;
-			v.latch.clockSelect = v.io.clockSelect;
+			v.latch.clockSelect = v.io.clockSelect || (mdC2 && c2Hz60);
 			v.state.edclkPos = 0;
 			wide = v.latch.displayWidth;
 			v.dac.pixels = linePixels();

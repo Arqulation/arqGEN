@@ -52,6 +52,7 @@ struct C2Inputs {
 extern struct C2 c2;
 extern struct C2Inputs c2Inputs;
 extern bool mdC2;                             // the game is one of the board's
+extern bool c2Hz60;                           // its lines made as long as a console's: 59.92 frames a second, not 60.99
 extern const struct C2Set* c2Set;             // and which
 extern void (*mdC2Sample)(double sample);     // the speech chip's, at 40 kHz
 extern u16 c2Pens[128];                       // c2PensNow's

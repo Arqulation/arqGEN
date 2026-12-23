@@ -16,7 +16,7 @@
 
 struct C2 c2;
 struct C2Inputs c2Inputs;
-bool mdC2;
+bool mdC2, c2Hz60;
 const struct C2Set* c2Set;
 void (*mdC2Sample)(double sample);
 u16 c2Pens[128];
