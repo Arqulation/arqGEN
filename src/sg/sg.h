@@ -222,12 +222,25 @@ struct Coleco {
 	u8 ayUsed;
 	u16 bank, banks;
 	struct Ay8910 ay;
+	// Each port's spinner (colecoSpin): samples until its next notch, and how long the last one's pulse and
+	// interrupt still last.
+	u16 spinWait[2];
+	u8 spinPulse[2], spinIrq[2], spinBack[2];
 	u8 ram[32768];
 };
 extern struct Coleco coleco;
 // The keys each controller's keypad holds down, set by the frontend: bit n for 0 to 9, 10 for * and 11 for #.
-// (sg.pads has its stick, SG_1 its left button and SG_2 its right.)
+// (sg.pads has its stick, SG_1 its left button and SG_2 its right.) Bits 12 and 13 are a Super Action
+// Controller's purple and blue buttons.
 extern u16 colecoKeys[2];
+// What each port has, set by the frontend: a wheel is the driving module, its pedal SG_1. The roller sits
+// between both ports and two hand controllers. colecoSpin is how fast each port's spinner turns, in notches a
+// second, right and down positive: a Super Action Controller's, the wheel, or the roller's x and y.
+enum { COLECO_HAND, COLECO_SUPER_ACTION, COLECO_WHEEL, COLECO_ROLLER };
+extern u8 colecoDevice[2];
+extern i16 colecoSpin[2];
+int colecoGameDevice(void);  // the one the game in the console was made for
+void colecoTick(void);       // once for each of the SN76489's samples
 // The console holds the Z80 a clock longer at each opcode fetch, and while the SN76489 takes a byte (its READY
 // line). ares does neither: off, for comparing with it.
 extern bool colecoWaits;

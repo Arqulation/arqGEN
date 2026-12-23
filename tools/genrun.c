@@ -741,6 +741,23 @@ static int sg1000(const char* path, uint64_t count) {
 		// The ColecoVision's keypad: 1, which starts most games, thirteen seconds after power on, and later the
 		// other digits in turn. (NOWAIT=1: without the console's wait states, as ares has it; BIOS: its ROM.)
 		colecoKeys[0] = (u16) (pressing && frame >= 780 && phase >= 60 && phase < 70 ? 1u << 1 : pressing && frame >= 1200 && phase >= 90 && phase < 96 ? 1u << frame / 240 % 10 : 0);
+		// Its other controllers (PAD: wheel, roller, super, or the one the game was made for): turned right (and
+		// down) for a second and then back; with the wheel the pedal down, and the keypad on the second port.
+		if (sg.model == SG_COLECO) {
+			const char* const pad = getenv("PAD");
+			int const device = !pad ? colecoGameDevice() : !strcmp(pad, "wheel") ? COLECO_WHEEL : !strcmp(pad, "roller") ? COLECO_ROLLER : !strcmp(pad, "super") ? COLECO_SUPER_ACTION : COLECO_HAND;
+			colecoDevice[0] = (u8) device;
+			colecoDevice[1] = (u8) (device == COLECO_WHEEL ? COLECO_HAND : device);
+			colecoSpin[0] = colecoSpin[1] = (i16) (!pressing || frame < 900 || phase < 90 ? 0 : phase < 150 ? 150 : phase < 210 ? -150 : 0);
+			int x, y;  // (SPIN=x,y: turned at this speed all the time from frame 900)
+			if (getenv("SPIN") && sscanf(getenv("SPIN"), "%d,%d", &x, &y) == 2) {
+				colecoSpin[0] = (i16) (frame < 900 ? 0 : x), colecoSpin[1] = (i16) (frame < 900 ? 0 : y);
+			}
+			if (device == COLECO_WHEEL) {
+				colecoKeys[1] = colecoKeys[0], colecoKeys[0] = 0;
+				sg.pads[0] = pressing && frame >= 900 ? SG_1 : 0;
+			}
+		}
 		// The SC-3000's keyboard: a few keys typed in turn, and one with Shift.
 		memset(sg.keys, 0, sizeof(sg.keys));
 		for (unsigned row = 0; pressing && row < 7; ++row) {

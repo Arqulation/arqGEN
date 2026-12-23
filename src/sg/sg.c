@@ -29,6 +29,7 @@ static void psgRun(void) {
 		output /= 4.0;
 		if (sg.model == SG_COLECO) {
 			output += colecoAySample();
+			colecoTick();
 		}
 		if (sg.psgSample) {
 			sg.psgSample(output);

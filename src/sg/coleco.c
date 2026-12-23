@@ -18,6 +18,9 @@
 struct Coleco coleco;
 u16 colecoKeys[2];
 bool colecoWaits = true;
+u8 colecoDevice[2];
+i16 colecoSpin[2];
+static int gameDevice;
 
 #define AY8910_NAME(x) colecoAy##x
 #include "../../arqulators/snd/ay8910/ay8910.inc"
@@ -36,6 +39,32 @@ bool colecoBiosSet(void) {
 	return biosSet;
 }
 
+// The games made for another controller than the console's own, by their SHA-256.
+static const struct {
+	u8 device, sha256[32];
+} deviceGames[] = {
+	{ COLECO_WHEEL, { 0xb5, 0x5d, 0xf6, 0x10, 0xc5, 0x50, 0xa7, 0x5b, 0x5e, 0x69, 0xa2, 0x00, 0xf9, 0xc8, 0x5a, 0xc3,
+		  0x8f, 0x4b, 0x81, 0x5f, 0x26, 0x45, 0x21, 0xe8, 0x66, 0x3a, 0x33, 0x15, 0xea, 0x40, 0xc0, 0xf0 } },
+	{ COLECO_WHEEL, { 0xcd, 0xda, 0x06, 0x4d, 0xf0, 0x54, 0xe3, 0x5d, 0x1f, 0x22, 0xc1, 0xfa, 0xfc, 0xe5, 0x5f, 0x36,
+		  0xa8, 0x09, 0xb4, 0xe0, 0x78, 0x49, 0x6e, 0xdc, 0x57, 0xe8, 0x3b, 0x72, 0x39, 0xea, 0x71, 0x61 } },
+	{ COLECO_ROLLER, { 0xd2, 0x3e, 0xef, 0xbd, 0x7f, 0x2a, 0x12, 0xb8, 0xdb, 0x6e, 0xe1, 0x5f, 0x42, 0xa6, 0x56, 0x58,
+		  0xbd, 0x7c, 0x42, 0x1d, 0xc4, 0xe3, 0x54, 0x23, 0x84, 0xf5, 0x25, 0x05, 0x3f, 0x3b, 0x88, 0x4f } },
+	{ COLECO_SUPER_ACTION, { 0xc4, 0x3a, 0xde, 0x70, 0xcd, 0x32, 0x8d, 0x46, 0x3a, 0xd5, 0x2a, 0xab, 0x20, 0x44, 0x3f, 0x56,
+		  0xfc, 0x34, 0x2e, 0x0f, 0x61, 0x21, 0xe3, 0xba, 0x2b, 0x10, 0xa1, 0x0e, 0xbe, 0x3d, 0x33, 0x00 } },
+	{ COLECO_SUPER_ACTION, { 0xf3, 0x17, 0x8b, 0x01, 0xbd, 0xb0, 0x30, 0x20, 0x42, 0x29, 0xd7, 0x44, 0x27, 0x75, 0x07, 0x41,
+		  0xa4, 0x5d, 0x00, 0x47, 0x99, 0xf6, 0x09, 0x51, 0xd7, 0x52, 0x62, 0x62, 0xef, 0xf9, 0x1a, 0xa6 } },
+	{ COLECO_SUPER_ACTION, { 0x38, 0x91, 0x3b, 0x10, 0xbd, 0x8f, 0x3b, 0x38, 0xbf, 0x35, 0xde, 0xcf, 0x1e, 0xc7, 0x11, 0x3a,
+		  0x5f, 0xad, 0x1b, 0x0a, 0x3e, 0x84, 0x58, 0xbe, 0xcb, 0x4a, 0x51, 0xa3, 0xcc, 0xa6, 0x8e, 0x53 } },
+	{ COLECO_SUPER_ACTION, { 0x77, 0x6b, 0x85, 0x72, 0x2e, 0x35, 0x79, 0x0a, 0x67, 0x1f, 0x98, 0xb9, 0x7f, 0xea, 0xf6, 0xa7,
+		  0xb9, 0xca, 0x76, 0x9f, 0x02, 0x1b, 0xc7, 0x34, 0x42, 0x17, 0xad, 0x9c, 0xa2, 0x65, 0x30, 0x07 } },
+	{ COLECO_SUPER_ACTION, { 0x74, 0x39, 0xfb, 0xf1, 0x22, 0x90, 0x08, 0x29, 0x18, 0xfe, 0x41, 0xce, 0x28, 0xa6, 0xd5, 0xe9,
+		  0x1b, 0x61, 0xc7, 0x73, 0x1d, 0x0c, 0x88, 0x4c, 0x9b, 0x05, 0xbd, 0x74, 0xcb, 0xe6, 0xb9, 0x65 } },
+};
+
+int colecoGameDevice(void) {
+	return gameDevice;
+}
+
 // The cartridge: 32 KiB at $8000. A bigger one switches a bank in by a read of its last 64 bytes: the
 // MegaCart keeps its last 16 KiB at $8000 and has the bank at $c000; the pirate carts of many games in one
 // switch all 32 KiB.
@@ -50,6 +79,12 @@ void colecoInsert(size_t size, const u8 sha256[32]) {
 	for (unsigned n = 0; n < 2; ++n) {
 		if (!memcmp(sha256, many[n], 32)) {
 			coleco.board = COLECO_XIN1;
+		}
+	}
+	gameDevice = COLECO_HAND;
+	for (size_t n = 0; n < sizeof(deviceGames) / sizeof(deviceGames[0]); ++n) {
+		if (!memcmp(sha256, deviceGames[n].sha256, 32)) {
+			gameDevice = deviceGames[n].device;
 		}
 	}
 	coleco.banks = (u16) (coleco.board == COLECO_XIN1 ? size / 0x8000 : (size + 0x3fff) / 0x4000);
@@ -120,25 +155,69 @@ void colecoWrite(u16 address, u8 data) {
 	}
 }
 
-// A hand controller: its stick and left button, or its keypad and right button, as the last write to
-// $80-$9f or $c0-$df chose. The keypad's twelve keys share four lines, so one of them reads at a time.
+// A controller: its stick and left button, or its keypad and right button, as the last write to $80-$9f or
+// $c0-$df chose. The keypad's twelve keys, and a Super Action Controller's two more buttons, each pull some of
+// four lines low, so several at once read as another. With the stick: the spinner's pulse on the fifth line,
+// and on the sixth too turning one way.
 static u8 controllerRead(unsigned n) {
-	static const u8 lines[12] = {0xa, 0xd, 0x7, 0xc, 0x2, 0x3, 0xe, 0x5, 0x1, 0xb, 0x9, 0x6};  // 0 to 9, *, #
-	static const u8 order[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11};
+	static const u8 lines[14] = {0xa, 0xd, 0x7, 0xc, 0x2, 0x3, 0xe, 0x5, 0x1, 0xb, 0x9, 0x6, 0x8, 0x4};  // 0 to 9, *, #, purple, blue
 	u8 const held = sg.pads[n];
-	if (coleco.stick) {
-		u8 const up = held & SG_UP && !(held & SG_DOWN), down = held & SG_DOWN && !(held & SG_UP);
-		u8 const left = held & SG_LEFT && !(held & SG_RIGHT), right = held & SG_RIGHT && !(held & SG_LEFT);
-		return (u8) (0x7f & ~(up | right << 1 | down << 2 | left << 3 | (held & SG_1 ? 0x40 : 0)));
-	}
+	bool const wheel = colecoDevice[n] == COLECO_WHEEL;
 	u8 data = 0x7f;
-	for (unsigned k = 0; k < 12; ++k) {
-		if (colecoKeys[n] >> order[k] & 1) {
-			data = (u8) (0x70 | lines[order[k]]);
-			break;
+	if (coleco.stick) {
+		if (held & SG_1) {
+			data &= (u8) ~0x40;
+		}
+		if (!wheel) {
+			u8 const up = held & SG_UP && !(held & SG_DOWN), down = held & SG_DOWN && !(held & SG_UP);
+			u8 const left = held & SG_LEFT && !(held & SG_RIGHT), right = held & SG_RIGHT && !(held & SG_LEFT);
+			data &= (u8) ~(up | right << 1 | down << 2 | left << 3);
+		}
+		if (coleco.spinPulse[n]) {
+			data &= (u8) ~(coleco.spinBack[n] ? 0x30 : 0x10);
+		}
+		return data;
+	}
+	if (wheel) {
+		return data;
+	}
+	for (unsigned k = 0; k < 14; ++k) {
+		if (colecoKeys[n] >> k & 1) {
+			data &= (u8) (0x70 | lines[k]);
 		}
 	}
 	return (u8) (data & ~(held & SG_2 ? 0x40 : 0));
+}
+
+// A spinner's notch pulls its line low for about half a millisecond and the Z80's INT for about eleven
+// microseconds (as MAME has them: not measured), too short to be taken once an interrupt handler is done.
+enum { SPIN_PULSE = 112, SPIN_IRQ = 3, SAMPLES = 223722 };
+
+void colecoTick(void) {
+	for (unsigned n = 0; n < 2; ++n) {
+		int const speed = colecoDevice[n] == COLECO_HAND ? 0 : colecoSpin[n];
+		coleco.spinPulse[n] -= coleco.spinPulse[n] != 0;
+		coleco.spinIrq[n] -= coleco.spinIrq[n] != 0;
+		if (coleco.spinWait[n]) {
+			--coleco.spinWait[n];
+		}
+		if (!speed) {
+			continue;
+		}
+		// (a pulse ends before the next begins)
+		int const rate = speed < 0 ? -speed : speed, wait = SAMPLES / rate < 2 * SPIN_PULSE ? 2 * SPIN_PULSE : SAMPLES / rate > 65535 ? 65535 : SAMPLES / rate;
+		if (coleco.spinWait[n] > wait) {
+			coleco.spinWait[n] = (u16) wait;
+		}
+		if (!coleco.spinWait[n]) {
+			coleco.spinWait[n] = (u16) wait;
+			coleco.spinPulse[n] = SPIN_PULSE;
+			coleco.spinIrq[n] = SPIN_IRQ;
+			// (the sixth line goes low too turning right, or rolling the roller up)
+			coleco.spinBack[n] = n == 1 && colecoDevice[n] == COLECO_ROLLER ? speed < 0 : speed > 0;
+		}
+	}
+	sg.irqLine = coleco.spinIrq[0] || coleco.spinIrq[1];
 }
 
 u8 colecoIn(u16 address) {

@@ -1274,10 +1274,14 @@ enum {
 	DEVICE_4WAY_PLAY = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 6),
 	DEVICE_MASTER_TAP = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 7),
 	DEVICE_ACTIVATOR = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 8),
+	DEVICE_COLECO_HAND = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 9),
+	DEVICE_SUPER_ACTION = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 10),
 	DEVICE_MOUSE = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_MOUSE, 0),
 	DEVICE_PADDLE = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 0),
 	DEVICE_SPORTS_PAD = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1),
 	DEVICE_XE1AP = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 2),
+	DEVICE_WHEEL = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 3),
+	DEVICE_ROLLER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 4),
 	DEVICE_PHASER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 0),
 	DEVICE_MENACER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 1),
 	DEVICE_JUSTIFIER = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 2),
@@ -1320,8 +1324,14 @@ static int deviceFor(unsigned port) {
 	       : port == 0 && gameGraphicBoard ? MS_DEVICE_GRAPHIC_BOARD : MS_DEVICE_GAMEPAD;
 }
 
-// The devices chosen, into the game running (the SG-1000 has pads only).
+// The devices chosen, into the game running (the SG-1000 has pads only, the ColecoVision plugColeco's).
+static void plugColeco(void);
+
 static void plugDevices(void) {
+	if (systemKind == SYSTEM_SG && sg.model == SG_COLECO) {
+		plugColeco();
+		return;
+	}
 	if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC || systemKind == SYSTEM_GG || !systemKind) {
 		return;
 	}
@@ -1494,7 +1504,62 @@ static void readColecoKeypads(void) {
 				down |= (u16) (1u << n);
 			}
 		}
+		// (a Super Action Controller's purple and blue)
+		if (colecoDevice[port] == COLECO_SUPER_ACTION) {
+			down |= (u16) ((held(port, RETRO_DEVICE_ID_JOYPAD_L2) ? 1u << 12 : 0) | (held(port, RETRO_DEVICE_ID_JOYPAD_R2) ? 1u << 13 : 0));
+		}
 		colecoKeys[port] = down;
+	}
+}
+
+// What each port of the ColecoVision has: what was chosen for it, or what the game was made for. The roller is
+// on both ports when either has it.
+static void plugColeco(void) {
+	int const game = colecoGameDevice();
+	for (unsigned port = 0; port < 2; ++port) {
+		switch (portDevice[port]) {
+		case DEVICE_COLECO_HAND: colecoDevice[port] = COLECO_HAND; break;
+		case DEVICE_SUPER_ACTION: colecoDevice[port] = COLECO_SUPER_ACTION; break;
+		case DEVICE_WHEEL: colecoDevice[port] = COLECO_WHEEL; break;
+		case DEVICE_ROLLER: colecoDevice[port] = COLECO_ROLLER; break;
+		default: colecoDevice[port] = (u8) (game == COLECO_WHEEL && port == 1 ? COLECO_HAND : game); break;
+		}
+	}
+	if (colecoDevice[0] == COLECO_ROLLER || colecoDevice[1] == COLECO_ROLLER) {
+		colecoDevice[0] = colecoDevice[1] = COLECO_ROLLER;
+	}
+}
+
+// The spinners: the left stick turns them, or the mouse, and the D-pad where the controller has no stick of its
+// own. With a wheel in player 1's port, its pedal is B or R2, and player 1's keypad, right button and Up and Down
+// are the second port's controller's too, which such games start and change gear with.
+static void readColecoSpinners(void) {
+	enum { SPIN_MOST = 200 };  // notches a second
+	double turn[2] = {0, 0};
+	for (unsigned port = 0; port < 2; ++port) {
+		u8 const device = colecoDevice[port];
+		if (device == COLECO_HAND || (device == COLECO_ROLLER && port)) {
+			continue;
+		}
+		bool const pad = device != COLECO_SUPER_ACTION;
+		i32 const sticks[2] = {stick(port, RETRO_DEVICE_ID_ANALOG_X), stick(port, RETRO_DEVICE_ID_ANALOG_Y)};
+		double x = abs(sticks[0]) > 4096 ? sticks[0] / 32768.0 * SPIN_MOST : 0, y = abs(sticks[1]) > 4096 ? sticks[1] / 32768.0 * SPIN_MOST : 0;
+		if (pad) {
+			x += (held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) - held(port, RETRO_DEVICE_ID_JOYPAD_LEFT)) * SPIN_MOST / 2;
+			y += (held(port, RETRO_DEVICE_ID_JOYPAD_DOWN) - held(port, RETRO_DEVICE_ID_JOYPAD_UP)) * SPIN_MOST / 2;
+		}
+		x += inputState(port, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X) * 30;
+		y += inputState(port, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y) * 30;
+		turn[port] = x;
+		if (device == COLECO_ROLLER) {
+			turn[1] = y;
+		}
+	}
+	colecoSpin[0] = (i16) clampAxis(turn[0] * paddleSpeed, 1000), colecoSpin[1] = (i16) clampAxis(turn[1] * paddleSpeed, 1000);
+	if (colecoDevice[0] == COLECO_WHEEL) {
+		sg.pads[1] |= sg.pads[0] & (SG_UP | SG_DOWN | SG_2);
+		colecoKeys[1] |= colecoKeys[0];
+		sg.pads[0] = held(0, RETRO_DEVICE_ID_JOYPAD_B) || held(0, RETRO_DEVICE_ID_JOYPAD_R2) ? SG_1 : 0;
 	}
 }
 
@@ -1793,6 +1858,7 @@ static void readPads(void) {
 	}
 	if (systemKind == SYSTEM_SG && sg.model == SG_COLECO) {
 		readColecoKeypads();
+		readColecoSpinners();
 	}
 	if (systemKind == SYSTEM_MS) {
 		bool pause = plugged[0] == MS_DEVICE_GAMEPAD || plugged[0] == MS_DEVICE_PADDLE || plugged[0] == MS_DEVICE_SPORTS_PAD
@@ -1882,6 +1948,10 @@ static const struct retro_input_descriptor colecoDescriptors[] = {
 	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Keypad 0" },            \
 	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "Keypad *" },             \
 	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "Keypad #" },             \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "Purple (Super Action)" }, \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "Blue (Super Action), Pedal (Wheel)" }, \
+	{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, "Spinner, Wheel or Roller X" }, \
+	{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y, "Roller Y" }, \
 	{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Keypad 1-9" }, \
 	{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Keypad 1-9" }
 	PAD(0), PAD(1),
@@ -1936,6 +2006,13 @@ static void giveControllerInfo(void) {
 		{ "Graphic Board", DEVICE_GRAPHIC_BOARD },
 		{ "None", RETRO_DEVICE_NONE },
 	};
+	static const struct retro_controller_description colecoDevices[] = {
+		{ "Auto", RETRO_DEVICE_JOYPAD },
+		{ "Hand Controller", DEVICE_COLECO_HAND },
+		{ "Super Action Controller", DEVICE_SUPER_ACTION },
+		{ "Steering Wheel", DEVICE_WHEEL },
+		{ "Roller Controller", DEVICE_ROLLER },
+	};
 	static const struct retro_controller_description padOnly[] = {
 		{ "Control Pad", RETRO_DEVICE_JOYPAD },
 	};
@@ -1948,7 +2025,8 @@ static void giveControllerInfo(void) {
 		ports[0] = ports[1] = (struct retro_controller_info) {mdDevices, 11};
 		ports[8] = (struct retro_controller_info) {NULL, 0};
 	} else {
-		ports[0] = ports[1] = systemKind == SYSTEM_MS ? (struct retro_controller_info) {msDevices, 11} : (struct retro_controller_info) {padOnly, 1};
+		ports[0] = ports[1] = systemKind == SYSTEM_MS ? (struct retro_controller_info) {msDevices, 11}
+		           : systemKind == SYSTEM_SG && sg.model == SG_COLECO ? (struct retro_controller_info) {colecoDevices, 5} : (struct retro_controller_info) {padOnly, 1};
 		ports[2] = (struct retro_controller_info) {NULL, 0};
 		if (systemKind == SYSTEM_MS) {
 			// players 3 to 8, on a Master Tap
@@ -3140,7 +3218,11 @@ static bool loadSg(void) {
 			tapeFrom(beside, false);
 		}
 	}
-	return sgLoad(game, gameSize, optionIs(environment, "arq_gen_region", "PAL") ? SG_PAL : SG_NTSC);
+	bool const ok = sgLoad(game, gameSize, optionIs(environment, "arq_gen_region", "PAL") ? SG_PAL : SG_NTSC);
+	if (ok && colecoVision) {
+		plugColeco();
+	}
+	return ok;
 }
 
 // The Mega CD's backup RAM kept for each BIOS region in the save folder, read at loading and written at
