@@ -27,6 +27,9 @@ auto load(Node::System&, string) -> bool;
 namespace ares::SG1000 {
 auto load(Node::System&, string) -> bool;
 }
+namespace ares::ColecoVision {
+auto load(Node::System&, string) -> bool;
+}
 namespace ares::MegaDrive {
 auto load(Node::System&, string) -> bool;
 auto option(string name, string value) -> bool;
@@ -118,10 +121,11 @@ struct Runner : ares::Platform {
   uint64_t audioHash = 14695981039346656037ull, lastHash = 0;
   std::atomic<uint64_t> shown = 0;
   bool pressing = false;
+  bool coleco = false;
   unsigned width = 284, rows = 243;
 
   auto pak(ares::Node::Object node) -> std::shared_ptr<vfs::directory> override {
-    if(node->name() == "Master System" || node->name() == "Game Gear" || node->name() == "Mega Drive" || node->name() == "SG-1000") return system;
+    if(node->name() == "Master System" || node->name() == "Game Gear" || node->name() == "Mega Drive" || node->name() == "SG-1000" || node->name() == "ColecoVision") return system;
     if(node->name() == "Mega CD Disc") return compactDisc ? compactDisc->pak : game->pak;
     if(node->name() == "SC-3000 Tape") return tape ? tape->pak : std::shared_ptr<vfs::directory>{};
     if(node->name().endsWith("Cartridge")) return disc && !compactDisc ? std::shared_ptr<vfs::directory>{} : game->pak;
@@ -162,6 +166,15 @@ struct Runner : ares::Platform {
   auto held(const string& name) -> bool {
     if(!pressing) return false;
     unsigned phase = aresrunInputFrame % 240;
+    if(coleco) {  //the same for a ColecoVision's two buttons, and its keypad: 1, then the other digits in turn
+      uint64_t frame = aresrunInputFrame;
+      if(name == "L") return phase >= 120 && phase < 126;
+      if(name == "R") return phase >= 180 && phase < 186;
+      if(name.size() == 1) {
+        if(frame >= 780 && phase >= 60 && phase < 70) return name == "1";
+        return frame >= 1200 && phase >= 90 && phase < 96 && name[0] == char('0' + frame / 240 % 10);
+      }
+    }
     if(phase >=  60 && phase <  66) return name == "Start" || name == "Pause";
     if(phase >= 100 && phase < 106) return name == "X" || name == "Z";
     if(phase >= 225 && phase < 231) return name == "Y" || name == "Mode";
@@ -256,12 +269,12 @@ struct Runner : ares::Platform {
 auto nall::main(Arguments arguments) -> void {
   std::vector<string> args;
   for(auto& argument : arguments) args.push_back(argument);
-  if(args.size() != 3) { std::fprintf(stderr, "usage: aresrun ms|gg|md|mcd|32x|sg game frames\n"); std::exit(2); }
-  bool gg = args[0] == "gg", md = args[0] == "md" || args[0] == "mcd" || args[0] == "32x", sc = args[0] == "sc", sg = args[0] == "sg" || sc, cd = args[0] == "mcd", m32 = args[0] == "32x";
+  if(args.size() != 3) { std::fprintf(stderr, "usage: aresrun ms|gg|md|mcd|32x|sg|col game frames\n"); std::exit(2); }
+  bool gg = args[0] == "gg", md = args[0] == "md" || args[0] == "mcd" || args[0] == "32x", sc = args[0] == "sc", col = args[0] == "col", sg = args[0] == "sg" || sc || col, cd = args[0] == "mcd", m32 = args[0] == "32x";
 
   Runner runner;
   ares::platform = &runner;
-  runner.game = mia::Medium::create(m32 ? "Mega 32X" : cd && !(std::getenv("DISC") && *std::getenv("DISC")) ? "Mega CD" : sc ? "SC-3000" : sg ? "SG-1000" : md ? "Mega Drive" : gg ? "Game Gear" : "Master System");
+  runner.game = mia::Medium::create(m32 ? "Mega 32X" : cd && !(std::getenv("DISC") && *std::getenv("DISC")) ? "Mega CD" : col ? "ColecoVision" : sc ? "SC-3000" : sg ? "SG-1000" : md ? "Mega Drive" : gg ? "Game Gear" : "Master System");
   if(!runner.game || runner.game->load(args[1]) != successful) { std::fprintf(stderr, "can't load the game\n"); std::exit(1); }
 
   //the first of NTSC-U, NTSC-J and PAL the game runs on, as ares's own frontend picks by default
@@ -276,6 +289,7 @@ auto nall::main(Arguments arguments) -> void {
   else std::printf("board=%s region=%s (of %s) ms=%s\n", runner.game->pak->attribute("board").data(), region.data(), regions.data(),
     runner.game->pak->attribute("ms").data());
   runner.rows = region == "PAL" ? 288 : 243;
+  runner.coleco = col;
   if(md) runner.width = 1495, runner.rows = region == "PAL" ? 588 : 486;
   if(sg) runner.rows = 243;
 
@@ -298,6 +312,12 @@ auto nall::main(Arguments arguments) -> void {
     if(!runner.firmware || runner.firmware->load("") != successful) { std::fprintf(stderr, "can't load the 32X\n"); std::exit(1); }
     runner.system = runner.firmware->pak;
     if(!ares::MegaDrive::load(root, {"[Sega] Mega 32X (", region, ")"})) std::exit(1);
+  } else if(col) {
+    //BIOS=file: the console's BIOS
+    runner.firmware = mia::System::create("ColecoVision");
+    if(!runner.firmware || runner.firmware->load(std::getenv("BIOS") ? std::getenv("BIOS") : "colecovision.rom") != successful) { std::fprintf(stderr, "can't load the BIOS\n"); std::exit(1); }
+    runner.system = runner.firmware->pak;
+    if(!ares::ColecoVision::load(root, {"[Coleco] ColecoVision (", region, ")"})) std::exit(1);
   } else if(sg) {
     if(!ares::SG1000::load(root, {sc ? "[Sega] SC-3000 (" : "[Sega] SG-1000 (", region, ")"})) std::exit(1);
   } else if(md) {
