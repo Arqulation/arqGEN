@@ -755,6 +755,11 @@ void m32xBusCs12(unsigned which, u32 A, u32* DB, unsigned size, bool write, i32*
 	}
 }
 
+// A communication port's word (sh2config.h SH2_POLL_PORT).
+uint16_t m32xPort(uint32_t A) {
+	return m32x.communication[A >> 1 & 7];
+}
+
 // A CPU's write of the frame buffer as m32xBusCs12 has it, in one step (sh2config.h SH2_DIRECT_WRITE).
 int32_t m32xFramebufferWrite(uint32_t A, uint32_t V, unsigned size, int32_t t) {
 	if (!m32x.vdp.framebufferAccess || (m32x.vdp.latch.mode != 0 && m32x.vdp.framebufferSelect != m32x.vdp.framebufferActive) || t < m32x.fillUntil) {
