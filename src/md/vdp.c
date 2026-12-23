@@ -7,6 +7,7 @@
 
 #include "hd.h"
 
+#include "c2.h"
 #include "m32x.h"
 
 #include <math.h>
@@ -996,7 +997,34 @@ static inline void dacColumn(bool wide, u32 x) {
 	v.dac.active += wide ? 64 : 80;
 }
 
+// A System C2's dot: the VDP's pixel, which its board has the colour for (c2Pens: the layers' and the sprites'
+// 64 apart).
+static inline u16 c2Dot(u8 a8, u8 b8, u8 s8, u8 background, bool shadowHighlight, const u16* pens) {
+	struct MdPixel const g = {background, 0, 1}, a = pixelOf(a8), b = pixelOf(b8), s = pixelOf(s8);
+	const struct MdPixel* bg = pixelAbove(&a) || (pixelSolid(&a) && !pixelAbove(&b)) ? &a : pixelSolid(&b) ? &b : &g;
+	bool sprite = pixelAbove(&s) || (pixelSolid(&s) && !pixelAbove(&b) && !pixelAbove(&a));
+	u32 mode = 1;  // 0 shadow, 1 normal, 2 highlight
+	if (shadowHighlight) {
+		mode = a.priority || b.priority;
+		if (sprite && (s.color == 0x3e || s.color == 0x3f)) {
+			mode = s.color == 0x3e ? mode + 1 : 0;
+			sprite = false;
+		} else if (sprite) {
+			mode = (s.color & 0xf) == 0xe ? 1 : mode | s.priority;
+		}
+	}
+	u16 const color = pens[sprite ? 64 | (s.color & 63) : bg->color & 63];
+	// (half, or half and half the way up)
+	return mode == 1 ? color : (u16) (0x8000 | (color >> 1 & 0x3def) | (mode ? 0x4210 : 0));
+}
+
 static inline void dacPixel(bool wide, bool draw, u32 x) {
+	if (mdC2) {
+		const u16* const pens = c2PensNow();
+		dacOutput(wide, draw ? c2Dot(v.layerA.pixels[16 + x], v.layerB.pixels[16 + x], v.sprite.pixels[x], v.io.backgroundColor, v.io.shadowHighlightEnable, pens)
+		                     : pens[v.io.backgroundColor & 63]);
+		return;
+	}
 	if (!draw) {
 		dacOutput(wide, 5 << 9 | cramColor(v.io.backgroundColor));
 		return;
@@ -1088,7 +1116,7 @@ static void fillBorder(u32 size, u32 narrowPosition, u32 widePosition) {
 		return;
 	}
 	i32 index = pixelIndex(h40() ? widePosition : narrowPosition);
-	u32 px = 5 << 9 | cramColor(v.io.backgroundColor);
+	u32 px = mdC2 ? c2PensNow()[v.io.backgroundColor & 63] : 5 << 9 | cramColor(v.io.backgroundColor);
 	for (u32 n = 0; n < size * (h40() ? 4u : 5u); ++n) {
 		md.canvas[v.dac.pixels + index + (i32) n] = px;
 	}
@@ -1096,7 +1124,7 @@ static void fillBorder(u32 size, u32 narrowPosition, u32 widePosition) {
 
 // A write to the palette shows as a dot.
 static void dacDot(u32 hpos, u32 color) {
-	if (v.dac.pixels < 0) {
+	if (v.dac.pixels < 0 || mdC2) {
 		return;
 	}
 	i32 index = pixelIndex(hpos & 0x1ff);
@@ -1254,6 +1282,9 @@ static void vedge(void) {
 	} else {
 		mdCartVblank(1);
 		md.apu.intLine = 1;
+		if (mdC2) {
+			mdCpuRaise(MD_IRQ_INT);  // (its board has the Z80's interrupt line at the 68000's level 6)
+		}
 		v.irq.vblank.pending = 1;
 		v.irq.delay = h40() ? 3 : 2;
 	}
@@ -1521,7 +1552,7 @@ static void columnPixels(bool wide, u32 block) {
 		for (u32 pixel = 0; pixel < 16; ++pixel) {
 			dacPixel(wide, false, block * 16 + pixel);
 		}
-	} else if (!v.io.shadowHighlightEnable && !v.dac.test.disableLayers && !v.dac.test.forceLayer) {
+	} else if (!mdC2 && !v.io.shadowHighlightEnable && !v.dac.test.disableLayers && !v.dac.test.forceLayer) {
 		dacColumn(wide, block * 16);
 	} else {
 		for (u32 pixel = 0; pixel < 16; ++pixel) {
@@ -1873,7 +1904,7 @@ static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, 
 	}
 	u32 const pixels = l->wide ? 320 : 256;
 	if (!l->den || l->top) {
-		u32 px = 5 << 9 | cram[l->background & 63];
+		u32 px = l->c2 ? l->c2Pens[l->background & 63] : 5 << 9 | cram[l->background & 63];
 		for (u32 n = 0; n < (l->compact ? pixels : pixels * dots); ++n) {
 			l->out[n] = px;
 		}
@@ -1884,9 +1915,19 @@ static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, 
 	drawLayer(l, 1, b, vram, vsram);
 	static const u8 noSprites[320];
 	const u8* sprites = l->hidden & MD_HIDE_SPRITES ? noSprites : l->sprites;
+	u32* out = l->out;
+	if (l->c2) {
+		u32 const each = l->compact ? 1 : dots;
+		for (u32 x = 0; x < pixels; ++x, out += each) {
+			u32 const color = c2Dot(a[16 + x], b[16 + x], sprites[x], l->background, l->shadowHighlight, l->c2Pens);
+			for (u32 n = 0; n < each; ++n) {
+				out[n] = color;
+			}
+		}
+		return;
+	}
 	struct CramLookup t;
 	cramLookup(&t, cram);
-	u32* out = l->out;
 	if (l->compact) {
 		if (!l->shadowHighlight) {
 			for (u32 x = 0; x < pixels; x += 16) {
@@ -2273,6 +2314,10 @@ static void fastLine(bool wide) {
 	l->m32xOffset = l->compact || wide ? 0 : 13;
 	l->out = l->compact ? md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH : &md.canvas[v.dac.active];
 	l->dot = 0;
+	l->c2 = mdC2;
+	if (mdC2) {
+		memcpy(l->c2Pens, c2PensNow(), sizeof(l->c2Pens));
+	}
 	l->wide = wide, l->h40 = h40(), l->top = v.top, l->den = displayEnable();
 	l->interlace = v.io.interlaceMode == 3, l->field = v.state.field, l->vcounter = (u16) vcounter();
 	l->shadowHighlight = v.io.shadowHighlightEnable, l->background = v.io.backgroundColor, l->vramMode = v.vram.mode;
@@ -2609,7 +2654,7 @@ static void lineFifoWrite(unsigned target) {
 	}
 	u64 now = md.cpuThread.clock;
 	if (lineFifo[0] > now) {
-		mdCpuWait((u32) ((lineFifo[0] - now) / md.vdpThread.scalar / 7) + 1);
+		mdCpuWait((u32) ((lineFifo[0] - now) / md.vdpThread.scalar / mdCpuDivider()) + 1);
 		now = md.cpuThread.clock;
 	}
 	u64 last = lineFifo[3] > now ? lineFifo[3] : now;
@@ -2640,7 +2685,7 @@ static void lineDma(void) {
 		md.bus.acquired &= ~(u32) MD_BUS_VDPDMA;
 		// A word to VRAM takes two of the line's free slots (a byte each); to CRAM or VSRAM, one.
 		u32 slots = words * ((v.command.target & 0xf) == 1 ? 2 : 1);
-		u32 clocks = (u32) (lineDmaClocks(slots) / 7);
+		u32 clocks = (u32) (lineDmaClocks(slots) / mdCpuDivider());
 		if (md.active == MD_ACTIVE_CPU && clocks) {
 			mdCpuWait(clocks);
 		}

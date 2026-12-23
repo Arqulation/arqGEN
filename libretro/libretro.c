@@ -7,6 +7,7 @@
 
 #include "archive.h"
 #include "compactdisc.h"
+#include "md/c2.h"
 #include "md/m32x.h"
 #include "md/hd.h"
 #include "md/mcd.h"
@@ -357,7 +358,7 @@ static void readOptions(void) {
 	mono = optionIs(environment, "arq_gen_mono", "On");
 	frameskip = optionIs(environment, "arq_gen_frameskip", "Auto") ? -1 : optionIs(environment, "arq_gen_frameskip", "1") ? 1 : optionIs(environment, "arq_gen_frameskip", "2") ? 2
 	            : optionIs(environment, "arq_gen_frameskip", "3") ? 3 : optionIs(environment, "arq_gen_frameskip", "4") ? 4 : 0;
-	ym2612Chip = optionIs(environment, "arq_gen_fm_chip", "YM3438") ? YM2612_YM3438 : optionIs(environment, "arq_gen_fm_chip", "Full") ? YM2612_FULL : YM2612_DISCRETE;
+	ym2612Chip = mdC2 || optionIs(environment, "arq_gen_fm_chip", "YM3438") ? YM2612_YM3438 : optionIs(environment, "arq_gen_fm_chip", "Full") ? YM2612_FULL : YM2612_DISCRETE;
 	mdEnhance.allSprites = optionIs(environment, "arq_gen_sprite_limit", "Off");
 	mdEnhance.tileVscroll = optionIs(environment, "arq_gen_tile_vscroll", "On");
 	mdEnhance.hidden = (u8) ((optionIs(environment, "arq_gen_layer_a", "Hidden") ? MD_HIDE_A : 0) | (optionIs(environment, "arq_gen_layer_b", "Hidden") ? MD_HIDE_B : 0) |
@@ -550,6 +551,17 @@ static void fmStereo(double left, double right) {
 	streamAdd(STREAM_FM, left, right);
 }
 
+// A System C2's sound is mono: the YM3438's left output, on both sides.
+static void fmC2(double left, double right) {
+	(void) right;
+	streamAdd(STREAM_FM, left, left);
+}
+
+// (As loud beside the YM3438 as in MAME's mix of the board, measured.)
+static void speechC2(double sample) {
+	picoMono(sample * 1.4);
+}
+
 static void pcmStereo(double left, double right) {
 	streamAdd(STREAM_PCM, left, right);
 }
@@ -649,7 +661,7 @@ static void soundFrame(void) {
 	active[STREAM_OPLL] = (systemKind == SYSTEM_MS) && ms.hasOpll;
 	active[STREAM_FM] = systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
 	active[STREAM_PCM] = active[STREAM_CDDA] = systemKind == SYSTEM_MCD;
-	active[STREAM_PCM] |= systemKind == SYSTEM_MD && mdPico;  // (the Pico's speech)
+	active[STREAM_PCM] |= systemKind == SYSTEM_MD && (mdPico || mdC2);  // (the Pico's speech, or the arcade board's)
 	active[STREAM_PWM] = systemKind == SYSTEM_32X || (systemKind == SYSTEM_MCD && md.mega32X);
 	active[STREAM_MDPLUS] = systemKind == SYSTEM_MD && md.megasd.disc;
 	// on the cable, the two Game Gears each at half, or the one shown alone
@@ -1799,11 +1811,16 @@ static void readMsPort(unsigned port, unsigned player) {
 }
 
 static void readSystemE(void);
+static void readC2(void);
 
 static void readPads(void) {
 	inputPoll();
 	for (int n = 0; n < 4; ++n) {
 		aimX[n] = aimY[n] = -1;
+	}
+	if (mdC2) {
+		readC2();
+		return;
 	}
 	if (megaDrive()) {
 		readMdPorts();
@@ -1976,6 +1993,86 @@ static const struct retro_input_descriptor seDescriptors[] = {
 	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Test" },
 	{ 0, 0, 0, 0, NULL },
 };
+
+// System C2's (readC2), by the kind of its controls.
+#define C2_SYSTEM                                                                       \
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Coin" },               \
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Service" },                \
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Test" },                   \
+	{ 0, 0, 0, 0, NULL }
+static const struct retro_input_descriptor c2Descriptors[] = {
+#define PAD(port)                                                                       \
+	DPAD(port),                                                                         \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "1" },                    \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "2" },                    \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "3" },                    \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" }
+	PAD(0), PAD(1),
+#undef PAD
+	{ 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Coin" },
+	C2_SYSTEM,
+};
+static const struct retro_input_descriptor c2DialDescriptors[] = {
+#define PAD(port)                                                                       \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT, "Dial Left" },         \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Dial Right" },       \
+	{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, "Dial" }, \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "1" },                    \
+	{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" }
+	PAD(0), PAD(1),
+#undef PAD
+	{ 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Coin" },
+	C2_SYSTEM,
+};
+static const struct retro_input_descriptor c2CarDescriptors[] = {
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT, "Wheel Left" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Wheel Right" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "Accelerator" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "Jump" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "Siren" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "Turbo" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "Turn Signal Left" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "Turn Signal Right" },
+	C2_SYSTEM,
+};
+static const struct retro_input_descriptor c2WheelDescriptors[] = {
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT, "Wheel Left" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Wheel Right" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "1" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "2" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "Lever" },
+	C2_SYSTEM,
+};
+static const struct retro_input_descriptor c2LeverDescriptors[] = {
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT, "Left" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "Shot" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "Transform" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "Lever" },
+	C2_SYSTEM,
+};
+static const struct retro_input_descriptor c2PopcornDescriptors[] = {
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "Handle A" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "Handle B" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "Relay" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "Coin Block" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "Sensor" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Cup 1" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "Cup 2" },
+	C2_SYSTEM,
+};
+static const struct retro_input_descriptor c2ClubDescriptors[] = {
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT, "Left" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "OK" },
+	{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "Cancel" },
+	C2_SYSTEM,
+};
+static const struct retro_input_descriptor* const c2AllDescriptors[] = {
+	[C2_JOY] = c2Descriptors, [C2_DIAL] = c2DialDescriptors, [C2_CAR] = c2CarDescriptors, [C2_WHEEL] = c2WheelDescriptors,
+	[C2_OOPARTS] = c2Descriptors, [C2_CLUB] = c2ClubDescriptors, [C2_POPCORN] = c2PopcornDescriptors, [C2_LEVER] = c2LeverDescriptors,
+};
+#undef C2_SYSTEM
 #undef DPAD
 
 // The devices each system's ports take.
@@ -3013,6 +3110,86 @@ static void readSystemE(void) {
 	}
 }
 
+// A System C or C2 board's set (src/md/c2.c), its switches as MAME's defaults are.
+static bool loadC2(const struct C2Set* set) {
+	systemKind = SYSTEM_MD;
+	mdSetPads(MD_PAD_NONE, MD_PAD_NONE);
+	mdSetTmss(false);
+	mdSetTmssRom(NULL);
+	md.psgSample = psgMono;
+	mdLineDrawn = lineDrawn;
+	mdPsgRepeat = psgRepeat;
+	md.opn2Sample = fmC2;
+	mdC2Sample = speechC2;
+	char problem[256] = "Can't load the game.";
+	if (!c2Load(gamePath, set, problem, sizeof(problem))) {
+		loadError("%s", problem);
+		return false;
+	}
+	ym2612Chip = YM2612_YM3438;
+	unsigned rotation = 1;
+	if (set->flags & C2_TURNED) {
+		environment(RETRO_ENVIRONMENT_SET_ROTATION, &rotation);
+	}
+	return true;
+}
+
+// Its controls: a stick and three buttons, or what the cabinet had. Select puts a coin in, player 1's L3 is
+// the service button and R3 the test switch.
+static void readC2(void) {
+	static const struct {
+		u8 id, bit;
+	} joy[] = {{RETRO_DEVICE_ID_JOYPAD_B, 0x01}, {RETRO_DEVICE_ID_JOYPAD_A, 0x02}, {RETRO_DEVICE_ID_JOYPAD_Y, 0x04},
+	           {RETRO_DEVICE_ID_JOYPAD_DOWN, 0x10}, {RETRO_DEVICE_ID_JOYPAD_UP, 0x20}, {RETRO_DEVICE_ID_JOYPAD_RIGHT, 0x40}, {RETRO_DEVICE_ID_JOYPAD_LEFT, 0x80}},
+	  car[] = {{RETRO_DEVICE_ID_JOYPAD_Y, 0x01}, {RETRO_DEVICE_ID_JOYPAD_A, 0x02}, {RETRO_DEVICE_ID_JOYPAD_X, 0x08},
+	           {RETRO_DEVICE_ID_JOYPAD_R, 0x10}, {RETRO_DEVICE_ID_JOYPAD_L, 0x20}, {RETRO_DEVICE_ID_JOYPAD_RIGHT, 0x40}, {RETRO_DEVICE_ID_JOYPAD_LEFT, 0x80}},
+	  lever[] = {{RETRO_DEVICE_ID_JOYPAD_B, 0x01}, {RETRO_DEVICE_ID_JOYPAD_A, 0x02}, {RETRO_DEVICE_ID_JOYPAD_Y, 0x20},
+	             {RETRO_DEVICE_ID_JOYPAD_RIGHT, 0x40}, {RETRO_DEVICE_ID_JOYPAD_LEFT, 0x80}, {0, 0}, {0, 0}},
+	  popcorn[] = {{RETRO_DEVICE_ID_JOYPAD_Y, 0x01}, {RETRO_DEVICE_ID_JOYPAD_X, 0x02}, {RETRO_DEVICE_ID_JOYPAD_L, 0x04},
+	               {RETRO_DEVICE_ID_JOYPAD_R, 0x10}, {RETRO_DEVICE_ID_JOYPAD_START, 0x20}, {RETRO_DEVICE_ID_JOYPAD_A, 0x40}, {RETRO_DEVICE_ID_JOYPAD_B, 0x80}},
+	  club[] = {{RETRO_DEVICE_ID_JOYPAD_B, 0x10}, {RETRO_DEVICE_ID_JOYPAD_A, 0x20}, {RETRO_DEVICE_ID_JOYPAD_RIGHT, 0x40}, {RETRO_DEVICE_ID_JOYPAD_LEFT, 0x80}, {0, 0}, {0, 0}, {0, 0}};
+	unsigned const kind = c2Set->kind;
+	u8 service = 0;
+	for (unsigned port = 0; port < 2; ++port) {
+		u8 pad = 0;
+		for (unsigned n = 0; n < sizeof(joy) / sizeof(joy[0]); ++n) {
+			u8 const id = kind == C2_CAR ? car[n].id : kind == C2_LEVER ? lever[n].id : kind == C2_POPCORN ? popcorn[n].id : kind == C2_CLUB ? club[n].id : joy[n].id;
+			u8 const bit = kind == C2_CAR ? car[n].bit : kind == C2_LEVER ? lever[n].bit : kind == C2_POPCORN ? popcorn[n].bit : kind == C2_CLUB ? club[n].bit : joy[n].bit;
+			pad |= bit && held(port, id) ? bit : 0;
+		}
+		bool const second = port && kind != C2_JOY && kind != C2_DIAL && kind != C2_OOPARTS;
+		c2Inputs.player[port] = second ? 0xff : (u8) ~pad;
+		if (second) {
+			break;
+		}
+		service |= held(port, RETRO_DEVICE_ID_JOYPAD_SELECT) ? 1u << port : 0;
+		if (kind == C2_JOY || kind == C2_DIAL || kind == C2_OOPARTS) {
+			service |= held(port, RETRO_DEVICE_ID_JOYPAD_START) ? 0x10u << port : 0;
+		}
+		if (kind == C2_DIAL || kind == C2_OOPARTS) {
+			service |= held(port, kind == C2_DIAL ? RETRO_DEVICE_ID_JOYPAD_B : RETRO_DEVICE_ID_JOYPAD_Y) ? 0x40u << port : 0;
+		}
+		if (kind == C2_DIAL) {
+			// the mouse, the stick or the D-pad turns it
+			static u8 dial[2];
+			int delta = inputState(port, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+			delta += inputState(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X) / 4096;
+			delta += held(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? -5 : held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 5 : 0;
+			dial[port] = (u8) (dial[port] + delta);
+			c2Inputs.player[port] = dial[port];
+		}
+	}
+	if (kind == C2_CAR) {
+		service |= held(0, RETRO_DEVICE_ID_JOYPAD_B) ? 0x10 : 0;
+	} else if (kind == C2_WHEEL) {
+		c2Inputs.player[0] |= 0xf8;
+		c2Inputs.wheel = (u8) ~((held(0, RETRO_DEVICE_ID_JOYPAD_LEFT) ? 1 : 0) | (held(0, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 2 : 0));
+	}
+	service |= held(0, RETRO_DEVICE_ID_JOYPAD_R3) ? 0x04 : 0;
+	service |= held(0, RETRO_DEVICE_ID_JOYPAD_L3) ? 0x08 : 0;
+	c2Inputs.service = (u8) ~service;
+}
+
 static bool loadMs(void) {
 	bool gg = arqHasExtension(kindPath, "gg");
 	systemKind = gg ? SYSTEM_GG : SYSTEM_MS;
@@ -3320,8 +3497,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 	// A System E set (MAME's zip)
 	seGame = NULL;
 	const struct SeGame* arcade = arqHasExtension(gamePath, "zip") ? seIdentify(gamePath) : NULL;
+	const struct C2Set* board = !arcade && arqHasExtension(gamePath, "zip") ? c2Identify(gamePath) : NULL;  // or a System C2's
 	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
-	if (!arcade && archiveIs(gamePath)) {
+	if (!arcade && !board && archiveIs(gamePath)) {
 		// (a .bin last: a disc's tracks are .bin files beside its cue sheet)
 		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", "sf7", "omv", "col", NULL};
 		// (and a cartridge dumped chip by chip, as MAME's software lists have the Pico's)
@@ -3344,10 +3522,10 @@ bool retro_load_game(const struct retro_game_info* info) {
 		}
 	}
 	bool cd = arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u");
-	if (!cd && !game && !arcade) {
+	if (!cd && !game && !arcade && !board) {
 		game = arqReadFile(gamePath, &gameSize);
 	}
-	if (!cd && !arcade) {
+	if (!cd && !arcade && !board) {
 		if (!game) {
 			loadError("Can't read the game.");
 			return false;
@@ -3362,6 +3540,8 @@ bool retro_load_game(const struct retro_game_info* info) {
 	bool ok;
 	if (arcade) {
 		ok = loadSystemE(arcade);
+	} else if (board) {
+		ok = loadC2(board);
 	} else if (arqHasExtension(kindPath, "sms") || arqHasExtension(kindPath, "gg")) {
 		ok = loadMs();
 	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc") || arqHasExtension(kindPath, "sf7") || arqHasExtension(kindPath, "omv") || arqHasExtension(kindPath, "col")) {
@@ -3379,7 +3559,8 @@ bool retro_load_game(const struct retro_game_info* info) {
 	}
 	bool megaDrive = systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
 	if (megaDrive) {
-		framesPerSecond = md.region == MD_PAL ? 53203424.0 / (3420.0 * 313.0) : 53693175.0 / (3420.0 * 262.0);
+		// (A System C2's games use the VDP's own dot clock, a line of 420 dots of 8 clocks each.)
+		framesPerSecond = mdC2 ? md.frequency / (3360.0 * 262.0) : md.region == MD_PAL ? 53203424.0 / (3420.0 * 313.0) : 53693175.0 / (3420.0 * 262.0);
 	} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		framesPerSecond = sg.region == SG_PAL ? 3546895.0 / (228.0 * 313.0) : 3579545.0 / (228.0 * 262.0);
 	} else {
@@ -3387,7 +3568,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	}
 	makeColors();
 	previousWidth = previousHeight = 0;
-	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) (megaDrive && mdPico ? picoDescriptors : megaDrive ? mdDescriptors : msSystemE ? seDescriptors : (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) && sg.model == SG_COLECO ? colecoDescriptors : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors));
+	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) (mdC2 ? c2AllDescriptors[c2Set->kind] : megaDrive && mdPico ? picoDescriptors : megaDrive ? mdDescriptors : msSystemE ? seDescriptors : (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) && sg.model == SG_COLECO ? colecoDescriptors : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors));
 	giveControllerInfo();
 	if (megaDrive && mdPico) {
 		pico.page = 0;  // (the book shut: games show their title for its cover)

@@ -12,6 +12,7 @@
 // controller ports: see below), BIOSROM (a Master System's or Game Gear's BIOS), SAVEIN and SAVEOUT
 // (see saveIn), TAPE and TYPE (the SC-3000's: see sg1000), MODE (exact, balanced or fast), LOCK=1 with
 // LOCKLOG, LOCKROWS and WRITELOG (see lockFrame), THREADS=0 (Fast's lines drawn without a thread)
+#include "../src/md/c2.h"
 #include "../src/md/m32x.h"
 #include "../src/md/mcd.h"
 #include "../src/md/md.h"
@@ -396,7 +397,14 @@ static bool readFile(const char* directory, const char* name, u8* data, size_t s
 	return read;
 }
 
-static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
+static FILE* speechOut;
+
+static void c2SpeechSample(double value) {
+	lockChip = 2;
+	sample(speechOut, value);
+}
+
+static int megaDrive(const char* path, uint64_t count, bool cd, bool m32, bool arcade) {
 	static u8 rom[64 << 20];
 	static u8 bios[1 << 20];
 	size_t size = 0;
@@ -519,12 +527,29 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 			snprintf(out, sizeof(out), "%s.MD+", getenv("AUDIOOUT"));
 			mdPlusOut = fopen(out, "wb");
 		}
+	} else if (arcade) {
+		// a System C or C2 set's zip
+		const struct C2Set* set = c2Identify(path);
+		char problem[256] = "no set the board has";
+		if (!set || !c2Load(path, set, problem, sizeof(problem))) {
+			fprintf(stderr, "%s\n", problem);
+			return 1;
+		}
+		printf("set=%s ", set->name);
+		mdC2Sample = c2SpeechSample;
+		ym2612Chip = YM2612_YM3438;
+		if (getenv("AUDIOOUT")) {
+			char out[4096];
+			snprintf(out, sizeof(out), "%s.SPEECH", getenv("AUDIOOUT"));
+			speechOut = fopen(out, "wb");
+		}
 	} else if (!mdLoad(rom, size, name, region)) {
 		fprintf(stderr, "can't load the game\n");
 		return 1;
 	}
 	printf("board=%s region=%s\n", md.cart.board == MD_BOARD_REALTEC ? "REALTEC" : "", regionNames[md.region]);
 	FILE* timeLog = getenv("TIMELOG") ? fopen(getenv("TIMELOG"), "w") : NULL;  // each frame's microseconds
+	FILE* framesOut = getenv("FRAMESOUT") ? fopen(getenv("FRAMESOUT"), "wb") : NULL;  // every frame's dots, as XRGB8888
 	FILE* frameLog = getenv("FRAMELOG") ? fopen(getenv("FRAMELOG"), "w") : NULL;
 	if (getenv("AUDIOOUT")) {
 		char out[4096];
@@ -555,6 +580,12 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 		// Start, A, Right, B and C, and Down in turn, every four seconds.
 		unsigned const phase = (unsigned) (frame % 240);
 		md.pads[0] = md.pads[1] = 0;
+		if (arcade && pressing) {
+			// a coin, Start, then the buttons and the stick in turn
+			c2Inputs.service = (u8) ~((phase >= 20 && phase < 26 ? 1 : 0) | (phase >= 60 && phase < 66 ? 0x10 : 0));
+			c2Inputs.player[0] = (u8) ~((phase >= 100 && phase < 106 ? 1 : 0) | (phase >= 120 && phase < 126 ? 2 : 0) | (phase >= 150 && phase < 170 ? 0x40 : 0) |
+			                            (phase >= 175 && phase < 181 ? 1 : 0) | (phase >= 185 && phase < 205 ? 0x80 : 0) | (phase >= 210 && phase < 230 ? 0x10 : 0));
+		}
 		if (pressing) {
 			md.pads[0] = (phase >= 60 && phase < 66 ? MD_START : 0) | (phase >= 120 && phase < 126 ? MD_A : 0) | (phase >= 150 && phase < 170 ? MD_RIGHT : 0) |
 			             (phase >= 180 && phase < 186 ? MD_B | MD_C : 0) | (phase >= 200 && phase < 220 ? MD_DOWN : 0) |
@@ -591,6 +622,17 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 		videoHash = fnv(14695981039346656037ull, md.shown, pixels * sizeof(u32));
 		if (frameLog) {
 			fprintf(frameLog, "%llu %016llx\n", (unsigned long long) (frame + 1), (unsigned long long) videoHash);
+		}
+		if (framesOut) {
+			// (a C2's 320 by 224 dots, five bits a color, for comparing with MAME's)
+			static u8 dots[224][320][4];
+			for (u32 y = 0; y < 224; ++y) {
+				for (u32 x = 0; x < 320; ++x) {
+					u32 const c = mdColor(md.shown[(y + 11) * MD_SCREEN_WIDTH + 105 + x * 4 + 1]);
+					dots[y][x][0] = c & 0xf8, dots[y][x][1] = c >> 8 & 0xf8, dots[y][x][2] = c >> 16 & 0xf8;
+				}
+			}
+			fwrite(dots, 1, sizeof(dots), framesOut);
 		}
 		stateSave(frame + 1, mdStateSize, mdStateSave);
 		if (getenv("RAWOUT") && frame + 1 == strtoull(getenv("RAWFRAME"), NULL, 10)) {
@@ -800,7 +842,7 @@ static int sg1000(const char* path, uint64_t count) {
 
 int main(int argc, char** argv) {
 	if (argc != 4) {
-		fprintf(stderr, "usage: genrun ms|gg|md|mcd|32x|sg|sc|col game frames\n");
+		fprintf(stderr, "usage: genrun ms|gg|md|mcd|32x|c2|sg|sc|col game frames\n");
 		return 2;
 	}
 	noHash = getenv("NOHASH");
@@ -825,8 +867,8 @@ int main(int argc, char** argv) {
 		sgSetModel(!strcmp(argv[1], "sc") ? SG_SC3000 : argv[1][1] == 'o' ? SG_COLECO : SG_SG1000);
 		return sg1000(argv[2], strtoull(argv[3], NULL, 10));
 	}
-	if (!strcmp(argv[1], "md") || !strcmp(argv[1], "mcd") || !strcmp(argv[1], "32x")) {
-		return megaDrive(argv[2], strtoull(argv[3], NULL, 10), argv[1][1] == 'c', argv[1][0] == '3');
+	if (!strcmp(argv[1], "md") || !strcmp(argv[1], "c2") || !strcmp(argv[1], "mcd") || !strcmp(argv[1], "32x")) {
+		return megaDrive(argv[2], strtoull(argv[3], NULL, 10), argv[1][1] == 'c', argv[1][0] == '3', argv[1][0] == 'c');
 	}
 	bool const gg = !strcmp(argv[1], "gg");
 	FILE* file = fopen(argv[2], "rb");

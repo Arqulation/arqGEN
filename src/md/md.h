@@ -23,7 +23,7 @@
 enum { MD_NTSC_J, MD_NTSC_U, MD_PAL };
 enum { MD_ACTIVE_CPU, MD_ACTIVE_APU, MD_ACTIVE_VDP };
 enum { MD_BUS_APU = 1 << 0, MD_BUS_VDPFIFO = 1 << 1, MD_BUS_VDPDMA = 1 << 2 };
-enum { MD_IRQ_RESET, MD_IRQ_EXTERNAL, MD_IRQ_HBLANK, MD_IRQ_VBLANK, MD_IRQ_PICO };
+enum { MD_IRQ_RESET, MD_IRQ_EXTERNAL, MD_IRQ_HBLANK, MD_IRQ_VBLANK, MD_IRQ_PICO, MD_IRQ_FM, MD_IRQ_INT };
 enum {
 	MD_UP = 1 << 0, MD_DOWN = 1 << 1, MD_LEFT = 1 << 2, MD_RIGHT = 1 << 3, MD_A = 1 << 4, MD_B = 1 << 5, MD_C = 1 << 6, MD_START = 1 << 7,
 	MD_X = 1 << 8, MD_Y = 1 << 9, MD_Z = 1 << 10, MD_MODE = 1 << 11,
@@ -94,6 +94,8 @@ struct MdLine {
 	u8 windowHdirection, windowVdirection;
 	u8 tileVscroll, hidden;  // mdEnhance's, as the line starts
 	u8 sprites[320];  // the line's sprite pixels, drawn as it starts
+	bool c2;          // an arcade board's, with its colours as the line starts (c2.h)
+	u16 c2Pens[128];
 	// The 32X's picture over it (Fast and Balanced): its pixels as the line starts, put over the line
 	// m32xOffset dots from out, m32xDots to a pixel (m32xLineCompose).
 	u8 m32x, m32xDots;
@@ -442,6 +444,9 @@ static inline bool mdGun(int device) {
 
 // md.c
 bool mdLoad(const u8* rom, size_t size, const char* name, int region);  // region: MD_* or -1 to pick
+// A System C or C2 board's program (c2Load, which goes on from here), with its crystal's Hz (0: the console's).
+bool mdLoadC2(const u8* rom, size_t size, double crystal);
+u32 mdCpuDivider(void);  // the crystal's clocks in one of the 68000's
 void mdSetPads(int first, int second);
 // A Mega CD backup RAM cartridge (512 KiB) in the slot of discs loaded from now on, and its memory (NULL
 // if there is none) for a frontend to keep in a file. Not in ares.

@@ -6,6 +6,7 @@
 #include "md.h"
 #include "crc32.h"
 
+#include "c2.h"
 #include "m32x.h"
 #include "mcd.h"
 
@@ -160,10 +161,15 @@ static NOINLINE void megasdStep(u32 clocks) {
 	}
 }
 
+u32 mdCpuDivider(void) {
+	return mdC2 ? 6 : 7;
+}
+
 static inline void cpuStep(u32 clocks) {
 	if (md.cpu.state.stolenMcycles >= 7) {
-		clocks += (u32) (md.cpu.state.stolenMcycles / 7);
-		md.cpu.state.stolenMcycles %= 7;
+		int const divider = (int) mdCpuDivider();
+		clocks += (u32) (md.cpu.state.stolenMcycles / divider);
+		md.cpu.state.stolenMcycles %= divider;
 	}
 	// (Kept as two stores: GCC would pair them in one 8-byte load and store, which stalls on the 4-byte
 	// stores the bus makes to them.)
@@ -175,6 +181,9 @@ static inline void cpuStep(u32 clocks) {
 	md.cpu.cyclesUntilFullSync -= (int) clocks;
 	if (md.megasd.disc) {
 		megasdStep(clocks);
+	}
+	if (mdC2) {
+		md.cpu.refresh.ram = md.cpu.refresh.external = 0;  // (its memories are static: none waits for a refresh)
 	}
 }
 
@@ -202,6 +211,9 @@ static void catchUp(void) {
 	}
 	if (md.opn2Thread.clock < md.cpuThread.clock) {
 		mdOpn2RunTo(md.cpuThread.clock);
+		if (mdC2) {
+			c2Irq();
+		}
 	}
 	md.vdpDue = md.cpuThread.clock;
 	if (md.vdpThread.clock < md.cpuThread.clock && md.cpuThread.clock > md.vdpHorizon) {
@@ -234,10 +246,17 @@ static void catchUp(void) {
 		if (mdPico) {
 			picoRunTo(md.cpuThread.clock);
 		}
+		if (mdC2) {
+			c2RunTo(md.cpuThread.clock);
+		}
 	}
 	// Balanced: nothing else is seen by the 68000 before the VDP's next line event but through the bus, and
 // the Z80 (cpuWait).
 	catchAt = arq_genMode != MODE_EXACT && md.cart.board != MD_BOARD_SVP ? md.vdpHorizon : 0;
+	if (mdC2 && catchAt) {
+		u64 const timer = c2TimerClock();  // (an interrupt there)
+		catchAt = timer < catchAt ? timer : catchAt;
+	}
 }
 
 // The 68000's clock moved on, and the parts behind it catch up.
@@ -1038,6 +1057,9 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (address <= 0x3fffff && !md.cpu.io.romEnable) {
 		return md.cpu.tmss[address >> 1 & 1023];  // the boot ROM in the cartridge's place
 	}
+	if (mdC2 && address >= 0x200000 && address <= 0xbfffff) {
+		return c2Read(upper, lower, address, data);
+	}
 	if (md.megaCD && address <= 0x9fffff && !md.cart.rom) {
 		// With no cartridge the Mega CD answers below $400000, and nothing above (but a RAM cartridge,
 		// and a 32X's frame buffer: the 32X leaves the Mega CD's memory and the vectors as they are).
@@ -1116,6 +1138,12 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void mdBusAccessWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
+	if (mdC2 && address <= 0xbfffff) {
+		if (address >= 0x200000) {
+			c2Write(upper, lower, address, data);
+		}
+		return;
+	}
 	if (md.megaCD && address <= 0x9fffff && !md.cart.rom) {
 		if (address <= 0x3fffff) {
 			mcdWriteExternal(upper, lower, address, data);
@@ -1203,7 +1231,7 @@ static bool mcdAsked;  // the 68000 has read or written the Mega CD's registers 
 // the VDP's events, which keep catching up anyway, and sync32x brings the SH-2s up. A game polling them
 // otherwise paid for two catch-ups a read.)
 static inline void catchUpFor(u32 address) {
-	if (catchAt && address >= 0xa00000 && address <= 0xdfffff && md.active == MD_ACTIVE_CPU &&
+	if (catchAt && address >= (mdC2 ? 0x840000u : 0xa00000u) && address <= 0xdfffff && md.active == MD_ACTIVE_CPU &&
 	    !(md.mega32X && address >= 0xa15100 && address <= 0xa153ff)) {
 		u64 now = md.cpuThread.clock;
 		md.cpuThread.clock = mdSoundDue = waited;
@@ -1542,7 +1570,11 @@ static void cpuMain(void) {
 			m_prefetch();
 			m_prefetch();
 		}
-		if (6 > m68k.r.i && mdCpuLower(MD_IRQ_VBLANK)) {
+		if (6 > m68k.r.i && mdCpuLower(MD_IRQ_INT)) {
+			m68kInterrupt(Vector_Level6, 6);
+			return;
+		}
+		if (6 > m68k.r.i && !mdC2 && mdCpuLower(MD_IRQ_VBLANK)) {
 			mdVdpIrqAcknowledge(6);
 			m68kInterrupt(Vector_Level6, 6);
 			return;
@@ -1560,6 +1592,10 @@ static void cpuMain(void) {
 		if (2 > m68k.r.i && mdCpuLower(MD_IRQ_EXTERNAL)) {
 			mdVdpIrqAcknowledge(2);
 			m68kInterrupt(Vector_Level2, 2);
+			return;
+		}
+		if (2 > m68k.r.i && md.cpu.state.interruptPending >> MD_IRQ_FM & 1) {
+			m68kInterrupt(Vector_Level2, 2);  // (it stays until the game clears the timer: c2Irq)
 			return;
 		}
 	}
@@ -1629,8 +1665,8 @@ static void replayPoint(bool loaded) {
 // the instruction that does.)
 static inline bool interruptDue(void) {
 	u32 p = md.cpu.state.interruptPending;
-	return (p >> MD_IRQ_RESET & 1) || (p >> MD_IRQ_VBLANK & 1 && m68k.r.i < 6) || (p >> MD_IRQ_HBLANK & 1 && m68k.r.i < (mdPico ? 5 : 4))
-	       || (p >> MD_IRQ_PICO & 1 && m68k.r.i < 3) || (p >> MD_IRQ_EXTERNAL & 1 && m68k.r.i < 2);
+	return (p >> MD_IRQ_RESET & 1) || (p >> (mdC2 ? MD_IRQ_INT : MD_IRQ_VBLANK) & 1 && m68k.r.i < 6) || (p >> MD_IRQ_HBLANK & 1 && m68k.r.i < (mdPico ? 5 : 4))
+	       || (p >> MD_IRQ_PICO & 1 && m68k.r.i < 3) || (p >> MD_IRQ_EXTERNAL & 1 && m68k.r.i < 2) || (p >> MD_IRQ_FM & 1 && m68k.r.i < 2);
 }
 
 // Balanced and Fast: the recompiler's block at the 68000's next instruction, compiled if it isn't yet; NULL
@@ -1744,6 +1780,10 @@ void mdRunFrame(void) {
 	if (mdPico) {
 		picoRunTo(md.cpuThread.clock);  // (the frame's speech all made)
 	}
+	if (mdC2) {
+		c2RunTo(md.cpuThread.clock);
+		c2Frame();
+	}
 	if (mdRenderFm()) {
 		mdRenderFence();  // (the FM samples made on the thread in the frame's sound before it's mixed)
 	}
@@ -1773,7 +1813,7 @@ void mdPower(bool reset) {
 	md.bus.acquired = 0;
 
 	m68kPower();
-	threadCpuClock(&md.cpuThread, md.frequency / 7.0, md.cpuClock);
+	threadCpuClock(&md.cpuThread, md.frequency / mdCpuDivider(), md.cpuClock);
 	for (int n = 0; n < 1024; ++n) {
 		md.cpu.tmss[n] = tmssRom ? (u16) (tmssRomBytes[n * 2] << 8 | tmssRomBytes[n * 2 + 1]) : 0xffff;
 	}
@@ -1845,6 +1885,10 @@ void mdPower(bool reset) {
 	}
 	if (mdPicoKeyboard) {
 		picoKeyboardPower();
+	}
+	if (mdC2) {
+		c2Power();
+		md.threads[md.threadCount++] = &c2.thread;
 	}
 	for (u32 n = 0; n < md.threadCount; ++n) {
 		if (md.threads[n]) {
@@ -2262,6 +2306,10 @@ void mdPlug(int port, int device) {
 
 u8* mdSaveMemory(size_t* size) {
 	const struct MdCart* c = &md.cart;
+	if (mdC2) {
+		*size = sizeof(md.cpu.ram);  // (the board's RAM has a battery)
+		return (u8*) md.cpu.ram;
+	}
 	if (c->m24c) {
 		*size = m24cSize(c->m24c);
 		return c->m24c->memory;
@@ -2276,7 +2324,7 @@ u8* mdSaveMemory(size_t* size) {
 
 void mdSetCpuClock(int quarters) {
 	md.cpuClock = (u8) (quarters < 1 ? 1 : quarters > 16 ? 16 : quarters);
-	threadCpuClock(&md.cpuThread, md.frequency / 7.0, md.cpuClock);
+	threadCpuClock(&md.cpuThread, md.frequency / mdCpuDivider(), md.cpuClock);
 }
 
 void mdSetRamCart(bool on) {
@@ -2303,7 +2351,7 @@ struct StateHeader {
 
 static u32 cartRamBytes(void) {
 	size_t size;
-	return md.cart.m24c ? (u32) sizeof(struct M24c) : mdSaveMemory(&size) ? (u32) size : 0;
+	return mdC2 ? 0 : md.cart.m24c ? (u32) sizeof(struct M24c) : mdSaveMemory(&size) ? (u32) size : 0;
 }
 
 // The rows of the picture being drawn that a state keeps: those drawn on since the frame began.
@@ -2331,6 +2379,9 @@ static size_t stateBase(void) {
 	}
 	if (mdPicoKeyboard) {
 		size += sizeof(picoKeyboard);
+	}
+	if (mdC2) {
+		size += sizeof(c2);
 	}
 	return size;
 }
@@ -2501,10 +2552,14 @@ void mdStateSave(u8* state) {
 		memcpy(at, &picoKeyboard, sizeof(picoKeyboard));
 		at += sizeof(picoKeyboard);
 	}
+	if (mdC2) {
+		memcpy(at, &c2, sizeof(c2));
+		at += sizeof(c2);
+	}
 	size_t size;
 	if (md.cart.m24c) {
 		memcpy(at, md.cart.m24c, sizeof(struct M24c));
-	} else if (mdSaveMemory(&size)) {
+	} else if (md.cart.ram && mdSaveMemory(&size)) {
 		memcpy(at, md.cart.ram, size);
 	}
 	at += cartRamBytes();
@@ -2613,6 +2668,11 @@ bool mdStateLoad(const u8* state, size_t size) {
 		memcpy(&picoKeyboard, at, sizeof(picoKeyboard));
 		at += sizeof(picoKeyboard);
 	}
+	if (mdC2) {
+		memcpy(&c2, at, sizeof(c2));
+		at += sizeof(c2);
+		c2Loaded();
+	}
 	if (md.cart.m24c) {
 		memcpy(md.cart.m24c, at, sizeof(struct M24c));
 	} else if (md.cart.ram) {
@@ -2687,6 +2747,9 @@ void mdSetPicoKeyboard(int mode) {
 	picoKeyboardMode = mode;
 }
 
+static bool loadingC2;
+static double c2Crystal;
+
 bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	void (*psgSample)(double) = md.psgSample;
 	void (*opn2Sample)(double, double) = md.opn2Sample;
@@ -2702,10 +2765,11 @@ bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	}
 	// (The one game whose region the rearranged ROM would change isn't one of those rearranged.)
 	md.mega32X = loading32x;
-	mdPico = !md.mega32X && (picoMode == 1 || (!picoMode && picoIdentify(rom, size)));
+	mdC2 = loadingC2;
+	mdPico = !mdC2 && !md.mega32X && (picoMode == 1 || (!picoMode && picoIdentify(rom, size)));
 	mdPicoKeyboard = mdPico && (picoKeyboardMode == 1 || (!picoKeyboardMode && picoKeyboardIdentify(rom, size)));
 	md.region = (u8) (region >= 0 ? region : md.mega32X ? identifyRegion32x(rom, size) : identifyRegion(rom, size, name));
-	md.frequency = md.region == MD_PAL ? 4433618.75 * 12.0 : 315.0 / 88.0 * 1000000.0 * 15.0;
+	md.frequency = mdC2 && c2Crystal ? c2Crystal : md.region == MD_PAL ? 4433618.75 * 12.0 : 315.0 / 88.0 * 1000000.0 * 15.0;
 	// With a 32X the 68000 lets the parts it doesn't talk to all the time catch up less often.
 	md.cpu.minCyclesBetweenSyncs = md.mega32X ? 14 : 0;
 
@@ -2714,7 +2778,7 @@ bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	memcpy(image, rom, size);
 	if (md.mega32X) {
 		identifyStorage32x(image, size);
-	} else {
+	} else if (!mdC2) {
 		identifyStorage(image, &size);
 	}
 	c->romSize = (u32) (size >> 1);
@@ -2745,6 +2809,13 @@ bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	plugMice();
 	mdPower(false);
 	return true;
+}
+
+bool mdLoadC2(const u8* rom, size_t size, double crystal) {
+	loadingC2 = true, c2Crystal = crystal;
+	bool const ok = mdLoad(rom, size, "", MD_NTSC_U);
+	loadingC2 = false;
+	return ok;
 }
 
 bool mdLoad32x(const u8* rom, size_t size, const char* name, const u8* vectors, const u8* master, const u8* slave, int region) {
@@ -2875,6 +2946,7 @@ bool mdLoadCartMdPlus(const u8* rom, size_t size, const char* name, struct Compa
 void mdUnload(void) {
 	mdRenderStop();
 	mdPico = mdPicoKeyboard = false;
+	c2Unload();
 	if (md.megasd.disc && !(md.megaCD && mcd.disc == md.megasd.disc)) {
 		compactDiscClose(md.megasd.disc);
 	}

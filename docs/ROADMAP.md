@@ -12,7 +12,7 @@ Each step ends with its part matching ares in `tools/gate.sh` or a test of its o
    TMSS, save states; beyond ares, the Team Player and 4-Way Play, the Menacer and Justifier, the
    XE-1AP, the Activator, the Action Replay and lock-on cartridges, the Pico's pen and pages, and a
    choice of FM chip (the first consoles' YM2612 with its DAC's crossover distortion, or the later
-   YM3438), and the Keyboard Pico. Done; left: the Game Genie cart (no ROM here to test it with).
+   YM3438), the Keyboard Pico, and the System C and C2 arcade boards. Done; left: the Game Genie cart (no ROM here to test it with).
    **SG-1000** (ares's own small core, with the TMS9918), the SC-3000's keyboard and tape (played and
    recorded), the SF-7000 with its disk drive, the Othello Multivision and the Terebi Oekaki tablet are
    done too; left: the arcade board.
