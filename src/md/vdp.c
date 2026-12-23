@@ -2705,14 +2705,30 @@ static void lineDma(void) {
 	md.bus.acquired &= ~(u32) MD_BUS_VDPDMA;
 }
 
+// What Exact left when the Mode changed: the FIFO's writes, without the delays only its slots count down, and
+// the rest of a DMA (its word already read is read again).
+static void lineTakeOver(void) {
+	v.dma.preload = 0;
+	while (!fifoEmpty()) {
+		for (unsigned n = 0; n < 4; ++n) {
+			v.fifo.slots[n].latency = 0;
+		}
+		fifoRun();
+	}
+	if (v.command.pending && !v.dma.wait) {
+		v.dma.read = v.dma.mode == 2 || (v.dma.mode == 3 && v.dma.read);
+		lineDma();
+	}
+}
+
 // Up to md.vdpUntil, by events.
 static void lineRun(void) {
 	while (true) {
 		bool wide = v.latch.displayWidth;
 		u64 scalar = md.vdpThread.scalar;
 		if (v.pc != 1 && v.pc != 2) {
-			while (!fifoEmpty()) {  // (what Exact left in it)
-				fifoRun();
+			if (!fifoEmpty() || v.dma.active || (v.command.pending && !v.dma.wait)) {
+				lineTakeOver();
 			}
 			v.latch.displayWidth = v.io.displayWidth;
 			v.latch.clockSelect = v.io.clockSelect;
