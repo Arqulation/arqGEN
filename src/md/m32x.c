@@ -891,6 +891,15 @@ static void rebase(void) {
 // The clocks put back at frames' ends while the SH-2s ran (a status read of theirs ran the VDP to one).
 static u64 putBack;
 
+// The two words fetched last, again from memory: only Exact keeps them, and takes the word at PC from them
+// where that is the second. What Balanced or Fast left there would be run as an instruction.
+static void fetchAgain(void) {
+	for (unsigned n = 0; n < 2; ++n) {
+		const u32 at = CPU[n].PC & ~3u;
+		CPU[n].IBuffer = sh2JitFetchWord(&CPU[n], at) << 16 | sh2JitFetchWord(&CPU[n], at | 2);
+	}
+}
+
 void m32xSync(void) {
 	if (shRunning) {
 		return;
@@ -899,6 +908,7 @@ void m32xSync(void) {
 		sh2SlaveSettle();
 		sh2CachePurge(&CPU[0]);
 		sh2CachePurge(&CPU[1]);
+		fetchAgain();
 		modeSet();
 	}
 	while (m32x.thread.clock < md.cpuThread.clock) {
@@ -1070,7 +1080,8 @@ static __attribute__((cold)) void busLoaded(void) {
 	i64 at = SH7095_mem_timestamp;
 	SH7095_mem_timestamp = (i32) (at < t - NEAR ? t - NEAR : at > t + NEAR ? t + NEAR : at);
 	// The bus is locked only inside a TAS.B, from its read to its write, and a state holds whole
-	// instructions (sh2SlaveSettle). A lock left on would hold the SH-2s' DMA off for good.
+	// instructions (sh2SlaveSettle). A lock left on would hold the SH-2s' DMA off for good. (Its place in
+	// a state has the mode instead: stateBus.)
 	SH7095_BusLock = 0;
 	// (SH7095_DB, the last value on the data bus, can be any 32 bits.)
 }
@@ -1078,11 +1089,22 @@ static __attribute__((cold)) void busLoaded(void) {
 static void stateBus(struct M32xState* sm, bool load) {
 	m32xStateBytes(sm, load, &SH7095_mem_timestamp, sizeof(u32));
 	m32xStateBytes(sm, load, &SH7095_DB, sizeof(u32));
-	m32xStateBytes(sm, load, &SH7095_BusLock, sizeof(u32));
+	// The mode it was saved in, 1 up (0: a state from before it was kept), where the bus's lock was, always 0.
+	u32 mode = (u32) setUp + 1;
+	m32xStateBytes(sm, load, &mode, sizeof(u32));
 	sh2StateAction(&CPU[0], sm, load);
 	sh2StateAction(&CPU[1], sm, load);
 	if (load) {
 		busLoaded();
+		// Balanced and Fast leave lines in the caches that memory has moved on from, which Exact would run:
+		// another mode's state starts with them empty, as a change of mode does (m32xSync).
+		if (mode && mode != (u32) setUp + 1) {
+			sh2CachePurge(&CPU[0]);
+			sh2CachePurge(&CPU[1]);
+		}
+		if (mode != (u32) setUp + 1) {
+			fetchAgain();
+		}
 	}
 }
 
@@ -1099,6 +1121,10 @@ void m32xStateLoad(const u8* at) {
 	static u16 before[0x20000];
 	void (*pwmSample)(double, double) = m32x.pwmSample;
 	struct M32xState sm = {(u8*) at};
+	if (setUp != arq_genMode) {
+		sh2SlaveSettle();
+		modeSet();  // (now, so that a state of the same mode goes on with its caches)
+	}
 	m32xStateBytes(&sm, true, &m32x, sizeof(m32x));
 	m32x.pwmSample = pwmSample;
 	memcpy(before, m32xSdram, sizeof(m32xSdram));
