@@ -49,7 +49,7 @@ static struct {
 		u8 port, command, status, track, sector, data, step, head;
 		u8 drq, stage, id[6];
 		u16 count;
-		i64 due;
+		i64 due, ready;         // (and when the drive is up to speed: its index hole seen twice since it started)
 	} disk;
 	u8 diskRam[1024], tapeRam[1024];
 	u8 ram[0x10000], more[0x10000];
@@ -250,6 +250,10 @@ static bool diskTurns(void) {
 	return diskIn() && (adam.disk.port & 0x60) == 0x60;
 }
 
+static bool diskReady(void) {
+	return diskTurns() && adam.node[DISK].clock >= adam.disk.ready;
+}
+
 static u8* diskSector(u8 id) {  // (in the image as on the disk: the drive's own program does the interleaving)
 	u32 const side = mediaSize == DISK2_SIZE && !(adam.disk.port & 0x10) ? DISK_SIZE : 0;  // (one after the other)
 	return media + side + (adam.disk.head * SECTORS + id - 1u) * SECTOR_BYTES;
@@ -295,7 +299,7 @@ static void diskRun(void) {
 		i64 const now = adam.disk.due;
 		static const u16 steps[4] = { 6000, 12000, 20000, 30000 };
 		u8 const command = adam.disk.command;
-		if (adam.disk.stage >= READ_FINDS && !diskTurns()) {
+		if (adam.disk.stage >= READ_FINDS && !diskReady()) {
 			diskDone(S_NOT_READY);
 			return;
 		}
@@ -323,7 +327,7 @@ static void diskRun(void) {
 			break;
 		}
 		case SEEK_ENDS:
-			diskDone(command & 4 && (adam.disk.track != adam.disk.head || !diskTurns()) ? S_MISSING : 0);
+			diskDone(command & 4 && (adam.disk.track != adam.disk.head || !diskReady()) ? S_MISSING : 0);
 			break;
 		case READ_FINDS: case WRITE_FINDS:
 			adam.disk.count = 0;
@@ -428,7 +432,7 @@ static void diskCommand(u8 command) {
 		adam.disk.stage = STEPS;
 		return;
 	}
-	if (!diskTurns()) {
+	if (!diskReady()) {
 		diskDone(S_NOT_READY);
 		return;
 	}
@@ -463,7 +467,7 @@ static void diskCommand(u8 command) {
 }
 
 static u8 diskStatus(void) {
-	u8 status = (u8) (adam.disk.status | (diskTurns() ? 0 : S_NOT_READY));
+	u8 status = (u8) (adam.disk.status | (diskReady() ? 0 : S_NOT_READY));
 	if (adam.disk.command < 0x80) {
 		status &= (u8) ~(S_INDEX | S_TRACK0);
 		status |= diskTurns() && adam.node[DISK].clock % TURN < 4000 ? S_INDEX : 0;
@@ -650,6 +654,9 @@ static void diskOut(unsigned port, u8 data, u8 driven) {
 	(void) driven;
 	if (port == 0) {
 		diskRun();
+		if ((data & 0x60) == 0x60 && (adam.disk.port & 0x60) != 0x60) {
+			adam.disk.ready = (adam.node[DISK].clock / TURN + 2) * TURN;
+		}
 		adam.disk.port = data;
 	}
 }
