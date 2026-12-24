@@ -61,6 +61,9 @@ static inline void cpuStep(u32 clocks) {
 	if (sg.psgThread.clock < sg.cpuThread.clock) {
 		psgRun();
 	}
+	if (adamOn) {
+		adamRun();
+	}
 }
 
 // The cartridge. True if it answers at the address.
@@ -464,6 +467,9 @@ void sgPower(void) {
 	sg.threads[place++] = &sg.cpuThread;
 	sg.threads[place++] = &sg.vdpThread;
 	sg.threads[place++] = &sg.psgThread;
+	if (adamOn) {
+		sg.threads[place++] = adamPower();
+	}
 	for (u32 n = 0; n < place; ++n) {
 		sg.threads[n]->clock = n;
 	}
@@ -493,7 +499,7 @@ static u32 drawnRows(u32 first, u32 last) {
 // (with an SF-7000, its own after them, the disk too)
 size_t sgStateSize(void) {
 	return sizeof(struct StateHeader) + sizeof(sg) + (sg.cart.ram ? sg.cart.ramSize : 0) + (size_t) drawnRows(sg.drawnFirst, sg.drawnLast) * SG_SCREEN_WIDTH * sizeof(u32) +
-	       sf7000StateSize() + (sg.model == SG_COLECO ? colecoStateSize() : 0);
+	       sf7000StateSize() + (sg.model == SG_COLECO ? colecoStateSize() : 0) + adamStateSize();
 }
 
 void sgStateSave(u8* state) {
@@ -513,7 +519,10 @@ void sgStateSave(u8* state) {
 		sf7000StateSave(at);
 	}
 	if (sg.model == SG_COLECO) {
-		colecoStateSave(at);
+		at = colecoStateSave(at);
+	}
+	if (adamOn) {
+		adamStateSave(at);
 	}
 }
 
@@ -524,7 +533,7 @@ bool sgStateLoad(const u8* state, size_t size) {
 	}
 	memcpy(&h, state, sizeof(h));
 	if (memcmp(h.magic, "armGEN", 7) || h.size != size || h.ram != (sg.cart.ram ? sg.cart.ramSize : 0) || h.rows > SG_SCREEN_HEIGHT ||
-	    size != sizeof(h) + sizeof(sg) + h.ram + (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32) + sf7000StateSize() + (sg.model == SG_COLECO ? colecoStateSize() : 0)) {
+	    size != sizeof(h) + sizeof(sg) + h.ram + (size_t) h.rows * SG_SCREEN_WIDTH * sizeof(u32) + sf7000StateSize() + (sg.model == SG_COLECO ? colecoStateSize() : 0) + adamStateSize()) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
@@ -567,6 +576,10 @@ bool sgStateLoad(const u8* state, size_t size) {
 	}
 	if (sg.model == SG_COLECO) {
 		colecoStateLoad(at);
+		at += colecoStateSize();
+	}
+	if (adamOn) {
+		adamStateLoad(at);
 	}
 	return true;
 }
@@ -739,6 +752,12 @@ bool sgSetTape(const u8* data, size_t size, bool wav) {
 	return true;
 }
 
+static bool adamNext;
+
+void sgSetAdam(bool on) {
+	adamNext = on;
+}
+
 void sgSetModel(int which) {
 	model = which;
 }
@@ -757,6 +776,10 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 		return false;
 	}
 	if (sg.model == SG_COLECO && !colecoBiosSet()) {
+		return false;
+	}
+	bool const computer = sg.model == SG_COLECO && adamNext;
+	if (computer && (!adamRomsSet() || !adamMedia(size))) {
 		return false;
 	}
 	sg.region = (u8) (region == SG_PAL ? SG_PAL : SG_NTSC);
@@ -780,7 +803,10 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 		ram = 8192;
 	}
 	if (sg.model == SG_COLECO) {
-		colecoInsert(size, digest);
+		colecoInsert(computer ? 0x8000 : size, digest);
+	}
+	if (computer) {
+		adamInsert(rom, size);
 	}
 	if (ram) {
 		sg.cart.ramSize = ram;
@@ -803,6 +829,7 @@ bool sgLoad(const u8* rom, size_t size, int region) {
 void sgUnload(void) {
 	recording = false;
 	sf7000Unload();
+	adamUnload();
 	free(sg.tape.high);
 	free(sg.cart.rom);
 	free(sg.cart.ram);

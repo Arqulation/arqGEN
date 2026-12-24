@@ -19,6 +19,7 @@
 #include "../src/ms/ms.h"
 #include "../src/sg/sg.h"
 
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -863,6 +864,19 @@ int main(int argc, char** argv) {
 				fclose(f);
 			}
 			sgSetColecoBios(bios, got);
+			// ADAM=directory: the game a tape or a disk for the Adam, whose chips are the files there.
+			DIR* chips = getenv("ADAM") ? opendir(getenv("ADAM")) : NULL;
+			for (struct dirent* e; chips && (e = readdir(chips));) {
+				char name[4096];
+				static u8 chip[0x8000];
+				snprintf(name, sizeof(name), "%s/%s", getenv("ADAM"), e->d_name);
+				FILE* c = fopen(name, "rb");
+				if (c) {
+					adamRom(chip, fread(chip, 1, sizeof(chip), c));
+					fclose(c);
+				}
+			}
+			sgSetAdam(chips);
 			colecoWaits = !getenv("NOWAIT");
 		}
 		sgSetModel(!strcmp(argv[1], "sc") ? SG_SC3000 : argv[1][1] == 'o' ? SG_COLECO : SG_SG1000);

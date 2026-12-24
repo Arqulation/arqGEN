@@ -268,6 +268,29 @@ void colecoOut(u16 address, u8 data);
 void colecoVdpLine(bool line);
 double colecoAySample(void);
 
+// adam.c: Coleco's Adam, a ColecoVision as a computer.
+enum { ADAM_KEY_ROWS = 13 };
+extern bool adamOn;
+extern u16 adamKeys[ADAM_KEY_ROWS];  // the keys held in each row of its keyboard, set by the frontend: bit n for column n
+// One of its nine ROM chips, told by its CRC-32 (false if it's none of them), for games loaded from now on; it
+// needs them all, and the ColecoVision's BIOS.
+bool adamRom(const u8* data, size_t size);
+bool adamRomsSet(void);
+bool adamMedia(size_t size);         // whether something of this size is a data pack (256 KiB) or a disk (160 KiB)
+void sgSetAdam(bool on);             // ColecoVision games loaded from now on are those
+void adamInsert(const u8* data, size_t size);
+void adamUnload(void);
+struct Thread* adamPower(void);
+void adamRun(void);
+u8 adamRead(u16 address);
+void adamWrite(u16 address, u8 data);
+bool adamIn(u16 address, u8* data);
+bool adamOut(u16 address, u8 data);
+u32 adamStateSize(void);
+void adamStateSave(u8* to);
+void adamStateLoad(const u8* from);
+u8 colecoBiosRead(u16 address);
+
 // vdp.c
 void sgVdpRun(void);
 void sgVdpPower(void);

@@ -36,6 +36,10 @@ void sgSetColecoBios(const u8* rom, size_t size) {
 	}
 }
 
+u8 colecoBiosRead(u16 address) {
+	return bios[address & 0x1fff];
+}
+
 bool colecoBiosSet(void) {
 	return biosSet;
 }
@@ -293,6 +297,9 @@ static void cartWrite(u16 address, u8 data) {
 }
 
 u8 colecoRead(u16 address) {
+	if (adamOn) {
+		return adamRead(address);
+	}
 	if (address >= 0x8000) {
 		return cartRead(address & 0x7fff);
 	}
@@ -306,6 +313,10 @@ u8 colecoRead(u16 address) {
 }
 
 void colecoWrite(u16 address, u8 data) {
+	if (adamOn) {
+		adamWrite(address, data);
+		return;
+	}
 	if (address >= 0x8000) {
 		cartWrite(address & 0x7fff, data);
 		return;
@@ -388,6 +399,10 @@ void colecoTick(void) {
 
 u8 colecoIn(u16 address) {
 	address &= 0xff;
+	u8 data;
+	if (adamOn && adamIn(address, &data)) {
+		return data;
+	}
 	switch (address >> 5) {
 	case 2:
 		return address == 0x52 ? colecoAyLoad(&coleco.ay, coleco.ay.address) : 0xff;
@@ -401,6 +416,9 @@ u8 colecoIn(u16 address) {
 
 void colecoOut(u16 address, u8 data) {
 	address &= 0xff;
+	if (adamOn && adamOut(address, data)) {
+		return;
+	}
 	switch (address >> 5) {
 	case 2:
 		if (address == 0x50) {
