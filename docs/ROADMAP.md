@@ -16,6 +16,9 @@ Each step ends with its part matching ares in `tools/gate.sh` or a test of its o
    **SG-1000** (ares's own small core, with the TMS9918), the SC-3000's keyboard and tape (played and
    recorded), the SF-7000 with its disk drive, the Othello Multivision and the Terebi Oekaki tablet are
    done too; left: the arcade board.
+   **ColecoVision**, with its Super Action controllers, wheel and roller, and Coleco's **Adam**: its
+   keyboard, data packs and disks (160 and 320 KiB), each part's processor running its own ROM. Done;
+   left: the Adam's second disk drive, 1.44 MB disks, its own cartridges and what it prints.
 3. **Mega CD.** The second 68000, the CD drive and its controller, the graphics ASIC, PCM, CD
    audio. Discs as cue sheets (BIN, ISO, WAV, Ogg Vorbis, FLAC or MP3 tracks), CHD and m3u lists,
    changed from the frontend's menu; backup RAM per game or per BIOS, and the RAM cartridge, and
