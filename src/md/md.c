@@ -189,6 +189,8 @@ static inline void cpuStep(u32 clocks) {
 
 // Balanced: the clock before which the 68000 runs on alone (0: it doesn't). Not in a state.
 static u64 catchAt;
+// Whether an interrupt may come with that event: no recompiled block is to run on past it (jit68Block).
+static bool irqNear;
 // Balanced and Fast: whether readPages (below) are made for what the cartridge maps now.
 static bool pagesMade;
 // Balanced and Fast: the clocks the 68000 has taken that the rest hasn't been told of yet (cpuPay).
@@ -257,6 +259,7 @@ static void catchUp(void) {
 		u64 const timer = c2TimerClock();  // (an interrupt there)
 		catchAt = timer < catchAt ? timer : catchAt;
 	}
+	irqNear = arq_genMode != MODE_EXACT && mdVdpIrqNear();
 }
 
 // The 68000's clock moved on, and the parts behind it catch up.
@@ -1669,15 +1672,23 @@ static inline bool interruptDue(void) {
 	       || (p >> MD_IRQ_PICO & 1 && m68k.r.i < 3) || (p >> MD_IRQ_EXTERNAL & 1 && m68k.r.i < 2) || (p >> MD_IRQ_FM & 1 && m68k.r.i < 2);
 }
 
+// The 68000's clocks before the next event.
+static u32 clocksAhead(void) {
+	u64 ahead = catchAt > md.cpuThread.clock ? (catchAt - md.cpuThread.clock) / md.cpuThread.scalar : 0;
+	return ahead < 0x10000 ? (u32) ahead : 0x10000;
+}
+
 // Balanced and Fast: the recompiler's block at the 68000's next instruction, compiled if it isn't yet; NULL
-// for the interpreter (an interrupt to take first, or nothing there the recompiler knows).
+// for the interpreter (an interrupt to take first, or nothing there the recompiler knows, or a block that
+// would run past an interrupt about to come: a game that waits for the blanking's flag may count on the
+// interrupt within a few instructions of it).
 static const a64ins* jit68Block(u32 from) {
 	if (!m68kJitOn || interruptDue() || m68k.r.stop || m68k.r.t || md.trace || !pagesMade) {
 		return NULL;
 	}
 	struct Jit68Block* b = &jit68Table[(from & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];  // (the PC's 32 bits kept)
 	jit68Entered(b, from);
-	return b->code;
+	return irqNear && b->clocks > clocksAhead() ? NULL : b->code;
 }
 
 // ARQ_GEN_JITCHECK: a block run on the interpreter too, from the same state, when it touched only RAM and
@@ -1726,9 +1737,10 @@ static void jit68Checked(const a64ins* code, u32 from) {
 static void jit68Run(const a64ins* code, u32 from, bool checking) {
 	jit68Stop = 0;
 	jit68LinkSite = NULL;
-	// (linked blocks run on until the next event; checking, one block at a time)
-	u64 ahead = catchAt > md.cpuThread.clock ? (catchAt - md.cpuThread.clock) / md.cpuThread.scalar : 0;
-	jit68Limit = checking ? 0 : ahead < 0x10000 ? (u32) ahead : 0x10000;
+	// (linked blocks run on until the next event, or where an interrupt may come with it, while any block
+	// ends before it; checking, one block at a time)
+	u32 ahead = clocksAhead(), whole = irqNear ? JIT68_LINKED : 0;
+	jit68Limit = checking || ahead < whole ? 0 : ahead - whole;
 	if (checking) {
 		jit68Checked(code, from);
 	} else {
@@ -1794,6 +1806,7 @@ void mdRunFrame(void) {
 
 void mdPower(bool reset) {
 	catchAt = 0;
+	irqNear = false;
 	waited = mdSoundDue = 0;
 	plainCart = !md.megaCD && !md.mega32X && md.cart.board == MD_BOARD_STANDARD && !md.cart.replayRom && !md.cart.upmem;
 	mdPagesLost();
@@ -2612,6 +2625,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 		}
 	}
 	catchAt = 0;
+	irqNear = false;
 	mdVdpUnsettle();
 	replayPatch(false);  // the ROM as it was, for the state's own patches
 	struct Md live = md;

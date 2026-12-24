@@ -592,6 +592,7 @@ void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const
 void mdDrawLineLive(const struct MdLine* l);
 void mdVdpRun(void);
 void mdVdpSync(void);
+bool mdVdpIrqNear(void);
 void mdVdpPower(bool reset);
 void mdPsgRunTo(u64 until);
 // The same PSG sample given count times (in place of md.psgSample's, where it is set as well).

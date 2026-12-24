@@ -37,8 +37,9 @@
 #endif
 
 // JIT68_ROUND: how much is compiled before every block goes (jit68Entered), in instructions, a block's entry
-// and exit counted as JIT68_AROUND of them. JIT68_CODE holds two such rounds of either machine's code.
-enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 24 << 20, JIT68_LINKS = 1 << 15, JIT68_ROUND = 1 << 16, JIT68_AROUND = 4 };
+// and exit counted as JIT68_AROUND of them. JIT68_LINKED: the most clocks in a block that is linked to.
+// JIT68_CODE holds two such rounds of either machine's code.
+enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 24 << 20, JIT68_LINKS = 1 << 15, JIT68_ROUND = 1 << 16, JIT68_AROUND = 4, JIT68_LINKED = 512 };
 
 struct Jit68Block {
 	u32 address;
@@ -46,6 +47,7 @@ struct Jit68Block {
 	a64ins* code;    // NULL: the interpreter's (nothing it knows there)
 	a64ins* body;    // past the entry's saving of registers: where links jump to
 	u8 count;        // instructions
+	u16 clocks;      // and their clocks (each way's, where they branch; not the waits for memory)
 	// From RAM: its pieces, and their writes (jit68PieceWrites) summed when it was compiled.
 	bool ram;
 	u16 firstPiece, lastPiece;
@@ -231,6 +233,7 @@ struct Jit68Ctx {
 	bool banked;    // code from the 32X's ROM bank
 	bool fail;      // a word of code that can't be read
 	bool accessed;  // the instruction reached memory (and may have reached past it)
+	u32 clocks;     // the block's so far
 	u32 owing;      // clocks not yet added to owed: added before anything reads it or the code branches
 };
 
@@ -297,6 +300,7 @@ static void jit68Call(struct Jit68Ctx* x, const void* function) {
 
 static void jit68Cycles(struct Jit68Ctx* x, u32 clocks) {
 	x->owing += clocks;
+	x->clocks += clocks;
 }
 
 // A value cut to its size: zero-extended.
@@ -1234,6 +1238,7 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 	b->code = entry;
 	b->body = body;
 	b->count = (u8) count;
+	b->clocks = (u16) (x.clocks < 0xffff ? x.clocks : 0xffff);
 	b->ram = x.ram;
 	b->firstPiece = x.firstPiece, b->lastPiece = x.lastPiece;
 	b->banked = x.banked;
@@ -1252,7 +1257,7 @@ static void jit68LinkMade(void) {
 		return;
 	}
 	struct Jit68Block* to = &jit68Table[(jit68LinkTo & 0xffffff) >> 1 & ((1 << JIT68_TABLE_BITS) - 1)];
-	if (to->address != jit68LinkTo || !to->code || !jit68Current(to) || to->entered != jit68Replays) {
+	if (to->address != jit68LinkTo || !to->code || to->clocks > JIT68_LINKED || !jit68Current(to) || to->entered != jit68Replays) {
 		return;
 	}
 	unsigned list = jit68ListOf(to);

@@ -2807,6 +2807,17 @@ void mdVdpRun(void) {
 	md.active = active;
 }
 
+// Whether the VDP may raise an interrupt at its next event or soon after it: a line interrupt due at the next
+// line, or the frame's (from the line before it on: it comes a little after the blanking's flag).
+bool mdVdpIrqNear(void) {
+	if (v.irq.vblank.enable || mdC2) {
+		if (v.state.vblank ? v.irq.vblank.transitioned || v.irq.delay : vcounter() == (v30() ? 0x0ef : 0x0df)) {
+			return true;
+		}
+	}
+	return v.irq.hblank.enable && !v.state.vblank && (v.irq.hblank.counter == 0 || v.irq.delay);
+}
+
 // The VDP brought to where ares would have it, before anything else looks at it or changes it, and kept
 // in step until it is quiet again.
 void mdVdpSync(void) {
