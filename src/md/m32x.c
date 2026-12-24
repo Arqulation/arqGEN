@@ -882,7 +882,8 @@ static void rebase(void) {
 			m32x.dmaAt[n] -= shift;
 		}
 	}
-	m32x.fillUntil = m32x.fillUntil > shift ? m32x.fillUntil - shift : 0;
+	// (not put up to 0 once it has passed: a CPU can be a little behind, at a time below that)
+	m32x.fillUntil = m32x.fillUntil > INT32_MIN + shift ? m32x.fillUntil - shift : INT32_MIN;
 	m32x.shTs = shEnd = 0;
 	sh2SlaveSettle();  // (as a state saved here has it)
 }
