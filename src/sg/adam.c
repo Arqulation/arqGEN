@@ -18,7 +18,7 @@
 // RAM by itself, the keyboard, the printer, the tape drive and the disk drive. Each runs its own program here, at 1 MHz.
 
 enum { MASTER, KEYBOARD, PRINTER, TAPE, DISK, NODES };
-enum { ROM_WORDS1, ROM_WORDS2, ROM_WORDS3, ROM_EOS, ROM_MASTER, ROM_KEYBOARD, ROM_PRINTER, ROM_TAPE, ROM_DISK, ROMS };
+enum { ROM_WORDS1, ROM_WORDS2, ROM_WORDS3, ROM_EOS, ROM_MASTER, ROM_KEYBOARD, ROM_PRINTER, ROM_TAPE, ROM_DISK, ROM_DISK2, ROMS };
 enum { NET_CLOCK = 1000000, NET_SLICE = 8 };
 
 bool adamOn;
@@ -38,6 +38,12 @@ static struct {
 	struct {
 		i64 at, seen;           // where the head is, in microseconds at the slow speed, and when it was there
 		u8 port, back, track;
+		struct {
+			i64 from;           // where the bit being written starts
+			u16 shift, count;
+			u8 level, one, bits;
+			u8 data[1024];
+		} write;
 	} tape;
 	struct {                    // the WD2793 and the drive
 		u8 port, command, status, track, sector, data, step, head;
@@ -50,7 +56,7 @@ static struct {
 	u8 buffer[6250];            // the track or sector being written
 } adam;
 
-static u8 roms[0xd000];
+static u8 roms[0xe000];
 static u32 romsSet;
 static const struct {
 	u32 crc;
@@ -59,13 +65,13 @@ static const struct {
 } romChips[ROMS] = {
 	{ 0x565b364a, 0x2000, 0x0000 }, { 0x44a1cff4, 0x2000, 0x2000 }, { 0x77657b90, 0x2000, 0x4000 }, { 0xef6403c5, 0x4000, 0x6000 },
 	{ 0x035a7a3d, 0x800, 0xa000 }, { 0xef204746, 0x800, 0xa800 }, { 0xe8db783b, 0x800, 0xb000 }, { 0x6b9ea1cf, 0x800, 0xb800 },
-	{ 0x4b0b7143, 0x1000, 0xc000 },
+	{ 0x4b0b7143, 0x1000, 0xc000 }, { 0xdcd865b3, 0x1000, 0xd000 },
 };
 
-static u8* media;               // the tape's 256 KiB, or the disk's 160 KiB
+static u8* media;               // the tape's 256 KiB, or the disk's 160 KiB, or 320 on both sides
 static size_t mediaSize;
 static bool mediaTape;
-enum { TAPE_SIZE = 0x40000, DISK_SIZE = 0x28000 };
+enum { TAPE_SIZE = 0x40000, DISK_SIZE = 0x28000, DISK2_SIZE = 0x50000 };
 
 bool adamRom(const u8* data, size_t size) {
 	u32 crc = ~0u;
@@ -89,58 +95,89 @@ bool adamRom(const u8* data, size_t size) {
 }
 
 bool adamRomsSet(void) {
-	return romsSet == (1u << ROMS) - 1;
+	return !(~romsSet & ((1u << ROM_DISK2) - 1));  // (all but the drive for both sides')
 }
 
 bool adamMedia(size_t size) {
-	return size == TAPE_SIZE || size == DISK_SIZE;
+	return size == TAPE_SIZE || size == DISK_SIZE || (size == DISK2_SIZE && romsSet >> ROM_DISK2 & 1);
 }
 
 // --- The tape: two tracks, each block of 1 KiB between marks, a bit in 70 us: the level turns at each, and after 31 us in a 1 ---
 
 enum { TRACK_LEAD = 2753, BLOCK_BYTES = 10 + 21 + 1 + 1024 + 21 + 1 + 2 + 922 + 2, TRACK_BLOCKS = 131,
 	TRACK_BYTES = TRACK_LEAD + TRACK_BLOCKS * BLOCK_BYTES, BIT_TIME = 70, BIT_TURN = 31, BYTE_TIME = BIT_TIME * 8 };
-static u8 track[2][TRACK_BYTES], trackHigh[2][TRACK_BYTES];  // the bytes, and whether the level is high before each
+
+// The block the head is over, as the tape has it, made from the image as the head gets to it.
+static struct {
+	bool known;                 // whether .starts is of the image as it is now
+	u8 starts[2][TRACK_BLOCKS]; // whether the level is high before each block
+	int track, block;           // the one below (-1: none)
+	u8 bytes[BLOCK_BYTES], high[BLOCK_BYTES];  // its bytes, and whether the level is high before each
+} head = { .block = -1 };
 
 static u8* put(u8* to, u8 data, unsigned count) {
 	memset(to, data, count);
 	return to + count;
 }
 
-static void tapeMake(void) {
-	for (unsigned t = 0; t < 2; ++t) {
-		u8* to = put(track[t], 0, TRACK_LEAD);
-		for (unsigned n = 0; n < TRACK_BLOCKS; ++n) {
-			// The first track has the image's second half. The second's halves are swapped; each ends with three blocks again.
-			u32 const block = t == 0 ? 128 + (n < 128 ? n : n - 3) : n < 64 ? 64 + n : n < 128 ? n - 64 : n - 128 + 61;
-			const u8* const from = media + block * 1024;
-			u8 const mark[10] = { 0x16, 'H', 'E', 0, (u8) n, 0xff, (u8) ~n, 0, 0x80, 0xf4 };
-			u16 sum = 0;
-			memcpy(to, mark, sizeof(mark));
-			to = put(to + sizeof(mark), 0, 21);
-			*to++ = 0x16;
-			for (unsigned i = 0; i < 1024; ++i) {
-				sum = (u16) (sum + from[i]);
-				*to++ = from[i];
+// The first track has the image's second half. The second's halves are swapped; each ends with three blocks again.
+static u8* tapeBlock(unsigned t, unsigned n) {
+	return media + 1024 * (t == 0 ? 128 + (n < 128 ? n : n - 3) : n < 64 ? 64 + n : n < 128 ? n - 64 : n - 128 + 61);
+}
+
+static void blockMake(u8* to, unsigned t, unsigned n) {
+	const u8* const from = tapeBlock(t, n);
+	u8 const mark[10] = { 0x16, 'H', 'E', 0, (u8) n, 0xff, (u8) ~n, 0, 0x80, 0xf4 };
+	u16 sum = 0;
+	memcpy(to, mark, sizeof(mark));
+	to = put(to + sizeof(mark), 0, 21);
+	*to++ = 0x16;
+	for (unsigned i = 0; i < 1024; ++i) {
+		sum = (u16) (sum + from[i]);
+		*to++ = from[i];
+	}
+	to = put(to, 0, 21);
+	*to++ = 0x16;
+	*to++ = (u8) (sum >> 8);
+	*to++ = (u8) sum;
+	put(put(to, 0xaa, 922), 0, 2);
+}
+
+static u8 turns(const u8* bytes, unsigned count) {  // (eight a byte, which don't count, and one more for each 1)
+	u8 all = 0;
+	for (unsigned n = 0; n < count; ++n) {
+		all ^= bytes[n];
+	}
+	return (u8) (__builtin_popcount(all) & 1);
+}
+
+static void headOver(unsigned t, unsigned n) {
+	if (!head.known) {
+		for (unsigned side = 0; side < 2; ++side) {
+			u8 high = 0;
+			for (unsigned i = 0; i < TRACK_BLOCKS; ++i) {
+				head.starts[side][i] = high;
+				blockMake(head.bytes, side, i);
+				high ^= turns(head.bytes, BLOCK_BYTES);
 			}
-			to = put(to, 0, 21);
-			*to++ = 0x16;
-			*to++ = (u8) (sum >> 8);
-			*to++ = (u8) sum;
-			to = put(put(to, 0xaa, 922), 0, 2);
 		}
-		u8 high = 0;
-		for (u32 n = 0; n < TRACK_BYTES; ++n) {
-			trackHigh[t][n] = high;
-			for (u8 bits = track[t][n]; bits; bits &= (u8) (bits - 1)) {
-				high ^= 1;  // (eight turns, which don't count, and one more for each 1)
-			}
-		}
+		head.known = true;
+		head.block = -1;
+	}
+	if (head.block == (int) n && head.track == (int) t) {
+		return;
+	}
+	head.track = (int) t, head.block = (int) n;
+	blockMake(head.bytes, t, n);
+	u8 high = head.starts[t][n];
+	for (unsigned i = 0; i < BLOCK_BYTES; ++i) {
+		head.high[i] = high;
+		high ^= turns(head.bytes + i, 1);
 	}
 }
 
-// Moves the tape to now, and gives the level under the head.
-static bool tapeHigh(void) {
+// Moves the tape to now.
+static void tapeMove(void) {
 	i64 const now = adam.node[TAPE].clock, most = (i64) TRACK_BYTES * BYTE_TIME - 1;
 	if (!(adam.tape.port & 2)) {
 		i64 const by = (now - adam.tape.seen) * (adam.tape.port & 1 ? 4 : 1);
@@ -148,9 +185,50 @@ static bool tapeHigh(void) {
 		adam.tape.at = adam.tape.at < 0 ? 0 : adam.tape.at > most ? most : adam.tape.at;
 	}
 	adam.tape.seen = now;
+}
+
+// The level written turns. What the drive's program writes is a gap of 0s, $16, the 1024 bytes, and after another gap their sum;
+// the image keeps the bytes, once all of a block's are there.
+static void tapeTurns(void) {
+	i64 const since = adam.tape.at - adam.tape.write.from;
+	if (since >= 0 && since < (BIT_TURN + BIT_TIME) / 2) {
+		adam.tape.write.one = 1;
+		return;
+	}
+	bool const lost = since < 0 || since > BIT_TIME * 3 / 2;
+	adam.tape.write.shift = lost ? 0xffff : (u16) (adam.tape.write.shift << 1 | adam.tape.write.one);
+	adam.tape.write.from = adam.tape.at;
+	adam.tape.write.one = 0;
+	if (lost) {
+		adam.tape.write.bits = 0;
+	} else if (!adam.tape.write.bits) {
+		adam.tape.write.bits = adam.tape.write.shift == 0x0016 && adam.tape.write.count < 1024;
+	} else if (++adam.tape.write.bits == 9) {
+		adam.tape.write.bits = 1;
+		adam.tape.write.data[adam.tape.write.count] = (u8) adam.tape.write.shift;
+		if (++adam.tape.write.count == 1024) {
+			i64 const byte = adam.tape.at / BYTE_TIME - TRACK_LEAD;
+			if (byte >= 0) {
+				memcpy(tapeBlock(adam.tape.track, (unsigned) (byte / BLOCK_BYTES)), adam.tape.write.data, 1024);
+				head.known = false;
+			}
+			adam.tape.write.bits = 0;
+		}
+	}
+}
+
+// The level under the head now.
+static bool tapeHigh(void) {
+	tapeMove();
 	u32 const byte = (u32) (adam.tape.at / BYTE_TIME), in = (u32) (adam.tape.at % BYTE_TIME), bit = in / BIT_TIME;
-	u8 const data = track[adam.tape.track][byte];
-	bool high = trackHigh[adam.tape.track][byte] ^ !(bit & 1);
+	u8 data = 0;
+	bool high = !(bit & 1);
+	if (byte >= TRACK_LEAD) {
+		u32 const place = (byte - TRACK_LEAD) % BLOCK_BYTES;
+		headOver(adam.tape.track, (byte - TRACK_LEAD) / BLOCK_BYTES);
+		data = head.bytes[place];
+		high ^= head.high[place];
+	}
 	for (unsigned n = 0; n < bit; ++n) {
 		high ^= data >> (7 - n) & 1;
 	}
@@ -173,7 +251,8 @@ static bool diskTurns(void) {
 }
 
 static u8* diskSector(u8 id) {  // (in the image as on the disk: the drive's own program does the interleaving)
-	return media + (adam.disk.head * SECTORS + id - 1u) * SECTOR_BYTES;
+	u32 const side = mediaSize == DISK2_SIZE && !(adam.disk.port & 0x10) ? DISK_SIZE : 0;  // (one after the other)
+	return media + side + (adam.disk.head * SECTORS + id - 1u) * SECTOR_BYTES;
 }
 
 static i64 diskWhen(i64 from, u32 bytes) {  // the next time so many bytes past the index hole are under the head
@@ -360,7 +439,7 @@ static void diskCommand(u8 command) {
 		adam.disk.due = !there ? from + 5 * TURN : diskWhen(from, (adam.disk.sector - 1u) * SECTOR_LENGTH + (command < 0xa0 ? SECTOR_DATA : SECTOR_ID + 7 + 2));
 	} else if (command < 0xe0) {
 		u32 const at = (u32) (from % TURN) / BYTE, next = at < SECTOR_ID ? 0 : (at - SECTOR_ID) / SECTOR_LENGTH + 1;
-		u8 const n = (u8) (next < SECTORS ? next : 0), id[5] = { 0xfe, adam.disk.head, 0, (u8) (n + 1), 2 };
+		u8 const n = (u8) (next < SECTORS ? next : 0), id[5] = { 0xfe, adam.disk.head, mediaSize == DISK2_SIZE && !(adam.disk.port & 0x10), (u8) (n + 1), 2 };
 		u16 crc = 0xcdb4;  // (of the three marks before)
 		for (unsigned i = 0; i < sizeof(id); ++i) {
 			crc ^= (u16) (id[i] << 8);
@@ -529,12 +608,22 @@ static u8 tapeIn(unsigned port) {
 static void tapeOut(unsigned port, u8 data, u8 driven) {
 	(void) driven;
 	if (media && mediaTape) {
-		tapeHigh();  // (as far as it got the way it went)
+		tapeMove();  // (as far as it got the way it went)
 	}
 	if (port == 0) {
+		if ((adam.tape.port ^ data) & 0x40) {  // (starts or stops writing)
+			adam.tape.write.from = adam.tape.at;
+			adam.tape.write.shift = 0xffff;
+			adam.tape.write.count = adam.tape.write.one = adam.tape.write.bits = 0;
+		}
 		adam.tape.port = data;
 		adam.tape.back = !(data & 8) ? 0 : !(data & 0x10) ? 1 : adam.tape.back;
 	} else if (port == 1) {
+		bool const writing = media && mediaTape && !(adam.tape.port & 0x42) && !adam.tape.back;
+		if (writing && (data & 1) != adam.tape.write.level) {
+			tapeTurns();
+		}
+		adam.tape.write.level = data & 1;
 		adam.tape.track = !(data & 4);
 	}
 }
@@ -673,12 +762,15 @@ bool adamOut(u16 address, u8 data) {
 
 struct Thread* adamPower(void) {
 	memset(&adam, 0, sizeof(adam));
+	// RETN where the NMI goes, as the word processor leaves it there: some disks turn the interrupt on before they put their own
+	// there, or never do, and were started with the reset switch.
+	adam.ram[0x66] = 0xed, adam.ram[0x67] = 0x45;
 	adam.keyRows = 0x1fff;
 	adam.dma = adam.writes = 1;
 	adam.tape.port = 0xff;
 	threadFrequency(&adam.thread, NET_CLOCK);
 	for (unsigned i = 0; i < 0x80; ++i) {  // (the disk drive's program is outside its processor, 4 KiB over and over)
-		buses[DISK].pages[0x80 + i] = roms + 0xc000 + ((i & 15) << 8);
+		buses[DISK].pages[0x80 + i] = roms + (mediaSize == DISK2_SIZE ? 0xd000 : 0xc000) + ((i & 15) << 8);
 	}
 	for (unsigned n = 0; n < NODES; ++n) {
 		arc6801Power(&adam.node[n], &buses[n]);
@@ -692,9 +784,7 @@ void adamInsert(const u8* data, size_t size) {
 	memcpy(media, data, size);
 	mediaSize = size;
 	mediaTape = size == TAPE_SIZE;
-	if (mediaTape) {
-		tapeMake();
-	}
+	head.known = false;  // (and made when the head first reads, after any save has been put in place)
 	adamOn = true;
 }
 
@@ -705,34 +795,36 @@ void adamUnload(void) {
 	adamOn = false;
 }
 
-// The state: the computer's, and the disk as it has been written to.
-u8* adamDisk(size_t* size) {
-	bool const disk = adamOn && !mediaTape;
-	*size = disk ? mediaSize : 0;
-	return disk ? media : NULL;
+// The state: the computer's, and the tape or disk as it has been written to.
+u8* adamSaved(size_t* size) {
+	*size = adamOn ? mediaSize : 0;
+	return adamOn ? media : NULL;
 }
 
 u32 adamStateSize(void) {
-	return adamOn ? (u32) (sizeof(adam) + (diskIn() ? mediaSize : 0)) : 0;
+	return adamOn ? (u32) (sizeof(adam) + mediaSize) : 0;
 }
 
 void adamStateSave(u8* to) {
 	memcpy(to, &adam, sizeof(adam));
-	if (diskIn()) {
+	if (media) {
 		memcpy(to + sizeof(adam), media, mediaSize);
 	}
 }
 
 void adamStateLoad(const u8* from) {
 	memcpy(&adam, from, sizeof(adam));
-	if (diskIn()) {
+	if (media && memcmp(media, from + sizeof(adam), mediaSize)) {
 		memcpy(media, from + sizeof(adam), mediaSize);
+		head.known = false;
 	}
 	// (what it says brought into range)
 	i64 const most = (i64) TRACK_BYTES * BYTE_TIME - 1;
 	adam.time = adam.time < 0 ? 0 : adam.time;
 	adam.tape.at = adam.tape.at < 0 ? 0 : adam.tape.at > most ? most : adam.tape.at;
 	adam.tape.track &= 1;
+	adam.tape.write.count = adam.tape.write.count < 1024 ? adam.tape.write.count : 1023;
+	adam.tape.write.bits = adam.tape.write.bits < 9 ? adam.tape.write.bits : 0;
 	adam.disk.head = adam.disk.head < 40 ? adam.disk.head : 39;
 	adam.disk.sector = adam.disk.stage && (adam.disk.sector < 1 || adam.disk.sector > SECTORS) && adam.disk.stage != ID_BYTE ? 1 : adam.disk.sector;
 	unsigned const room = adam.disk.stage == ID_BYTE ? 5 : adam.disk.stage == TRACK_BYTE ? sizeof(adam.buffer) - 1 : SECTOR_BYTES - 1;

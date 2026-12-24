@@ -3390,7 +3390,7 @@ static void tapeDeck(void) {
 
 // The Adam's ROM chips, from MAME's zips in the system folder (or its adam folder), each told by its CRC-32.
 static bool adamChips(void) {
-	static const char* const zips[] = {"adam", "adam_kb", "adam_ddp", "adam_fdc", "adam_prn"};
+	static const char* const zips[] = {"adam", "adam_kb", "adam_ddp", "adam_fdc", "adam_prn", "adam_fdc_320kb"};
 	const char* folder = NULL;
 	if (adamRomsSet() || !environment(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &folder) || !folder) {
 		return adamRomsSet();
@@ -3443,7 +3443,7 @@ static bool loadSg(void) {
 			return false;
 		}
 		if (!adamMedia(gameSize)) {
-			loadError("Only Adam data packs of 256 KiB and disks of 160 KiB can be read.");
+			loadError("Only Adam data packs of 256 KiB and disks of 160 KiB, or of 320 KiB with MAME's adam_fdc_320kb.zip, can be read.");
 			return false;
 		}
 	}
@@ -3962,7 +3962,7 @@ void* retro_get_memory_data(unsigned id) {
 			return mdSaveMemory(&size);
 		}
 		if (systemKind == SYSTEM_SG) {
-			return adamOn ? adamDisk(&size) : colecoSave(&size);
+			return adamOn ? adamSaved(&size) : colecoSave(&size);
 		}
 		if (systemKind == SYSTEM_SC) {
 			return sgDisk(&size);  // (the SF-7000's disk, as the computer has written it)
@@ -3992,7 +3992,7 @@ size_t retro_get_memory_size(unsigned id) {
 		} else if (systemKind == SYSTEM_MD || systemKind == SYSTEM_32X) {
 			mdSaveMemory(&size);
 		} else if (systemKind == SYSTEM_SG) {
-			adamOn ? adamDisk(&size) : colecoSave(&size);
+			adamOn ? adamSaved(&size) : colecoSave(&size);
 		} else if (systemKind == SYSTEM_SC) {
 			sgDisk(&size);
 		}

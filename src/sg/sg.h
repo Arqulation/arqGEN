@@ -276,11 +276,11 @@ extern u16 adamKeys[ADAM_KEY_ROWS];  // the keys held in each row of its keyboar
 // needs them all, and the ColecoVision's BIOS.
 bool adamRom(const u8* data, size_t size);
 bool adamRomsSet(void);
-bool adamMedia(size_t size);         // whether something of this size is a data pack (256 KiB) or a disk (160 KiB)
+bool adamMedia(size_t size);         // whether something of this size is a data pack (256 KiB) or a disk (160 KiB, or 320 with that drive's ROM)
 void sgSetAdam(bool on);             // ColecoVision games loaded from now on are those
 void adamInsert(const u8* data, size_t size);
 void adamUnload(void);
-u8* adamDisk(size_t* size);          // the disk as the computer has written it, or NULL
+u8* adamSaved(size_t* size);         // the tape or disk as the computer has written it, or NULL
 struct Thread* adamPower(void);
 void adamRun(void);
 u8 adamRead(u16 address);
