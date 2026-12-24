@@ -1469,6 +1469,37 @@ static void readKeyboard(void) {
 	memcpy(sg.keys, keys, sizeof(keys));
 }
 
+// The Adam's keys by the frontend's, by row and column. SmartKeys I to VI are F1 to F6, WILD CARD F7, UNDO F8,
+// HOME (the middle of its arrows) F9, and MOVE/COPY, STORE/GET, CLEAR, INSERT, DELETE and PRINT the keys
+// between the letters and the number pad.
+static const struct {
+	u8 row, column;
+	unsigned keys[2];
+} adamKeyMap[] = {
+	{0, 0, {RETROK_F7}}, {0, 1, {RETROK_F1}}, {0, 2, {RETROK_F2}}, {0, 3, {RETROK_F3}}, {0, 4, {RETROK_F4}}, {0, 5, {RETROK_F5}}, {0, 6, {RETROK_F6}}, {0, 7, {RETROK_F8}},
+	{1, 0, {RETROK_1}}, {1, 1, {RETROK_2}}, {1, 2, {RETROK_3}}, {1, 3, {RETROK_4}}, {1, 4, {RETROK_5}}, {1, 5, {RETROK_6}}, {1, 6, {RETROK_7}}, {1, 7, {RETROK_8}},
+	{2, 0, {RETROK_TAB}}, {2, 1, {RETROK_q}}, {2, 2, {RETROK_w}}, {2, 3, {RETROK_e}}, {2, 4, {RETROK_r}}, {2, 5, {RETROK_t}}, {2, 6, {RETROK_y}}, {2, 7, {RETROK_u}},
+	{3, 0, {RETROK_a}}, {3, 1, {RETROK_s}}, {3, 2, {RETROK_d}}, {3, 3, {RETROK_f}}, {3, 4, {RETROK_g}}, {3, 5, {RETROK_h}}, {3, 6, {RETROK_j}}, {3, 7, {RETROK_k}},
+	{4, 0, {RETROK_z}}, {4, 1, {RETROK_x}}, {4, 2, {RETROK_c}}, {4, 3, {RETROK_v}}, {4, 4, {RETROK_b}}, {4, 5, {RETROK_n}}, {4, 6, {RETROK_m}}, {4, 7, {RETROK_COMMA}},
+	{5, 0, {RETROK_9}}, {5, 1, {RETROK_0}}, {5, 2, {RETROK_MINUS}}, {5, 3, {RETROK_EQUALS}}, {5, 4, {RETROK_BACKQUOTE}}, {5, 5, {RETROK_l}}, {5, 6, {RETROK_SEMICOLON}}, {5, 7, {RETROK_QUOTE}},
+	{6, 0, {RETROK_i}}, {6, 1, {RETROK_o}}, {6, 2, {RETROK_p}}, {6, 3, {RETROK_LEFTBRACKET}}, {6, 4, {RETROK_RIGHTBRACKET}}, {6, 5, {RETROK_PERIOD}}, {6, 6, {RETROK_SLASH}}, {6, 7, {RETROK_RETURN, RETROK_KP_ENTER}},
+	{7, 0, {RETROK_BACKSLASH}}, {7, 1, {RETROK_ESCAPE}}, {7, 4, {RETROK_SPACE}}, {7, 5, {RETROK_INSERT}}, {7, 6, {RETROK_HOME}}, {7, 7, {RETROK_PAGEUP}},
+	{8, 0, {RETROK_UP}}, {8, 1, {RETROK_RIGHT}}, {8, 2, {RETROK_DOWN}}, {8, 3, {RETROK_LEFT}}, {8, 4, {RETROK_BACKSPACE}}, {8, 5, {RETROK_DELETE}}, {8, 6, {RETROK_END}}, {8, 7, {RETROK_PAGEDOWN}},
+	{9, 0, {RETROK_LCTRL, RETROK_RCTRL}}, {10, 0, {RETROK_LSHIFT, RETROK_RSHIFT}}, {11, 0, {RETROK_CAPSLOCK}}, {12, 0, {RETROK_F9}},
+};
+
+static void readAdamKeyboard(void) {
+	u16 rows[ADAM_KEY_ROWS] = {0};
+	for (size_t n = 0; n < sizeof(adamKeyMap) / sizeof(adamKeyMap[0]); ++n) {
+		for (int k = 0; k < 2; ++k) {
+			if (adamKeyMap[n].keys[k] && inputState(0, RETRO_DEVICE_KEYBOARD, 0, adamKeyMap[n].keys[k])) {
+				rows[adamKeyMap[n].row] |= (u16) (1u << adamKeyMap[n].column);
+			}
+		}
+	}
+	memcpy(adamKeys, rows, sizeof(rows));
+}
+
 // The Othello Multivision's keypad, on the keyboard's 1 to 0 and A to H (or the number pad's digits).
 static void readKeypad(void) {
 	static const unsigned keys[18][2] = {
@@ -1489,7 +1520,7 @@ static void readKeypad(void) {
 
 // The ColecoVision controllers' keypads: 1 to 9 where the right stick points, as they're laid out (5, the
 // middle, is R3), 0 L3, * L and # R, with 1 to 4 on Start, Select, Y and X too, for choosing a game's
-// skill; player 1's on the keyboard as well.
+// skill; player 1's on the keyboard as well (the number pad's only on an Adam, which has the rest).
 static void readColecoKeypads(void) {
 	static const struct {
 		u8 key, button;
@@ -1516,7 +1547,7 @@ static void readColecoKeypads(void) {
 			down |= (u16) (1u << (row * 3 + column + 1));
 		}
 		for (unsigned n = 0; port == 0 && n < 12; ++n) {
-			if (inputState(0, RETRO_DEVICE_KEYBOARD, 0, keys[n][0]) || inputState(0, RETRO_DEVICE_KEYBOARD, 0, keys[n][1])) {
+			if ((!adamOn && inputState(0, RETRO_DEVICE_KEYBOARD, 0, keys[n][0])) || inputState(0, RETRO_DEVICE_KEYBOARD, 0, keys[n][1])) {
 				down |= (u16) (1u << n);
 			}
 		}
@@ -1880,6 +1911,9 @@ static void readPads(void) {
 	if (systemKind == SYSTEM_SG && sg.model == SG_COLECO) {
 		readColecoKeypads();
 		readColecoSpinners();
+		if (adamOn) {
+			readAdamKeyboard();
+		}
 	}
 	if (systemKind == SYSTEM_MS) {
 		bool pause = plugged[0] == MS_DEVICE_GAMEPAD || plugged[0] == MS_DEVICE_PADDLE || plugged[0] == MS_DEVICE_SPORTS_PAD
@@ -2585,7 +2619,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqGEN";
 	info->library_version = "1.2";
-	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|sf7|omv|col|zip|7z";
+	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|sf7|omv|col|ddp|dsk|zip|7z";
 	info->need_fullpath = true;
 	info->block_extract = true;
 }
@@ -3354,12 +3388,40 @@ static void tapeDeck(void) {
 	}
 }
 
-// An SG-1000, SC-3000 or ColecoVision game: a cartridge, or a disk (.sf7) for the SC-3000 with the SF-7000 under it.
+// The Adam's ROM chips, from MAME's zips in the system folder (or its adam folder), each told by its CRC-32.
+static bool adamChips(void) {
+	static const char* const zips[] = {"adam", "adam_kb", "adam_ddp", "adam_fdc", "adam_prn"};
+	const char* folder = NULL;
+	if (adamRomsSet() || !environment(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &folder) || !folder) {
+		return adamRomsSet();
+	}
+	for (unsigned n = 0; n < 2 * sizeof(zips) / sizeof(zips[0]); ++n) {
+		char path[4096];
+		snprintf(path, sizeof(path), "%.3900s/%s%s.zip", folder, n & 1 ? "adam/" : "", zips[n / 2]);
+		struct InPlace* zip = inPlaceOpen(path);
+		for (int i = 0; zip && i < inPlaceCount(zip); ++i) {
+			static u8 chip[0x4000];
+			struct InPlaceFile* f = inPlaceMember(zip, i);
+			int64_t const size = f ? inPlaceFileSize(f) : 0;
+			if (size > 0 && size <= (int64_t) sizeof(chip) && inPlaceFileRead(f, 0, chip, (size_t) size)) {
+				adamRom(chip, (size_t) size);
+			}
+		}
+		if (zip) {
+			inPlaceClose(zip);
+		}
+	}
+	return adamRomsSet();
+}
+
+// An SG-1000, SC-3000 or ColecoVision game: a cartridge, or a disk (.sf7) for the SC-3000 with the SF-7000 under
+// it; or a tape or disk for Coleco's Adam.
 static bool loadSg(void) {
 	bool const disk = arqHasExtension(kindPath, "sf7");
 	systemKind = arqHasExtension(kindPath, "sc") || disk ? SYSTEM_SC : SYSTEM_SG;
 	bool const multivision = arqHasExtension(kindPath, "omv") || optionIs(environment, "arq_gen_sg_console", "Othello Multivision");
-	bool const colecoVision = arqHasExtension(kindPath, "col");
+	bool const computer = arqHasExtension(kindPath, "ddp") || arqHasExtension(kindPath, "dsk");  // Coleco's Adam
+	bool const colecoVision = arqHasExtension(kindPath, "col") || computer;
 	sgSetModel(systemKind == SYSTEM_SC ? SG_SC3000 : colecoVision ? SG_COLECO : multivision ? SG_OMV : SG_SG1000);
 	if (colecoVision) {
 		size_t size = 0;
@@ -3371,6 +3433,17 @@ static bool loadSg(void) {
 		free(bios);
 		if (!colecoBiosSet()) {
 			loadError("The ColecoVision needs its BIOS (8 KiB) as colecovision.rom in the system folder.");
+			return false;
+		}
+	}
+	sgSetAdam(computer);
+	if (computer) {
+		if (!adamChips()) {
+			loadError("The Adam needs its ROMs in the system folder: MAME's adam.zip, adam_kb.zip, adam_ddp.zip, adam_fdc.zip and adam_prn.zip.");
+			return false;
+		}
+		if (!adamMedia(gameSize)) {
+			loadError("Only Adam data packs of 256 KiB and disks of 160 KiB can be read.");
 			return false;
 		}
 	}
@@ -3506,7 +3579,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
 	if (!arcade && !board && archiveIs(gamePath)) {
 		// (a .bin last: a disc's tracks are .bin files beside its cue sheet)
-		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", "sf7", "omv", "col", NULL};
+		static const char* const cartridges[] = {"md", "gen", "smd", "32x", "sms", "gg", "sg", "sc", "sf7", "omv", "col", "ddp", "dsk", NULL};
 		// (and a cartridge dumped chip by chip, as MAME's software lists have the Pico's)
 		static const char* const binary[] = {"bin", "ic1", "u1", "ic2", "rom", NULL};
 		char name[1024];
@@ -3549,7 +3622,8 @@ bool retro_load_game(const struct retro_game_info* info) {
 		ok = loadC2(board);
 	} else if (arqHasExtension(kindPath, "sms") || arqHasExtension(kindPath, "gg")) {
 		ok = loadMs();
-	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc") || arqHasExtension(kindPath, "sf7") || arqHasExtension(kindPath, "omv") || arqHasExtension(kindPath, "col")) {
+	} else if (arqHasExtension(kindPath, "sg") || arqHasExtension(kindPath, "sc") || arqHasExtension(kindPath, "sf7") || arqHasExtension(kindPath, "omv") || arqHasExtension(kindPath, "col") ||
+	           arqHasExtension(kindPath, "ddp") || arqHasExtension(kindPath, "dsk")) {
 		ok = loadSg();
 	} else {
 		ok = loadMd();
@@ -3888,7 +3962,7 @@ void* retro_get_memory_data(unsigned id) {
 			return mdSaveMemory(&size);
 		}
 		if (systemKind == SYSTEM_SG) {
-			return colecoSave(&size);
+			return adamOn ? adamDisk(&size) : colecoSave(&size);
 		}
 		if (systemKind == SYSTEM_SC) {
 			return sgDisk(&size);  // (the SF-7000's disk, as the computer has written it)
@@ -3918,7 +3992,7 @@ size_t retro_get_memory_size(unsigned id) {
 		} else if (systemKind == SYSTEM_MD || systemKind == SYSTEM_32X) {
 			mdSaveMemory(&size);
 		} else if (systemKind == SYSTEM_SG) {
-			colecoSave(&size);
+			adamOn ? adamDisk(&size) : colecoSave(&size);
 		} else if (systemKind == SYSTEM_SC) {
 			sgDisk(&size);
 		}

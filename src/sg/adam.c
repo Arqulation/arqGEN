@@ -706,6 +706,12 @@ void adamUnload(void) {
 }
 
 // The state: the computer's, and the disk as it has been written to.
+u8* adamDisk(size_t* size) {
+	bool const disk = adamOn && !mediaTape;
+	*size = disk ? mediaSize : 0;
+	return disk ? media : NULL;
+}
+
 u32 adamStateSize(void) {
 	return adamOn ? (u32) (sizeof(adam) + (diskIn() ? mediaSize : 0)) : 0;
 }
