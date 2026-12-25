@@ -886,6 +886,7 @@ static void rebase(void) {
 	m32x.fillUntil = m32x.fillUntil > INT32_MIN + shift ? m32x.fillUntil - shift : INT32_MIN;
 	m32x.shTs = shEnd = 0;
 	sh2SlaveSettle();  // (as a state saved here has it)
+	sh2FrameStart();  // (Fast: a frame starts the same after a state is loaded as when it goes on)
 }
 
 // The clocks put back at frames' ends while the SH-2s ran (a status read of theirs ran the VDP to one).
