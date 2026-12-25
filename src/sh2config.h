@@ -36,6 +36,10 @@ extern int m32xSh2Mode;
 #define SH2_MODE m32xSh2Mode
 #define SH2_TURN() (m32xSh2Mode <= SH2_MODE_FAST ? 256 : m32xSh2Mode == SH2_MODE_BALANCED ? 64 : 0)
 #define SH2_NO_DMA_PENALTY 0
+// Balanced and Fast: the clocks a CPU that empties its cache takes to load its next code again: eight lines
+// of SDRAM, 12 clocks each. (A game's slave otherwise answers the 68000 before that has read back its own clear
+// of the port, and it clears the answer too.)
+#define SH2_PURGE_CLOCKS 96
 
 // SDRAM, 256 KiB (2^18) at 0x06000000.
 extern uint16_t m32xSdram[0x20000];
