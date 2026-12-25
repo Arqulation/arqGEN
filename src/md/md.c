@@ -217,6 +217,15 @@ static void catchUp(void) {
 			c2Irq();
 		}
 	}
+	// Balanced and Fast pay for a DMA at once, many lines of it. The SH-2s and the VDP go through those event
+	// by event: run to its end first, the SH-2s would find each line's interrupt come and gone.
+	if (md.mega32X && arq_genMode != MODE_EXACT) {
+		while (md.vdpHorizon > md.vdpThread.clock && md.cpuThread.clock > md.vdpHorizon + 100 * md.cpuThread.scalar) {
+			md.vdpDue = md.vdpUntil = md.vdpHorizon;
+			m32xSyncTo(md.vdpHorizon);
+			mdVdpRun();
+		}
+	}
 	md.vdpDue = md.cpuThread.clock;
 	if (md.vdpThread.clock < md.cpuThread.clock && md.cpuThread.clock > md.vdpHorizon) {
 		if (md.mega32X && arq_genMode != MODE_EXACT) {

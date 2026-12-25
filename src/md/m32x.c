@@ -900,7 +900,7 @@ static void fetchAgain(void) {
 	}
 }
 
-void m32xSync(void) {
+void m32xSyncTo(u64 upTo) {
 	if (shRunning) {
 		return;
 	}
@@ -911,8 +911,9 @@ void m32xSync(void) {
 		fetchAgain();
 		modeSet();
 	}
-	while (m32x.thread.clock < md.cpuThread.clock) {
-		const u64 now = md.cpuThread.clock;
+	const u64 behind = md.cpuThread.clock - upTo;  // (the clocks may be put back at a frame's end meanwhile)
+	while (m32x.thread.clock < md.cpuThread.clock - behind) {
+		const u64 now = md.cpuThread.clock - behind;
 		const u64 irq = pwmNextInterrupt();
 		u64 until = irq < now ? irq : now;
 		const bool atIrq = until == irq;
@@ -930,9 +931,13 @@ void m32xSync(void) {
 			pwmRunTo(until);
 		}
 	}
-	if (m32x.pwm.thread.clock < md.cpuThread.clock) {
-		pwmRunTo(md.cpuThread.clock);
+	if (m32x.pwm.thread.clock < md.cpuThread.clock - behind) {
+		pwmRunTo(md.cpuThread.clock - behind);
 	}
+}
+
+void m32xSync(void) {
+	m32xSyncTo(md.cpuThread.clock);
 }
 
 // Every clock was put back at a frame's end (m32x.thread and the sound's among them): the SH-2s'

@@ -95,6 +95,7 @@ void m32xPower(bool reset);
 void m32xClocksReduced(u64 reduce);
 extern bool m32xJitOn;
 void m32xSync(void);  // the 68000 lets the 32X catch up
+void m32xSyncTo(u64 until);  // up to a clock it has already passed
 void m32xVblank(bool line);
 void m32xHblank(bool line);
 void m32xScanline(u32* pixels, u32 y, int dots);  // dots: a pixel's on the canvas (1: a compact row)
