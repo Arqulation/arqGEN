@@ -39,6 +39,10 @@ HD Sega CD Graphics Chip (Balanced and Fast) draws what the Mega CD's graphics c
 VRAM with the same contents as one of them, however the game put it there, is drawn from the finer one,
 and the lines showing such tiles are drawn at that scale, the rest of the picture made larger. Sprites
 and windows stay as they are; interlace, borders and the NTSC filter keep the picture at its own size.
+The left stick presses the D-pad too (Left Stick as D-Pad, on by default), on every system and on each port
+with a pad or a joystick. Where it already has a job it keeps it: the Pico's and the drawing tablets' pens, the
+paddle and the Sports Pad, the ColecoVision's spinner, wheel and roller, the XE-1AP, and the arcade boards' dials
+and System E's wheel.
 `genrun` runs a game headless for the checks below.
 
 `arqGEN`, the standalone app, is Arqulators' app with this core built in: it finds the games in a

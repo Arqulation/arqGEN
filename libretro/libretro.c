@@ -4,6 +4,7 @@
 #include "libretro.h"
 #include "options.h"
 #include "patch.h"
+#include "stickdpad.h"
 
 #include "archive.h"
 #include "compactdisc.h"
@@ -250,6 +251,8 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The pads in both ports when the frontend asks for a plain one: six buttons, or three, which a few "
 		"games need.",
 		NULL, "input", { { "6-Button", NULL }, { "3-Button", NULL }, { NULL, NULL } }, "6-Button" },
+	{ "arq_gen_left_stick_dpad", "Left Stick as D-Pad", NULL, "The left stick presses the D-pad too. Off: the game ignores the left stick.",
+		NULL, "input", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
 	{ "arq_gen_paddle_speed", "Paddle and Sports Pad Speed", NULL, "How far a turn of the stick or a move of the mouse turns the paddle or rolls the Sports Pad.",
 		NULL, "input", { { "100%", NULL }, { "25%", NULL }, { "50%", NULL }, { "75%", NULL }, { "150%", NULL }, { "200%", NULL }, { "300%", NULL }, { NULL, NULL } }, "100%" },
 	{ "arq_gen_mouse_invert", "Mouse Up and Down", NULL, "The mouse's up and down as they are, or the other way round.",
@@ -329,6 +332,8 @@ static int eyeShown;  // the 3-D glasses' eye whose frames are shown (bit 0 of t
 static u8 hdWanted = 1;  // the HD Sega CD Graphics Chip option's scale (1: off)
 static int linkScreens;  // on the Gear-to-Gear cable: 0 side by side, 1 one above the other, 2 player 1's alone, 3 player 2's
 
+static bool leftStickDpad = true;
+
 static int percent(const char* key) {
 	return optionChoice(environment, key, percents, sizeof(percents) / sizeof(percents[0]), 100);
 }
@@ -371,6 +376,7 @@ static void readOptions(void) {
 	crosshair = optionIs(environment, "arq_gen_crosshair", "On");
 	paddleSpeed = percent("arq_gen_paddle_speed") / 100.0;
 	sixButtons = !optionIs(environment, "arq_gen_pad", "3-Button");
+	leftStickDpad = !optionIs(environment, "arq_gen_left_stick_dpad", "Off");
 	vgmWanted = optionIs(environment, "arq_gen_vgm", "On");
 	cpuQuarters = percent("arq_gen_cpu_clock") / 25;
 	replaySwitch = !optionIs(environment, "arq_gen_replay_switch", "Off");
@@ -1371,12 +1377,64 @@ static bool held(unsigned port, unsigned id) {
 	return inputState(port, RETRO_DEVICE_JOYPAD, 0, id) != 0;
 }
 
+// The players (a bit each) whose left stick presses their D-pad: those with a pad or a joystick, on a port
+// where nothing reads the stick itself.
+static unsigned stickPlayers;
+
+// A D-pad's direction (or any button), from the D-pad or the stick.
+static bool pressed(unsigned player, unsigned id) {
+	return held(player, id) || ((stickPlayers >> player & 1) && (stickDpadHeld(inputState, player) >> id & 1));
+}
+
+static unsigned findStickPlayers(void) {
+	if (!leftStickDpad) {
+		return 0;
+	}
+	if (mdC2) {
+		// (its wheels are switches for left and right, which nothing else on the stick turns)
+		unsigned const kind = c2Set->kind;
+		return kind == C2_DIAL || kind == C2_POPCORN ? 0 : kind == C2_JOY || kind == C2_OOPARTS ? 3 : 1;
+	}
+	if (megaDrive() && mdPico) {
+		return 0;
+	}
+	if (msSystemE) {
+		return se.kind == SE_JOY ? 3 : 0;
+	}
+	if (systemKind == SYSTEM_SG && sg.model == SG_COLECO) {
+		return (colecoDevice[0] == COLECO_HAND ? 1 : 0) | (colecoDevice[1] == COLECO_HAND ? 2 : 0);
+	}
+	if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
+		return sg.cart.oekaki ? 2 : 3;
+	}
+	if (systemKind == SYSTEM_GG) {
+		return 3;  // (its own pad, and player 2's on the cable: a state has no devices for it)
+	}
+	// The frontend's players in turn, as readMdPorts() and readPads() take them.
+	unsigned players = 0, player = 0;
+	for (unsigned port = 0; port < 2; ++port) {
+		int const device = plugged[port];
+		unsigned count = 1;
+		bool pad;
+		if (megaDrive()) {
+			count = device == MD_PAD_TEAM_PLAYER ? 4 : device == MD_PAD_4WAY_PLAY ? (port ? 0 : 4) : device == MD_PAD_JUSTIFIER ? 2 : 1;
+			pad = device == MD_PAD_CONTROL || device == MD_PAD_FIGHTING || device == MD_PAD_TEAM_PLAYER || device == MD_PAD_4WAY_PLAY || device == MD_PAD_ACTIVATOR;
+		} else {
+			count = device == MS_DEVICE_MASTER_TAP ? 4 : 1;
+			pad = device == MS_DEVICE_GAMEPAD || device == MS_DEVICE_MD_CONTROL_PAD || device == MS_DEVICE_MD_FIGHTING_PAD || device == MS_DEVICE_MASTER_TAP;
+		}
+		players |= pad ? ((1u << count) - 1) << player : 0;
+		player += count;
+	}
+	return players;
+}
+
 static u32 mdButtons(unsigned port) {
 	u32 pad = 0;
-	pad |= held(port, RETRO_DEVICE_ID_JOYPAD_UP) ? MD_UP : 0;
-	pad |= held(port, RETRO_DEVICE_ID_JOYPAD_DOWN) ? MD_DOWN : 0;
-	pad |= held(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? MD_LEFT : 0;
-	pad |= held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? MD_RIGHT : 0;
+	pad |= pressed(port, RETRO_DEVICE_ID_JOYPAD_UP) ? MD_UP : 0;
+	pad |= pressed(port, RETRO_DEVICE_ID_JOYPAD_DOWN) ? MD_DOWN : 0;
+	pad |= pressed(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? MD_LEFT : 0;
+	pad |= pressed(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? MD_RIGHT : 0;
 	pad |= held(port, RETRO_DEVICE_ID_JOYPAD_Y) ? MD_A : 0;
 	pad |= held(port, RETRO_DEVICE_ID_JOYPAD_B) ? MD_B : 0;
 	pad |= held(port, RETRO_DEVICE_ID_JOYPAD_A) ? MD_C : 0;
@@ -1740,7 +1798,7 @@ static void readMdPorts(void) {
 			bool high = held(player, RETRO_DEVICE_ID_JOYPAD_R), both = held(player, RETRO_DEVICE_ID_JOYPAD_L);
 			u32 beams = 0;
 			for (unsigned n = 0; n < 8; ++n) {
-				if (held(player, panels[n])) {
+				if (pressed(player, panels[n])) {
 					beams |= (high && !both ? 0u : 1u) << (MD_ACTIVATOR_LOW + n) | (high || both ? 1u : 0u) << (MD_ACTIVATOR_HIGH + n);
 				}
 			}
@@ -1776,17 +1834,17 @@ static bool readTablet(unsigned port, unsigned player, i16* x, i16* y) {
 
 static void readMsPort(unsigned port, unsigned player) {
 	u32 pad = 0;
-	pad |= held(player, RETRO_DEVICE_ID_JOYPAD_UP) ? MS_UP : 0;
-	pad |= held(player, RETRO_DEVICE_ID_JOYPAD_DOWN) ? MS_DOWN : 0;
-	pad |= held(player, RETRO_DEVICE_ID_JOYPAD_LEFT) ? MS_LEFT : 0;
-	pad |= held(player, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? MS_RIGHT : 0;
+	pad |= pressed(player, RETRO_DEVICE_ID_JOYPAD_UP) ? MS_UP : 0;
+	pad |= pressed(player, RETRO_DEVICE_ID_JOYPAD_DOWN) ? MS_DOWN : 0;
+	pad |= pressed(player, RETRO_DEVICE_ID_JOYPAD_LEFT) ? MS_LEFT : 0;
+	pad |= pressed(player, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? MS_RIGHT : 0;
 	pad |= held(player, RETRO_DEVICE_ID_JOYPAD_B) ? MS_1 : 0;
 	pad |= held(player, RETRO_DEVICE_ID_JOYPAD_A) ? MS_2 : 0;
 	ms.axisX[port] = ms.axisY[port] = 0;
 	switch (plugged[port]) {
 	case MS_DEVICE_MD_CONTROL_PAD:
 	case MS_DEVICE_MD_FIGHTING_PAD: {
-		u32 md6 = mdButtons(port);
+		u32 md6 = mdButtons(player);
 		pad = (md6 & MD_UP ? MS_UP : 0) | (md6 & MD_DOWN ? MS_DOWN : 0) | (md6 & MD_LEFT ? MS_LEFT : 0) | (md6 & MD_RIGHT ? MS_RIGHT : 0) |
 		      (md6 & MD_B ? MS_1 : 0) | (md6 & MD_C ? MS_C : 0) | (md6 & MD_A ? MS_A : 0) | (md6 & MD_X ? MS_X : 0) |
 		      (md6 & MD_Y ? MS_Y : 0) | (md6 & MD_Z ? MS_Z : 0) | (md6 & MD_MODE ? MS_MODE : 0) | (md6 & MD_START ? MS_MD_START : 0);
@@ -1848,8 +1906,11 @@ static void readMsPort(unsigned port, unsigned player) {
 static void readSystemE(void);
 static void readC2(void);
 
+static void giveDescriptors(bool always);
+
 static void readPads(void) {
 	inputPoll();
+	giveDescriptors(false);
 	for (int n = 0; n < 4; ++n) {
 		aimX[n] = aimY[n] = -1;
 	}
@@ -1876,10 +1937,10 @@ static void readPads(void) {
 			continue;
 		} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 			u8 pad = 0;
-			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_UP) ? SG_UP : 0;
-			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_DOWN) ? SG_DOWN : 0;
-			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? SG_LEFT : 0;
-			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? SG_RIGHT : 0;
+			pad |= pressed(port, RETRO_DEVICE_ID_JOYPAD_UP) ? SG_UP : 0;
+			pad |= pressed(port, RETRO_DEVICE_ID_JOYPAD_DOWN) ? SG_DOWN : 0;
+			pad |= pressed(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? SG_LEFT : 0;
+			pad |= pressed(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? SG_RIGHT : 0;
 			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_B) ? SG_1 : 0;
 			pad |= held(port, RETRO_DEVICE_ID_JOYPAD_A) ? SG_2 : 0;
 			sg.pads[port] = pad;
@@ -1889,10 +1950,10 @@ static void readPads(void) {
 		} else if (plugged[port] == MS_DEVICE_MASTER_TAP) {
 			for (int n = 0; n < 4; ++n) {
 				u32 pad = 0;
-				pad |= held(msPlayer, RETRO_DEVICE_ID_JOYPAD_UP) ? MS_UP : 0;
-				pad |= held(msPlayer, RETRO_DEVICE_ID_JOYPAD_DOWN) ? MS_DOWN : 0;
-				pad |= held(msPlayer, RETRO_DEVICE_ID_JOYPAD_LEFT) ? MS_LEFT : 0;
-				pad |= held(msPlayer, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? MS_RIGHT : 0;
+				pad |= pressed(msPlayer, RETRO_DEVICE_ID_JOYPAD_UP) ? MS_UP : 0;
+				pad |= pressed(msPlayer, RETRO_DEVICE_ID_JOYPAD_DOWN) ? MS_DOWN : 0;
+				pad |= pressed(msPlayer, RETRO_DEVICE_ID_JOYPAD_LEFT) ? MS_LEFT : 0;
+				pad |= pressed(msPlayer, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? MS_RIGHT : 0;
 				pad |= held(msPlayer, RETRO_DEVICE_ID_JOYPAD_B) ? MS_1 : 0;
 				pad |= held(msPlayer, RETRO_DEVICE_ID_JOYPAD_A) ? MS_2 : 0;
 				ms.tapPad[port][n] = pad;
@@ -2112,6 +2173,45 @@ static const struct retro_input_descriptor* const c2AllDescriptors[] = {
 };
 #undef C2_SYSTEM
 #undef DPAD
+
+// The frontend's names for the controls: the system's, with each player's left stick named by what it does,
+// the D-pad's directions where it presses them. Given again when that changes (an option, a device).
+static void giveDescriptors(bool always) {
+	enum { MOST = 160, PLAYERS = 8 };
+	static struct retro_input_descriptor given[MOST];
+	static char names[PLAYERS][2][48];  // (kept: the frontend keeps the pointers)
+	unsigned const players = findStickPlayers();
+	if (players == stickPlayers && !always) {
+		return;
+	}
+	stickPlayers = players;
+	const struct retro_input_descriptor* d = mdC2 ? c2AllDescriptors[c2Set->kind] : megaDrive() && mdPico ? picoDescriptors : megaDrive() ? mdDescriptors
+	                                       : msSystemE ? seDescriptors : (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) && sg.model == SG_COLECO ? colecoDescriptors
+	                                       : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors;
+	const char* ways[PLAYERS][4] = {{NULL}};  // up, down, left, right
+	unsigned n = 0;
+	for (; d->description && n < MOST - 1 - 2 * PLAYERS; ++d) {
+		bool const stick = d->device == RETRO_DEVICE_ANALOG && d->index == RETRO_DEVICE_INDEX_ANALOG_LEFT;
+		if (stick && (players >> d->port & 1)) {
+			continue;
+		}
+		if (d->device == RETRO_DEVICE_JOYPAD && d->port < PLAYERS && d->id >= RETRO_DEVICE_ID_JOYPAD_UP && d->id <= RETRO_DEVICE_ID_JOYPAD_RIGHT) {
+			ways[d->port][d->id - RETRO_DEVICE_ID_JOYPAD_UP] = d->description;
+		}
+		given[n++] = *d;
+	}
+	for (unsigned port = 0; port < PLAYERS; ++port) {
+		for (unsigned axis = 0; axis < 2; ++axis) {  // (RETRO_DEVICE_ID_ANALOG_X, then Y)
+			const char* const* const way = &ways[port][axis ? 0 : 2];
+			if ((players >> port & 1) && way[0] && way[1]) {
+				snprintf(names[port][axis], sizeof(names[port][axis]), "%s / %s", way[0], way[1]);
+				given[n++] = (struct retro_input_descriptor) {port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, axis, names[port][axis]};
+			}
+		}
+	}
+	given[n] = (struct retro_input_descriptor) {0, 0, 0, 0, NULL};
+	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, given);
+}
 
 // The devices each system's ports take.
 static void giveControllerInfo(void) {
@@ -3111,10 +3211,10 @@ static void readSystemE(void) {
 	u8 e0 = 0xff;
 	for (unsigned port = 0; port < 2; ++port) {
 		u8 pad = 0xff;
-		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_UP) ? (u8) ~0x01 : 0xff;
-		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_DOWN) ? (u8) ~0x02 : 0xff;
-		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? (u8) ~0x04 : 0xff;
-		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? (u8) ~0x08 : 0xff;
+		pad &= pressed(port, RETRO_DEVICE_ID_JOYPAD_UP) ? (u8) ~0x01 : 0xff;
+		pad &= pressed(port, RETRO_DEVICE_ID_JOYPAD_DOWN) ? (u8) ~0x02 : 0xff;
+		pad &= pressed(port, RETRO_DEVICE_ID_JOYPAD_LEFT) ? (u8) ~0x04 : 0xff;
+		pad &= pressed(port, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? (u8) ~0x08 : 0xff;
 		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_B) ? (u8) ~0x10 : 0xff;
 		pad &= held(port, RETRO_DEVICE_ID_JOYPAD_A) ? (u8) ~0x20 : 0xff;
 		se.inputs[1 + port] = pad;
@@ -3194,7 +3294,7 @@ static void readC2(void) {
 		for (unsigned n = 0; n < sizeof(joy) / sizeof(joy[0]); ++n) {
 			u8 const id = kind == C2_CAR ? car[n].id : kind == C2_LEVER ? lever[n].id : kind == C2_POPCORN ? popcorn[n].id : kind == C2_CLUB ? club[n].id : joy[n].id;
 			u8 const bit = kind == C2_CAR ? car[n].bit : kind == C2_LEVER ? lever[n].bit : kind == C2_POPCORN ? popcorn[n].bit : kind == C2_CLUB ? club[n].bit : joy[n].bit;
-			pad |= bit && held(port, id) ? bit : 0;
+			pad |= bit && pressed(port, id) ? bit : 0;
 		}
 		bool const second = port && kind != C2_JOY && kind != C2_DIAL && kind != C2_OOPARTS;
 		c2Inputs.player[port] = second ? 0xff : (u8) ~pad;
@@ -3222,7 +3322,7 @@ static void readC2(void) {
 		service |= held(0, RETRO_DEVICE_ID_JOYPAD_B) ? 0x10 : 0;
 	} else if (kind == C2_WHEEL) {
 		c2Inputs.player[0] |= 0xf8;
-		c2Inputs.wheel = (u8) ~((held(0, RETRO_DEVICE_ID_JOYPAD_LEFT) ? 1 : 0) | (held(0, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 2 : 0));
+		c2Inputs.wheel = (u8) ~((pressed(0, RETRO_DEVICE_ID_JOYPAD_LEFT) ? 1 : 0) | (pressed(0, RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 2 : 0));
 	}
 	service |= held(0, RETRO_DEVICE_ID_JOYPAD_R3) ? 0x04 : 0;
 	service |= held(0, RETRO_DEVICE_ID_JOYPAD_L3) ? 0x08 : 0;
@@ -3647,7 +3747,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	}
 	makeColors();
 	previousWidth = previousHeight = 0;
-	environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) (mdC2 ? c2AllDescriptors[c2Set->kind] : megaDrive && mdPico ? picoDescriptors : megaDrive ? mdDescriptors : msSystemE ? seDescriptors : (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) && sg.model == SG_COLECO ? colecoDescriptors : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors));
+	giveDescriptors(true);
 	giveControllerInfo();
 	if (megaDrive && mdPico) {
 		pico.page = 0;  // (the book shut: games show their title for its cover)
