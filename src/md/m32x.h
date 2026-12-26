@@ -94,6 +94,7 @@ void m32xLoad(const u8* vectors, const u8* master, const u8* slave);
 void m32xPower(bool reset);
 void m32xClocksReduced(u64 reduce);
 extern bool m32xJitOn;
+void m32xRomChanged(void);  // by a cheat
 void m32xSync(void);  // the 68000 lets the 32X catch up
 void m32xSyncTo(u64 until);  // up to a clock it has already passed
 void m32xVblank(bool line);

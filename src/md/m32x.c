@@ -175,14 +175,24 @@ static void pwmWrite(struct M32xFifo* f, u16 latch) {
 
 // The frame buffers.
 
+// What m32xFramebufferWrite() looks at first, for compiled code: kept while the SH-2s run, from run() on.
+struct M32xWindow m32xWindow;
+static void windowSet(void) {
+	const bool open = m32x.vdp.framebufferAccess && !(m32x.vdp.latch.mode != 0 && m32x.vdp.framebufferSelect != m32x.vdp.framebufferActive);
+	m32xWindow.words = open ? &m32x.vdp.dram[m32x.vdp.bbram] : NULL;
+	m32xWindow.from = m32x.fillUntil;
+}
+
 static void selectFramebuffer(unsigned select) {
 	m32x.vdp.framebufferSelect = (u8) select;
 	if (!m32x.vdp.vblank && m32x.vdp.latch.mode) {
+		windowSet();
 		return;
 	}
 	m32x.vdp.framebufferActive = (u8) select;
 	m32x.vdp.fbram = 0x10000 * (select == 0);
 	m32x.vdp.bbram = 0x10000 * (select == 1);
+	windowSet();
 }
 
 // The one drawn on can't be reached while a swap is waiting for the vertical blank or a fill is going.
@@ -198,16 +208,9 @@ static bool paletteEngaged(void) {
 // next read can differ.)
 static u16 fenSeen[2];
 
-// Fast's wait loops on the VDP's registers (sh2config.h SH2_POLL_UNTIL): with nothing else running,
-// only the time moves FEN, through the fill and the refresh slots.
-int32_t m32xPollUntil(unsigned which, u32 A, i32 from) {
-	if ((A & 0xe) != 0xa) {
-		return from;
-	}
-	const u16 held = (u16) (m32x.vdp.framebufferActive | !paletteEngaged() << 13 | m32x.vdp.hblank << 14 | m32x.vdp.vblank << 15);
-	if ((fenSeen[which] & 0xe001) != held) {
-		return from;
-	}
+// The time up to which FEN stays as it is at from, with nothing else running: through the fill and the
+// refresh slots.
+static i32 fenUntil(i32 from) {
 	if (m32x.vdp.latch.mode != 0 && m32x.vdp.framebufferSelect != m32x.vdp.framebufferActive) {
 		return INT32_MAX;
 	}
@@ -222,12 +225,37 @@ int32_t m32xPollUntil(unsigned which, u32 A, i32 from) {
 	return end > INT32_MAX ? INT32_MAX : (i32) end;
 }
 
+// Fast's wait loops on the VDP's registers (sh2config.h SH2_POLL_UNTIL): with nothing else running,
+// only the time moves FEN, through the fill and the refresh slots.
+int32_t m32xPollUntil(unsigned which, u32 A, i32 from) {
+	if ((A & 0xe) != 0xa) {
+		return from;
+	}
+	const u16 held = (u16) (m32x.vdp.framebufferActive | !paletteEngaged() << 13 | m32x.vdp.hblank << 14 | m32x.vdp.vblank << 15);
+	if ((fenSeen[which] & 0xe001) != held) {
+		return from;
+	}
+	return fenUntil(from);
+}
+
+// The status word as readInternal has it (sh2config.h SH2_POLL_TIMED_WORD).
+bool m32xPollWord(uint32_t A, int32_t t, uint16_t* word, int32_t* until) {
+	if ((A & 0xe) != 0xa) {
+		return false;
+	}
+	const bool refreshing = mdVdpRefreshing(threadAt(t));  // (first: it brings the VDP up to date)
+	const bool swap = m32x.vdp.latch.mode != 0 && m32x.vdp.framebufferSelect != m32x.vdp.framebufferActive;
+	*word = (u16) (m32x.vdp.framebufferActive | (refreshing || swap || t < m32x.fillUntil) << 1 | !paletteEngaged() << 13 | m32x.vdp.hblank << 14 | m32x.vdp.vblank << 15);
+	*until = fenUntil(t);
+	return true;
+}
 static void fill(void) {
 	const i32 now = shNow();
 	if (now < m32x.fillUntil) {
 		return;
 	}
 	m32x.fillUntil = now + 7 + 3 * (m32x.vdp.autofillLength + 1);
+	windowSet();
 	for (u32 repeat = 0; repeat < 1u + m32x.vdp.autofillLength; ++repeat) {
 		m32x.vdp.dram[m32x.vdp.bbram + m32x.vdp.autofillAddress] = m32x.vdp.autofillData;
 		m32x.vdp.autofillAddress = (u16) ((m32x.vdp.autofillAddress & 0xff00) | ((m32x.vdp.autofillAddress + 1) & 0xff));
@@ -552,6 +580,7 @@ static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower
 		}
 		if (upper) {
 			m32x.vdp.framebufferAccess = BIT(data, 15);
+			windowSet();
 		}
 	}
 	if (address == 0x4004 && lower) {
@@ -947,6 +976,7 @@ static void run(u64 until) {
 	const u64 scalar = m32x.thread.scalar;
 	u64 span = (until - m32x.thread.clock + scalar - 1) / scalar;
 	shEnd = m32x.shTs + (i32) (span < 0x1000000 ? span : 0x1000000);
+	windowSet();
 	shRunning = true;
 	i32 eff;
 	do {
@@ -1046,6 +1076,13 @@ void m32xSyncTo(u64 upTo) {
 
 void m32xSync(void) {
 	m32xSyncTo(md.cpuThread.clock);
+}
+
+// The cartridge's ROM was changed (a cheat): what was compiled from it goes.
+void m32xRomChanged(void) {
+	if (md.mega32X) {
+		sh2CodeChanged();
+	}
 }
 
 // Every clock was put back at a frame's end (m32x.thread and the sound's among them): the SH-2s'
@@ -1504,6 +1541,7 @@ void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) 
 		}
 		if (upper) {
 			m32x.vdp.framebufferAccess = BIT(data, 15);
+			windowSet();
 		}
 	}
 	if (address == 0xa15102 && lower) {

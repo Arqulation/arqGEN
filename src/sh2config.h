@@ -62,6 +62,15 @@ extern uint32_t m32xRomPlain;
 int32_t m32xFramebufferWrite(uint32_t A, uint32_t V, unsigned size, int32_t t);
 #define SH2_DIRECT_WRITE(A) ((A) >> 25 == 0x24000000u >> 25)
 #define SH2_DIRECT_WRITE_AT(A, V, size, t) m32xFramebufferWrite((A), (V), (size), (t))
+// For compiled code, while such writes are to plain memory: where the words are (NULL: they aren't), and from when.
+// Of one with address bit 17 set, a zero byte doesn't go through; nor of a byte. Each word takes the bus this long.
+struct M32xWindow {
+	uint16_t* words;
+	int32_t from;
+};
+extern struct M32xWindow m32xWindow;
+#define SH2_WINDOW m32xWindow
+#define SH2_WINDOW_TIME 4
 // Each CPU's own boot ROM over the first 64 KiB (code up to 0x3fff).
 extern uintptr_t m32xBootMap[2];
 #define SH2_FETCH_MAP(c, A) (((A) & 0x1FFF0000) ? SH7095_FastMap[(A) >> SH7095_EXT_MAP_GRAN_BITS] : m32xBootMap[(c)->which] - ((A) & 0xE0000000))
@@ -83,6 +92,11 @@ uint16_t m32xPort(unsigned which, uint32_t A);  // (what this CPU's next read gi
 int32_t m32xPollUntil(unsigned which, uint32_t A, int32_t from);
 #define SH2_POLL_TIMED 0x20004100u
 #define SH2_POLL_UNTIL(W, A, from) m32xPollUntil((W), (A), (from))
+// Fast: such a register's word as a read at t gives it, and the time up to which it stays; false for one
+// whose word isn't known here. Bits: what the time moves.
+bool m32xPollWord(uint32_t A, int32_t t, uint16_t* word, int32_t* until);
+#define SH2_POLL_TIMED_WORD(W, A, t, word, until) m32xPollWord((A), (t), (word), (until))
+#define SH2_POLL_TIMED_BITS 2
 
 static inline __attribute__((format(printf, 1, 2))) void m32xSh2Dbg(const char* format, ...) {
 	(void) format;

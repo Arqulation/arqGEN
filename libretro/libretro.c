@@ -2321,6 +2321,7 @@ static void patchRom(u32 offset, u16 data) {
 		}
 		patches[patchCount++] = (struct Patch) {offset >> 1, md.cart.rom[offset >> 1]};
 		md.cart.rom[offset >> 1] = data;
+		m32xRomChanged();
 		return;
 	}
 	u8* rom = systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sg.cart.rom : ms.cart.rom;
@@ -2336,6 +2337,7 @@ static void unpatchRom(void) {
 		struct Patch* p = &patches[--patchCount];
 		if (megaDrive()) {
 			md.cart.rom[p->offset] = p->old;
+			m32xRomChanged();
 		} else {
 			(systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sg.cart.rom : ms.cart.rom)[p->offset] = (u8) p->old;
 		}
