@@ -1230,6 +1230,10 @@ void m32xStateSave(u8* at) {
 	stateBus(&sm, false);
 }
 
+void m32xReplayPoint(void) {
+	sh2CodeReplay();
+}
+
 void m32xStateLoad(const u8* at) {
 	static u16 before[0x20000];
 	void (*pwmSample)(double, double) = m32x.pwmSample;

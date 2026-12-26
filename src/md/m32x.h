@@ -113,5 +113,6 @@ void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data);
 size_t m32xStateSize(void);
 void m32xStateSave(u8* at);
 void m32xStateLoad(const u8* at);
+void m32xReplayPoint(void);  // (md.c replayPoint)
 
 #endif

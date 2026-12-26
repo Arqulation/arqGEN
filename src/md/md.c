@@ -1669,6 +1669,9 @@ static void replayPoint(bool loaded) {
 	(void) loaded;
 	idle.watching = false;
 	jit68Replay();
+	if (md.mega32X) {
+		m32xReplayPoint();
+	}
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
