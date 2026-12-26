@@ -17,6 +17,8 @@
 // itself but makes its sound on that thread of its own too (on two cores or more).
 
 enum { RING = 1 << 16, POOL = 1024 };
+enum { SPIN_MOST = 30000, SPIN_LEAST = 4000 };
+enum { SOUND_BATCH = 128 };  // the FM samples given to the sound thread at a time
 enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER, CMD_JOB, CMD_PSG_RUN, CMD_PSG_WRITE };
 
 // A thread fed through a ring of commands, which it does in order.
@@ -30,6 +32,7 @@ struct Worker {
 	pthread_mutex_t lock;
 	pthread_cond_t wake;
 	bool running, sleeping, stopping;
+	u32 spin, slept;  // (the worker's own: how long it waits awake, in ns, and its sleeps without a wait since)
 };
 
 static struct Worker draw = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
@@ -45,7 +48,7 @@ static _Alignas(64) u32 linesDone;
 // main thread has run its timers for but not yet given.
 static struct Ym2612 fm;
 static bool fmLive;
-static u32 fmOwed;
+static u32 fmOwed, fmUnseen;
 // And its PSG (a copy of md.vdp.psg.chip from the first PSG command after a fence).
 static struct Sn76489 psg;
 static bool psgLive;
@@ -123,18 +126,24 @@ static void* workerThread(void* arg) {
 			tail++;
 			__atomic_store_n(&w->tail, tail, __ATOMIC_RELEASE);
 		}
-		// A short spin first, then sleep: 30 us spans the gap to the next batch most of the time, so the
-		// main thread rarely pays for a wake, and a worker with nothing coming sleeps soon instead of
-		// spinning on through the rest of a 60 fps frame (yielding ate a core's worth of time there).
-		if (tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE)) {
+		// A short spin first, then sleep: on a fast device 30 us spans the gap to the next batch most of
+		// the time, so the main thread rarely pays for a wake. On a slow one the gap is longer, and the
+		// spin only uses the core up: after one in vain the next is half as long, down to none, but for
+		// one now and then to see whether the gaps are short again.
+		if (tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE) && (w->spin >= SPIN_LEAST || ++w->slept >= 64)) {
 			struct timespec t0, t;
+			bool const probe = w->spin < SPIN_LEAST;
+			long const most = probe ? SPIN_MOST : w->spin;
+			w->slept = 0;
+			w->spin = SPIN_MOST;
 			clock_gettime(CLOCK_MONOTONIC, &t0);
 			while (tail == __atomic_load_n(&w->head, __ATOMIC_ACQUIRE)) {
 				for (int i = 0; i < 32; i++) {
 					cpuRelax();
 				}
 				clock_gettime(CLOCK_MONOTONIC, &t);
-				if ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) >= 30000) {
+				if ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) >= most) {
+					w->spin = probe ? 0 : (u32) most / 2;
 					break;
 				}
 			}
@@ -199,6 +208,7 @@ static void drain(struct Worker* w) {
 static bool workerStart(struct Worker* w) {
 	w->stopping = false;
 	w->head = w->tail = w->headLocal = w->tailSeen = 0;
+	w->spin = SPIN_MOST, w->slept = 0;
 	w->running = pthread_create(&w->thread, NULL, workerThread, w) == 0;
 	return w->running;
 }
@@ -293,9 +303,12 @@ static void fmStart(void) {
 static void fmGive(void) {
 	if (fmOwed) {
 		push(fmWorker, (u64) CMD_FM_RUN << 56 | fmOwed);
+		fmUnseen += fmOwed;
 		fmOwed = 0;
-		if (fmWorker == &sound) {
-			publish(&sound);  // (a thread of its own: given each batch of samples as it comes)
+		// (A thread of its own is given them a batch at a time, not woken at each write to the chip.)
+		if (fmWorker == &sound && fmUnseen >= SOUND_BATCH) {
+			fmUnseen = 0;
+			publish(&sound);
 		}
 	}
 }

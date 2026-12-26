@@ -9,6 +9,9 @@
 #include "sh2.h"
 #include "sh2jit.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -276,6 +279,33 @@ bool m32xLineDecode(u16* line, u32 y, u16* flip) {
 }
 
 void m32xLineCompose(u32* pixels, const u16* line, u32 flip, int dots) {
+#if defined(__ARM_NEON)
+	if (dots == 1 || dots == 4) {
+		uint32x4_t const flips = vdupq_n_u32(flip), top = vdupq_n_u32(0x8000), through = vdupq_n_u32(0x800);
+		for (u32 x = 0; x < 320; x += 4) {
+			uint32x4_t color = vmovl_u16(vld1_u16(&line[x]));
+			uint32x4_t over = vtstq_u32(veorq_u32(color, flips), top);
+			color = vorrq_u32(color, top);
+			if (dots == 1) {
+				uint32x4_t under = vld1q_u32(&pixels[x]);
+				vst1q_u32(&pixels[x], vbslq_u32(vorrq_u32(over, vtstq_u32(under, through)), color, under));
+				continue;
+			}
+#define PIXEL(n, half, lane) do { \
+	u32* to = &pixels[(x + (n)) * 4]; \
+	uint32x4_t under = vld1q_u32(to); \
+	uint32x4_t shows = vorrq_u32(vdupq_lane_u32(half(over), lane), vtstq_u32(under, through)); \
+	vst1q_u32(to, vbslq_u32(shows, vdupq_lane_u32(half(color), lane), under)); \
+} while (0)
+			PIXEL(0, vget_low_u32, 0);
+			PIXEL(1, vget_low_u32, 1);
+			PIXEL(2, vget_high_u32, 0);
+			PIXEL(3, vget_high_u32, 1);
+#undef PIXEL
+		}
+		return;
+	}
+#endif
 	if (dots == 1) {
 		for (u32 x = 0; x < 320; ++x) {
 			u32 color = line[x], under = pixels[x];
