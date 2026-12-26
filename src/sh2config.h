@@ -32,6 +32,12 @@ void m32xDack(unsigned which, unsigned ch);
 
 #define SH2_SCI_LINK
 
+// SDRAM's clocks: Sega gives 12 a line at most and 2 a write; a console's own are nearer 10 (a line in the row
+// it has open) and 2, one write right after another.
+#define SH2_SDRAM_READ 10
+#define SH2_SDRAM_WRITE 2
+#define SH2_SDRAM_RECOVERY 0
+
 extern int m32xSh2Mode;
 #define SH2_MODE m32xSh2Mode
 #define SH2_TURN() (m32xSh2Mode <= SH2_MODE_FAST ? 256 : m32xSh2Mode == SH2_MODE_BALANCED ? 64 : 0)
@@ -63,12 +69,12 @@ extern uintptr_t m32xBootMap[2];
 #define SH2_CODE(A) (SH2_PLAIN(A) || (A) < 0x4000)
 // The communication ports, which only a write changes.
 #define SH2_POLL_PORTS 0x20004020u
-uint16_t m32xPort(uint32_t A);
+uint16_t m32xPort(unsigned which, uint32_t A);  // (what this CPU's next read gives)
 // Balanced and Fast: the slave sees what is in them before the master writes over it. (At power-on a game has
 // both wait for the same word from the 68000, and the master clears it as soon as it has it.)
 #define SH2_SYNC_WRITE(A) (((A) & 0x07FFFFF0) == 0x4020)
 #define SH2_SYNC_READ 1
-#define SH2_POLL_PORT(A) m32xPort(A)
+#define SH2_POLL_PORT(which, A) m32xPort((which), (A))
 // SDRAM (cached and cache-through), which only the SH-2s write while a slice runs (their DMA runs
 // between slices).
 #define SH2_POLL_RAM_MASK 0xDFFC0000u

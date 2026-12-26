@@ -2806,8 +2806,10 @@ bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	}
 	c->romSize = (u32) (size >> 1);
 	c->romMask = roundUp(c->romSize) - 1;
-	c->rom = malloc(sizeof(u16) * (c->romMask + 1));
-	memset(c->rom, 0xff, sizeof(u16) * (c->romMask + 1));
+	// (64 KiB at least: what the SH-2s' fetches are mapped by.)
+	const size_t words = c->romMask + 1 > 0x8000 ? c->romMask + 1 : 0x8000;
+	c->rom = malloc(sizeof(u16) * words);
+	memset(c->rom, 0xff, sizeof(u16) * words);
 	for (u32 n = 0; n < c->romSize; ++n) {
 		c->rom[n] = (u16) (image[n * 2] << 8 | image[n * 2 + 1]);
 	}

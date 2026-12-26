@@ -43,6 +43,53 @@ static inline u64 threadAt(i32 ts) {
 	return m32x.thread.clock + (u64) (ts - m32x.shTs) * m32x.thread.scalar;
 }
 
+// Balanced and Fast: the slave catches up a whole turn at once, and in it can write over a value of its own
+// that the master is waiting for (a game's slave takes a command by putting 0 in a port, and its next one
+// there a few instructions on). The master's next read has that value first, if it comes soon: a loop on the
+// port, which would have seen it. (In a state: timesPacked.)
+enum { UNSEEN_CLOCKS = 128 };
+static struct {
+	u16 value[2];
+	u8 pair;  // which two of the eight ports
+	u8 mask;  // which of the two
+	i32 until;
+} unseen;
+static i32 slaveWroteAt[8];  // the master's time at the slave's last write of each
+
+static void slaveWritesForget(void) {
+	for (unsigned n = 0; n < 8; ++n) {
+		slaveWroteAt[n] = INT32_MIN;
+	}
+}
+
+static void portWritten(bool slave, unsigned n, u16 before) {
+	const u8 bit = (u8) (1 << (n & 1));
+	if (!slave) {
+		slaveWroteAt[n] = INT32_MIN;
+		if (unseen.pair == n >> 1) {
+			unseen.mask &= (u8) ~bit;
+		}
+		return;
+	}
+	const i32 now = CPU[0].timestamp;
+	if (SH2_TURN() && slaveWroteAt[n] == now && before != m32x.communication[n]) {
+		if (unseen.pair != n >> 1 || now > unseen.until) {
+			unseen.pair = (u8) (n >> 1);
+			unseen.mask = 0;
+		}
+		if (!(unseen.mask & bit)) {
+			unseen.value[n & 1] = before;
+			unseen.mask |= bit;
+			unseen.until = now + UNSEEN_CLOCKS;
+		}
+	}
+	slaveWroteAt[n] = now;
+}
+
+static inline bool portUnseen(unsigned which, unsigned n, i32 at) {
+	return unseen.mask && !which && unseen.pair == n >> 1 && unseen.mask >> (n & 1) & 1 && at <= unseen.until;
+}
+
 // The 32X's interrupts by level: VRES 14, VINT 12, HINT 10, CMD 8, PWM 6.
 static void irqUpdate(unsigned n) {
 	const struct M32xCpu* c = &m32x.cpu[n];
@@ -399,9 +446,15 @@ static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 	case 0x4028:
 	case 0x402a:
 	case 0x402c:
-	case 0x402e:
-		data = m32x.communication[address >> 1 & 7];
+	case 0x402e: {
+		const unsigned n = address >> 1 & 7;
+		data = m32x.communication[n];
+		if (UNLIKELY(portUnseen(which, n, CPU[0].timestamp))) {
+			data = unseen.value[n & 1];
+			unseen.mask &= (u8) ~(1 << (n & 1));
+		}
 		break;
+	}
 	case 0x4030:
 		SET(data, 0, 1, m32x.pwm.lmode);
 		SET(data, 2, 3, m32x.pwm.rmode);
@@ -496,12 +549,14 @@ static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower
 	}
 	if (address >= 0x4020 && address <= 0x402f) {
 		u16* word = &m32x.communication[address >> 1 & 7];
+		const u16 before = *word;
 		if (upper) {
 			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
 		}
 		if (lower) {
 			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
 		}
+		portWritten(which, address >> 1 & 7, before);
 	}
 	if (address == 0x4030) {
 		if (lower) {
@@ -614,6 +669,21 @@ static inline __attribute__((always_inline)) void writeFramebuffer(unsigned uppe
 
 // The SH-2s' bus. A wait goes on the CPU's bus time, or its DMA's.
 
+// The clocks each takes, from Sega's 32X Hardware Manual (4.1): its waits and the 2 of a bus cycle.
+enum { CLOCKS_BOOT = 3, CLOCKS_REGISTER = 3, CLOCKS_VDP = 7, CLOCKS_PALETTE = 7, CLOCKS_CARTRIDGE = 8, CLOCKS_FRAMEBUFFER_READ = 7 };
+
+// A word into the frame buffer's queue of four from t: 3 clocks, or 5 once it's full, as fast as it empties.
+// Returns when the bus is free. (In a state: timesPacked.) Balanced and Fast take a time between: there one SH-2
+// runs a turn ahead, and the other would wait for what it writes only later.
+static i32 queueEmptyAt;
+static inline i32 framebufferQueue(i32 t) {
+	if (SH2_TURN()) {
+		return t + 4;
+	}
+	queueEmptyAt = (queueEmptyAt > t ? queueEmptyAt : t) + 5;
+	return queueEmptyAt - 8 > t + 3 ? queueEmptyAt - 8 : t + 3;
+}
+
 static inline void wait(i32* dmaHax, i32 clocks) {
 	if (dmaHax) {
 		*dmaHax += clocks;
@@ -644,7 +714,7 @@ static void pwmCatchUp(i32* dmaHax) {
 }
 
 static u16 readInternal(unsigned which, u32 address, i32* dmaHax) {
-	wait(dmaHax, 1);
+	wait(dmaHax, address >= 0x4200 ? CLOCKS_PALETTE : address >= 0x4100 ? CLOCKS_VDP : CLOCKS_REGISTER);
 	if (address >= 0x4200) {
 		if (!m32x.vdp.framebufferAccess) {
 			return 0;
@@ -652,7 +722,6 @@ static u16 readInternal(unsigned which, u32 address, i32* dmaHax) {
 		if (paletteEngaged()) {
 			stall(dmaHax);
 		}
-		wait(dmaHax, 4);
 		return m32x.vdp.cram[address >> 1 & 0xff];
 	}
 	if (address >= 0x4030 && address <= 0x4038) {
@@ -662,7 +731,7 @@ static u16 readInternal(unsigned which, u32 address, i32* dmaHax) {
 }
 
 static void writeInternal(unsigned which, unsigned upper, unsigned lower, u32 address, u16 data, i32* dmaHax) {
-	wait(dmaHax, 1);
+	wait(dmaHax, address >= 0x4200 ? CLOCKS_PALETTE : address >= 0x4100 ? CLOCKS_VDP : CLOCKS_REGISTER);
 	if (address >= 0x4200) {
 		if (!m32x.vdp.framebufferAccess) {
 			return;
@@ -670,7 +739,6 @@ static void writeInternal(unsigned which, unsigned upper, unsigned lower, u32 ad
 		if (paletteEngaged()) {
 			stall(dmaHax);
 		}
-		wait(dmaHax, 4);
 		writePalette(upper, lower, address, data);
 		return;
 	}
@@ -684,7 +752,7 @@ static void writeInternal(unsigned which, unsigned upper, unsigned lower, u32 ad
 void m32xBusCs0(unsigned which, u32 A, u32* DB, unsigned size, bool write, i32* dmaHax) {
 	const u32 address = A & 0x07fffffe;
 	if (address <= 0x3fff) {
-		wait(dmaHax, 1);
+		wait(dmaHax, CLOCKS_BOOT);
 		if (!write) {
 			*DB = (*DB & 0xffff0000) | boot[which][address >> 1];
 		}
@@ -709,14 +777,14 @@ static u16 busWord(u32 address, unsigned upper, unsigned lower, u16 data, bool w
 		if (m32x.dreq.vram) {
 			stall(dmaHax);
 		}
-		wait(dmaHax, 6);
+		wait(dmaHax, CLOCKS_CARTRIDGE);
 		return mdCartStandardRead(upper, lower, address & 0xffffff, 0);
 	}
 	if (!m32x.vdp.framebufferAccess || framebufferEngaged()) {
 		return 0;
 	}
 	if (!write) {
-		wait(dmaHax, 5);
+		wait(dmaHax, CLOCKS_FRAMEBUFFER_READ);
 		return m32x.vdp.dram[m32x.vdp.bbram + (address >> 1 & 0xffff)];
 	}
 	address &= 0x0403ffff;
@@ -724,7 +792,8 @@ static u16 busWord(u32 address, unsigned upper, unsigned lower, u16 data, bool w
 	if (!overwrite && !data && (!upper || !lower)) {
 		return 0;  // a zero byte doesn't go through
 	}
-	wait(dmaHax, 4);
+	i32* const t = dmaHax ? dmaHax : &SH7095_mem_timestamp;
+	*t = framebufferQueue(*t);
 	writeFramebuffer(upper, lower, address, data, overwrite);
 	return 0;
 }
@@ -756,8 +825,9 @@ void m32xBusCs12(unsigned which, u32 A, u32* DB, unsigned size, bool write, i32*
 }
 
 // A communication port's word (sh2config.h SH2_POLL_PORT).
-uint16_t m32xPort(uint32_t A) {
-	return m32x.communication[A >> 1 & 7];
+uint16_t m32xPort(unsigned which, uint32_t A) {
+	const unsigned n = A >> 1 & 7;
+	return portUnseen(which, n, CPU[0].timestamp) ? unseen.value[n & 1] : m32x.communication[n];
 }
 
 // A CPU's write of the frame buffer as m32xBusCs12 has it, in one step (sh2config.h SH2_DIRECT_WRITE).
@@ -770,27 +840,27 @@ int32_t m32xFramebufferWrite(uint32_t A, uint32_t V, unsigned size, int32_t t) {
 	const u32 at = A >> 1 & 0xffff;
 	if (size == 1) {
 		if (!V) {
-			return overwrite ? t + 4 : t;  // a zero byte doesn't go through
+			return overwrite ? framebufferQueue(t) : t;  // a zero byte doesn't go through
 		}
 		words[at] = (u16) (A & 1 ? (words[at] & 0xff00) | V : (words[at] & 0x00ff) | V << 8);
-		return t + 4;
+		return framebufferQueue(t);
 	}
 	if (overwrite) {
 		if (size == 4) {
 			writeFramebuffer(1, 1, A, (u16) (V >> 16), true);
 			writeFramebuffer(1, 1, A | 2, (u16) V, true);
-			return t + 8;
+			return framebufferQueue(framebufferQueue(t));
 		}
 		writeFramebuffer(1, 1, A, (u16) V, true);
-		return t + 4;
+		return framebufferQueue(t);
 	}
 	if (size == 4) {
 		words[at] = (u16) (V >> 16);
 		words[at | 1] = (u16) V;
-		return t + 8;
+		return framebufferQueue(framebufferQueue(t));
 	}
 	words[at] = (u16) V;
-	return t + 4;
+	return framebufferQueue(t);
 }
 
 // CS3: SDRAM, 256 KiB at 0x06000000. Its timing is in the SH-2's bus controller.
@@ -884,6 +954,13 @@ static void rebase(void) {
 	}
 	// (not put up to 0 once it has passed: a CPU can be a little behind, at a time below that)
 	m32x.fillUntil = m32x.fillUntil > INT32_MIN + shift ? m32x.fillUntil - shift : INT32_MIN;
+	queueEmptyAt = INT32_MIN / 2;
+	if (unseen.until < shift) {
+		unseen.mask = 0;
+	} else {
+		unseen.until -= shift;
+	}
+	slaveWritesForget();
 	m32x.shTs = shEnd = 0;
 	sh2SlaveSettle();  // (as a state saved here has it)
 	sh2FrameStart();  // (Fast: a frame starts the same after a state is loaded as when it goes on)
@@ -971,9 +1048,9 @@ static u32 romPlain(void) {
 	}
 	u32 end = c->romSize * 2 < 0x400000 ? c->romSize * 2 : 0x400000;
 	if ((c->ramMode || c->m24c) && c->sramAddr < end) {
-		end = c->sramAddr;
+		end = c->sramAddr & ~0xffffu;
 	}
-	return end & ~0xffffu;
+	return end & ~0xfu;  // (whole lines of the cache)
 }
 
 static void cpuReset(bool powerOn) {
@@ -1007,7 +1084,8 @@ void m32xPower(bool reset) {
 		m32xRomPlain = romPlain();
 		mapPages(0, 0x1fffffff, nothing, sizeof(nothing));
 		if (m32xRomPlain) {
-			mapPages(0x02000000, 0x02000000 + m32xRomPlain - 1, md.cart.rom, m32xRomPlain);
+			// (The last page whole, over the 0xff mdLoad() has after the ROM: only a fetch gets there.)
+			mapPages(0x02000000, 0x02000000 + m32xRomPlain - 1, md.cart.rom, (m32xRomPlain + 0xffff) & ~0xffffu);
 		}
 		mapPages(0x06000000, 0x0603ffff, m32xSdram, sizeof(m32xSdram));
 		SH7095_mem_timestamp = 0;
@@ -1018,6 +1096,9 @@ void m32xPower(bool reset) {
 		sh2SetMD5(&CPU[1], true);
 		m32x.thread.clock = md.cpuThread.clock;
 		m32x.shTs = shEnd = 0;
+		queueEmptyAt = INT32_MIN / 2;
+		memset(&unseen, 0, sizeof(unseen));
+		slaveWritesForget();
 		m32x.dmaAt[0] = m32x.dmaAt[1] = SH2_TS_DISABLED;
 		m32x.fillUntil = 0;
 	}
@@ -1092,16 +1173,41 @@ static __attribute__((cold)) void busLoaded(void) {
 	// (SH7095_DB, the last value on the data bus, can be any 32 bits.)
 }
 
+// The port's value the master hasn't seen and the frame buffer's queue, in the 24 bits over a state's mode: which
+// port (4 bits), how long from now it's kept (8), and when the queue is empty (12: from 2048 clocks before the
+// bus's time, 0 if sooner). The value itself is where m32x's pointer would be. 0 in a state from before these.
+static u32 timesPacked(void) {
+	u32 bits = 0;
+	const i64 kept = (i64) unseen.until - CPU[0].timestamp;
+	if (unseen.mask && kept >= 0) {
+		bits = (u32) (unseen.mask | unseen.pair << 2) | (u32) (kept < 0xff ? kept : 0xff) << 4;
+	}
+	const i64 empty = (i64) queueEmptyAt - SH7095_mem_timestamp + 2048;
+	return bits | (u32) (empty < 0 ? 0 : empty > 0xfff ? 0xfff : empty) << 12;
+}
+
+static void timesUnpack(u32 bits) {
+	unseen.mask = bits & 3;
+	unseen.pair = bits >> 2 & 3;
+	unseen.until = CPU[0].timestamp + (i32) (bits >> 4 & 0xff);
+	const u32 empty = bits >> 12;
+	queueEmptyAt = empty ? SH7095_mem_timestamp - 2048 + (i32) empty : INT32_MIN / 2;
+	slaveWritesForget();
+}
+
 static void stateBus(struct M32xState* sm, bool load) {
 	m32xStateBytes(sm, load, &SH7095_mem_timestamp, sizeof(u32));
 	m32xStateBytes(sm, load, &SH7095_DB, sizeof(u32));
 	// The mode it was saved in, 1 up (0: a state from before it was kept), where the bus's lock was, always 0.
-	u32 mode = (u32) setUp + 1;
+	u32 mode = ((u32) setUp + 1) | timesPacked() << 8;
 	m32xStateBytes(sm, load, &mode, sizeof(u32));
+	const u32 times = mode >> 8;
+	mode &= 0xff;
 	sh2StateAction(&CPU[0], sm, load);
 	sh2StateAction(&CPU[1], sm, load);
 	if (load) {
 		busLoaded();
+		timesUnpack(times);
 		// Balanced and Fast leave lines in the caches that memory has moved on from, which Exact would run:
 		// another mode's state starts with them empty, as a change of mode does (m32xSync).
 		if (mode && mode != (u32) setUp + 1) {
@@ -1119,6 +1225,7 @@ void m32xStateSave(u8* at) {
 	sh2SlaveSettle();
 	struct M32xState sm = {at};
 	m32xStateBytes(&sm, false, &m32x, sizeof(m32x));
+	memcpy(at + offsetof(struct M32x, pwmSample), unseen.value, sizeof(unseen.value));
 	m32xStateBytes(&sm, false, m32xSdram, sizeof(m32xSdram));
 	stateBus(&sm, false);
 }
@@ -1133,6 +1240,7 @@ void m32xStateLoad(const u8* at) {
 	}
 	m32xStateBytes(&sm, true, &m32x, sizeof(m32x));
 	m32x.pwmSample = pwmSample;
+	memcpy(unseen.value, at + offsetof(struct M32x, pwmSample), sizeof(unseen.value));
 	memcpy(before, m32xSdram, sizeof(m32xSdram));
 	m32xStateBytes(&sm, true, m32xSdram, sizeof(m32xSdram));
 	sh2CodeLoaded(before, m32xSdram);
@@ -1437,6 +1545,7 @@ void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) 
 		if (upper) {
 			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
 		}
+		portWritten(false, address >> 1 & 7, 0);
 	}
 	// The 68000 can't set the sound's interrupt rate.
 	if (address == 0xa15130 && lower) {
