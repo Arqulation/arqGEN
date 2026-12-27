@@ -1242,9 +1242,25 @@ static bool mcdAsked;  // the 68000 has read or written the Mega CD's registers 
 // (Not for the 32X's registers: nothing behind them waits on the Z80, the sound chips or the VDP but at
 // the VDP's events, which keep catching up anyway, and sync32x brings the SH-2s up. A game polling them
 // otherwise paid for two catch-ups a read.)
+// Fast: nor for the Z80's RAM and its bus: only the Z80 is brought up. (A game that feeds its sound program
+// samples asks for the bus hundreds of times a frame.)
+static inline bool catchUpZ80(u32 address) {
+	if (arq_genMode != MODE_FAST || !((address >= 0xa00000 && address <= 0xa03fff) || (address >= 0xa11100 && address <= (md.apu.resLine ? 0xa112ffu : 0xa111ffu))) ||
+	    md.apu.running || md.bus.acquired) {
+		return false;
+	}
+	if (md.apuThread.clock < waited) {
+		u64 now = md.cpuThread.clock;
+		md.cpuThread.clock = mdSoundDue = waited;
+		mdApuRunFast();
+		md.cpuThread.clock = now;
+	}
+	return true;
+}
+
 static inline void catchUpFor(u32 address) {
 	if (catchAt && address >= (mdC2 ? 0x840000u : 0xa00000u) && address <= 0xdfffff && md.active == MD_ACTIVE_CPU &&
-	    !(md.mega32X && address >= 0xa15100 && address <= 0xa153ff)) {
+	    !(md.mega32X && address >= 0xa15100 && address <= 0xa153ff) && !catchUpZ80(address)) {
 		u64 now = md.cpuThread.clock;
 		md.cpuThread.clock = mdSoundDue = waited;
 		catchUp();
@@ -1477,6 +1493,9 @@ static void mdRvSwitched(void) {
 // them waits on the SH-2s, which catch up at the next read (sync32x), so it's skipped as one on RAM is.
 // Each pass otherwise left the compiled code and ran the SH-2s a few dozen clocks.
 static u32 idleWrites, idleReads, idleComm;
+// Fast: the last write to the VDP's ports. The same one again, if it sets a register, changes nothing: a loop
+// that waits for an interrupt and sets one each time round is idle too.
+static u32 idleVdp;
 
 static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
 	cpuPay();
@@ -1539,6 +1558,13 @@ static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 dat
 	idleWrites++;
 	if ((address & 0xffffff) < 0xe00000) {
 		jit68Stop = 1;
+		if ((address & 0xffffff) >= 0xc00000) {
+			u32 const what = (address & 0x1c) << 16 | data;
+			if (what == idleVdp && (what & 0x1cc000) == 0x048000 && upper && lower && arq_genMode == MODE_FAST) {
+				idleWrites--;
+			}
+			idleVdp = upper && lower ? what : 0;
+		}
 	} else if (jit68RamCode[address >> 4 & (JIT68_PIECES - 1)]) {
 		jit68RamWritten(address >> 4 & (JIT68_PIECES - 1));
 	}
@@ -1668,6 +1694,7 @@ static void idleWatch(u32 from) {
 static void replayPoint(bool loaded) {
 	(void) loaded;
 	idle.watching = false;
+	idleVdp = 0;
 	jit68Replay();
 	if (md.mega32X) {
 		m32xReplayPoint();
