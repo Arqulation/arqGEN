@@ -593,6 +593,7 @@ void mdDrawLineLive(const struct MdLine* l);
 void mdVdpRun(void);
 void mdVdpSync(void);
 bool mdVdpIrqNear(void);
+u64 mdVdpStatusUntil(u16 status);
 void mdVdpPower(bool reset);
 void mdPsgRunTo(u64 until);
 // The same PSG sample given count times (in place of md.psgSample's, where it is set as well).

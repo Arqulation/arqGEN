@@ -2589,6 +2589,21 @@ static void linePlace(void) {
 	v.state.hblank = wide ? h >= 0xb3 || h < 0x05 : h >= 0x93 || h < 0x05;
 }
 
+// Until when the status just read reads the same: the horizontal blanking's next edge in the line (the VDP's next
+// event, which may change the rest, is the caller's to look at). 0: not known, with a transfer or the FIFO still
+// going or flags in it that the read cleared.
+u64 mdVdpStatusUntil(u16 status) {
+	u64 now = md.cpuThread.clock;
+	if (!lineEngine() || (v.pc != 1 && v.pc != 2) || (status & 0x60) || v.command.pending || now < lineDmaBusy || now < lineFifo[3]) {
+		return 0;
+	}
+	bool wide = v.latch.displayWidth;
+	u64 start = lineStart();
+	u32 steps = wide ? 210 : 171, clocks = lineClocks(wide), into = now > start ? (u32) ((now - start) / md.vdpThread.scalar) : 0;
+	u32 slot = into * steps / clocks, edge = slot < 5 ? 5 : slot < (wide ? 0xb3u : 0x93u) ? (wide ? 0xb3 : 0x93) : steps;
+	return start + (u64) (edge * clocks / steps) * md.vdpThread.scalar;
+}
+
 static void linePoll(void) {
 	v.irq.delay = 0;
 	irqPoll();

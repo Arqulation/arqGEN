@@ -39,7 +39,7 @@
 // JIT68_ROUND: how much is compiled before every block goes (jit68Entered), in instructions, a block's entry
 // and exit counted as JIT68_AROUND of them. JIT68_LINKED: the most clocks in a block that is linked to.
 // JIT68_CODE holds two such rounds of either machine's code.
-enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 24 << 20, JIT68_LINKS = 1 << 15, JIT68_ROUND = 1 << 16, JIT68_AROUND = 4, JIT68_LINKED = 512 };
+enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 24 << 20, JIT68_LINKS = 1 << 15, JIT68_ROUND = 1 << 16, JIT68_AROUND = 4, JIT68_LINKED = JIT68_WHOLE };
 
 struct Jit68Block {
 	u32 address;

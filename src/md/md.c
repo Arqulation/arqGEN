@@ -283,6 +283,9 @@ static u64 waited;  // the 68000's clock at its last wait
 // linked blocks may still run on for before the next event (m68kjit.inc), less what is paid meanwhile.
 static u8 jit68Stop;
 static u32 jit68Limit;
+// Fast: it stays after such an access that brought neither (jit68Access). Set as the blocks are entered.
+static bool jit68Stays;
+enum { JIT68_WHOLE = 512 };  // (m68kjit.inc's JIT68_LINKED)
 
 static NOINLINE void cpuCatchUp(u64 before) {
 	mdSoundDue = before;
@@ -1258,9 +1261,17 @@ static inline bool catchUpZ80(u32 address) {
 	return true;
 }
 
-static inline void catchUpFor(u32 address) {
+// Fast: nor for the VDP's status and counters, nor for setting a register to what it was just set to: the VDP is
+// where it was at its last event, the next one is still to come, and the ports work out the place in the line.
+static bool vdpAgain;  // (cpuWrite: this write is the last one again)
+static inline bool catchUpNot(u32 address, bool read) {
+	return arq_genMode == MODE_FAST && !mdC2 && (address & 0xe700e0) == 0xc00000 &&
+	       (read ? (address & 0x1c) == 0x04 || (address & 0x1c) == 0x08 : vdpAgain);
+}
+
+static inline void catchUpFor(u32 address, bool read) {
 	if (catchAt && address >= (mdC2 ? 0x840000u : 0xa00000u) && address <= 0xdfffff && md.active == MD_ACTIVE_CPU &&
-	    !(md.mega32X && address >= 0xa15100 && address <= 0xa153ff) && !catchUpZ80(address)) {
+	    !(md.mega32X && address >= 0xa15100 && address <= 0xa153ff) && !catchUpNot(address, read) && !catchUpZ80(address)) {
 		u64 now = md.cpuThread.clock;
 		md.cpuThread.clock = mdSoundDue = waited;
 		catchUp();
@@ -1295,7 +1306,7 @@ static void mdBankSwitched(void);
 static void mdRvSwitched(void);
 
 u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
-	catchUpFor(address);
+	catchUpFor(address, true);
 	sync32x(address);
 	int clocks = mdBusRefreshBegin(address);
 	if (clocks) {
@@ -1316,7 +1327,7 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		// frame buffer's owner and the SH-2s' interrupts, which change nothing the 68000 reads from.
 		bool adapter = m32x.io.adapterEnable, rv = m32x.dreq.vram;
 		u32 bank = m32x.io.romBank;
-		catchUpFor(address);
+		catchUpFor(address, false);
 		sync32x(address);
 		int clocks = mdBusRefreshBegin(address);
 		if (clocks) {
@@ -1333,7 +1344,7 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		}
 		return;
 	}
-	catchUpFor(address);
+	catchUpFor(address, false);
 	sync32x(address);
 	int clocks = mdBusRefreshBegin(address);
 	if (clocks) {
@@ -1496,15 +1507,47 @@ static u32 idleWrites, idleReads, idleComm;
 // Fast: the last write to the VDP's ports. The same one again, if it sets a register, changes nothing: a loop
 // that waits for an interrupt and sets one each time round is idle too.
 static u32 idleVdp;
+// Fast: and the VDP's status, which reads the same until idleUntil: rounds are skipped up to there.
+static u64 idleUntil;
+
+// At the end of an access past the page table's: whether the block leaves after it. In Fast it goes on unless the
+// rest has to catch up at once (catchAt: something reached that may bring an event) or the mapping changed;
+// what else asks for it (an event met on the way, code written over, a bank switched) set jit68Stop itself.
+// The waits in the access came off the time left too.
+static inline void jit68Access(void) {
+	if (!jit68Stays || !pagesMade || md.bus.acquired || md.cpu.state.interruptPending || catchAt <= md.cpuThread.clock) {
+		jit68Stop = 1;
+		return;
+	}
+	u64 ahead = (catchAt - md.cpuThread.clock) / md.cpuThread.scalar;
+	u32 whole = irqNear ? JIT68_WHOLE : 0;
+	ahead = ahead < 0x10000 ? ahead : 0x10000;
+	jit68Limit = ahead < whole ? 0 : (u32) ahead - whole;
+}
+
+static u16 cpuReadPast(unsigned upper, unsigned lower, u32 address);
 
 static NOINLINE u16 cpuReadSlow(unsigned upper, unsigned lower, u32 address) {
+	u16 data = cpuReadPast(upper, lower, address);
+	if (arq_genMode == MODE_FAST && !mdC2 && (address & 0xe700fc) == 0xc00004) {
+		u64 until = mdVdpStatusUntil(data);
+		if (until) {
+			idleReads--;
+			idleUntil = until < idleUntil ? until : idleUntil;
+		}
+	}
+	jit68Access();
+	return data;
+}
+
+static inline u16 cpuReadPast(unsigned upper, unsigned lower, u32 address) {
 	cpuPay();
 	if (md.mega32X && (address & 0xfffff0) == 0xa15120) {
 		idleComm++;
+		jit68Stop = 1;  // (a loop on them is the run loop's to skip)
 	} else {
 		idleReads++;
 	}
-	jit68Stop = 1;
 	if (arq_genMode != MODE_EXACT && !pagesMade) {
 		makePages();
 	}
@@ -1557,11 +1600,12 @@ static void jit68RamWritten(u32 piece);
 static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	idleWrites++;
 	if ((address & 0xffffff) < 0xe00000) {
-		jit68Stop = 1;
 		if ((address & 0xffffff) >= 0xc00000) {
 			u32 const what = (address & 0x1c) << 16 | data;
 			if (what == idleVdp && (what & 0x1cc000) == 0x048000 && upper && lower && arq_genMode == MODE_FAST) {
 				idleWrites--;
+				vdpAgain = true;
+				jit68Stop = 1;
 			}
 			idleVdp = upper && lower ? what : 0;
 		}
@@ -1582,6 +1626,8 @@ static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 dat
 		return;
 	}
 	mdBusWrite(upper, lower, address, data);
+	vdpAgain = false;
+	jit68Access();
 }
 
 #define m68k md.cpu.m68k
@@ -1660,6 +1706,7 @@ static void idleWatch(u32 from) {
 	if (!idle.watching) {
 		if (next <= from && from - next <= 16 && catchAt && !m68k.r.stop) {
 			idle.watching = true, idle.steps = 0, idle.head = next;
+			idleUntil = ~(u64) 0;
 			idle.writes = idleWrites, idle.reads = idleReads, idle.clock = md.cpuThread.clock;
 			memcpy(idle.d, m68k.r.d, sizeof(idle.d)), memcpy(idle.a, m68k.r.a, sizeof(idle.a));
 			idle.c = m68k.r.c, idle.v = m68k.r.v, idle.z = m68k.r.z, idle.n = m68k.r.n, idle.x = m68k.r.x, idle.i = m68k.r.i, idle.s = m68k.r.s;
@@ -1679,10 +1726,11 @@ static void idleWatch(u32 from) {
 		return;
 	}
 	u64 round = md.cpuThread.clock - idle.clock;
-	if (!round || !catchAt || catchAt <= md.cpuThread.clock) {
+	u64 until = idleUntil < catchAt ? idleUntil : catchAt;
+	if (!round || until <= md.cpuThread.clock) {
 		return;
 	}
-	u64 rounds = (catchAt - md.cpuThread.clock) / round;
+	u64 rounds = (until - md.cpuThread.clock) / round;
 	if (rounds > 1) {
 		cpuStep((u32) ((rounds - 1) * round / md.cpuThread.scalar));  // (short of the event: the last rounds run)
 	}
@@ -1780,6 +1828,7 @@ static void jit68Run(const a64ins* code, u32 from, bool checking) {
 	// ends before it; checking, one block at a time)
 	u32 ahead = clocksAhead(), whole = irqNear ? JIT68_LINKED : 0;
 	jit68Limit = checking || ahead < whole ? 0 : ahead - whole;
+	jit68Stays = arq_genMode == MODE_FAST && !checking && !md.megaCD && !md.trace;
 	if (checking) {
 		jit68Checked(code, from);
 	} else {
