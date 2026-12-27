@@ -1125,7 +1125,7 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 		if (md.cart.board == MD_BOARD_SVP) {
 			data = mdSvpReadIO(address, data);
 		}
-		if (md.mega32X) {
+		if (md.mega32X && m32xIo(address)) {
 			data = m32xReadExternalIO(upper, lower, address, data);
 		}
 		if (md.megaCD) {
@@ -1212,7 +1212,7 @@ void mdBusAccessWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (address <= 0xbfffff) {
 		cartWriteIO(upper, lower, address, data);
-		if (md.mega32X) {
+		if (md.mega32X && m32xIo(address)) {
 			m32xWriteExternalIO(upper, lower, address, data);
 		}
 		if (md.megaCD) {

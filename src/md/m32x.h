@@ -109,6 +109,10 @@ u16 m32xCartRead(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xCartWrite(unsigned upper, unsigned lower, u32 address, u16 data);
 u16 m32xReadExternal(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xWriteExternal(unsigned upper, unsigned lower, u32 address, u16 data);
+// Whether the 68000 reaches the 32X at an address in $a10000-$bfffff: its name or its registers.
+static inline bool m32xIo(u32 address) {
+	return (address >= 0xa15100 && address <= 0xa153ff) || (address >= 0xa130ec && address <= 0xa130ef);
+}
 u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data);
 // Save states: the 32X with its SH-2s and SDRAM.

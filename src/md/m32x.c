@@ -593,6 +593,19 @@ static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 
 static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower, u32 address, u16 data) {
 	struct M32xCpu* c = &m32x.cpu[which];
+	// (First: what a game reaches most.)
+	if (address >= 0x4020 && address <= 0x402f) {
+		u16* word = &m32x.communication[address >> 1 & 7];
+		const u16 before = *word;
+		if (upper) {
+			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
+		}
+		if (lower) {
+			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
+		}
+		portWritten(which, address >> 1 & 7, before);
+		return;
+	}
 	if (address == 0x4000) {
 		if (lower) {
 			c->pwm.enable = BIT(data, 0);
@@ -628,17 +641,6 @@ static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower
 	}
 	if (address == 0x4000 || (address >= 0x4014 && address <= 0x401c)) {
 		irqUpdate(which);
-	}
-	if (address >= 0x4020 && address <= 0x402f) {
-		u16* word = &m32x.communication[address >> 1 & 7];
-		const u16 before = *word;
-		if (upper) {
-			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
-		}
-		if (lower) {
-			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
-		}
-		portWritten(which, address >> 1 & 7, before);
 	}
 	if (address == 0x4030) {
 		if (lower) {
@@ -1442,6 +1444,10 @@ void m32xWriteExternal(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
+	// (First: what a game reaches most.)
+	if (address >= 0xa15120 && address <= 0xa1512f) {
+		return m32x.communication[address >> 1 & 7];
+	}
 	if (address >= 0xa130ec && address <= 0xa130ef) {
 		if (address == 0xa130ec && upper) {
 			SET(data, 8, 15, 'M');
@@ -1488,9 +1494,6 @@ u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (address == 0xa1511a) {
 		data = m32x.io.cartridgeMode;
-	}
-	if (address >= 0xa15120 && address <= 0xa1512f) {
-		data = m32x.communication[address >> 1 & 7];
 	}
 	if (address == 0xa15130) {
 		SET(data, 0, 1, m32x.pwm.lmode);
@@ -1557,6 +1560,18 @@ u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
+	// (First: what a game reaches most.)
+	if (address >= 0xa15120 && address <= 0xa1512f) {
+		u16* word = &m32x.communication[address >> 1 & 7];
+		if (lower) {
+			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
+		}
+		if (upper) {
+			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
+		}
+		portWritten(false, address >> 1 & 7, 0);
+		return;
+	}
 	if (address == 0xa15100) {
 		if (lower) {
 			m32x.io.adapterEnable = BIT(data, 0);
@@ -1634,16 +1649,6 @@ void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) 
 	}
 	if (address == 0xa1511a && lower) {
 		m32x.io.cartridgeMode = BIT(data, 0);
-	}
-	if (address >= 0xa15120 && address <= 0xa1512f) {
-		u16* word = &m32x.communication[address >> 1 & 7];
-		if (lower) {
-			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
-		}
-		if (upper) {
-			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
-		}
-		portWritten(false, address >> 1 & 7, 0);
 	}
 	// The 68000 can't set the sound's interrupt rate.
 	if (address == 0xa15130 && lower) {
