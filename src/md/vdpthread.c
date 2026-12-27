@@ -18,7 +18,8 @@
 
 enum { RING = 1 << 16, POOL = 1024 };
 enum { SPIN_MOST = 30000, SPIN_LEAST = 4000 };
-enum { SOUND_BATCH = 128 };  // the FM samples given to the sound thread at a time
+enum { SOUND_BATCH = 256 };  // the FM samples given to the sound thread at a time
+enum { LINE_BATCH = 64 };    // and the lines to the drawing thread, a power of two
 enum { CMD_VRAM, CMD_VSRAM, CMD_CRAM, CMD_LINE, CMD_FM_RUN, CMD_FM_WRITE, CMD_FM_POWER, CMD_JOB, CMD_PSG_RUN, CMD_PSG_WRITE };
 
 // A thread fed through a ring of commands, which it does in order.
@@ -197,6 +198,23 @@ static void drain(struct Worker* w) {
 	if (!w->running) {
 		return;
 	}
+	// (Asleep, all it was given done: the rest, not given yet, is done here, sooner than it would wake. Its
+	// lock is held, so it sees both counters moved when it does.)
+	if (w->head != w->headLocal && __atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST)) {
+		pthread_mutex_lock(&w->lock);
+		if (w->sleeping && __atomic_load_n(&w->tail, __ATOMIC_ACQUIRE) == w->head) {
+			for (u32 n = w->head; n != w->headLocal; ++n) {
+				command(w->ring[n & (RING - 1)]);
+			}
+			__atomic_store_n(&w->tail, w->headLocal, __ATOMIC_RELEASE);
+			__atomic_store_n(&w->head, w->headLocal, __ATOMIC_SEQ_CST);
+			w->tailSeen = w->headLocal;
+		}
+		pthread_mutex_unlock(&w->lock);
+	}
+	if (w->tailSeen == w->headLocal) {
+		return;
+	}
 	publish(w);
 	while (__atomic_load_n(&w->tail, __ATOMIC_ACQUIRE) != w->headLocal) {
 		wakeIfSleeping(w);
@@ -266,7 +284,16 @@ struct MdLine* mdLineNext(bool threaded) {
 	return &pool[linesGiven & (POOL - 1)];
 }
 
+static void fmGive(void);
+
 void mdLineSubmit(struct MdLine* l) {
+	// The picture's last line: the threads are given all there is, and have the lower border's time for it.
+	bool const last = !l->dot && l->vcounter == 223;
+	if (last && sound.running && fmLive) {
+		fmGive();
+		fmUnseen = 0;
+		publish(&sound);
+	}
 	if (l == &scratch) {
 		mdDrawLineLive(l);
 		if (mdLineDrawn) {
@@ -275,8 +302,8 @@ void mdLineSubmit(struct MdLine* l) {
 		return;
 	}
 	push(&draw, (u64) CMD_LINE << 56 | (linesGiven++ & (POOL - 1)));
-	// (Given sixteen lines at a time, so the thread isn't woken for each; a fence gives the rest.)
-	if (!(linesGiven & 15)) {
+	// (Given many lines at a time, so the thread isn't woken for each; a fence gives the rest.)
+	if (last || !(linesGiven & (LINE_BATCH - 1))) {
 		publish(&draw);
 	}
 }
@@ -358,7 +385,9 @@ void mdRenderFence(void) {
 	if (fmLive) {
 		fmGive();
 	}
-	publish(&sound);
+	if (!__atomic_load_n(&sound.sleeping, __ATOMIC_SEQ_CST)) {
+		publish(&sound);  // (awake: it gets on with it meanwhile)
+	}
 	drain(&draw);
 	drain(&sound);
 	if (fmLive) {

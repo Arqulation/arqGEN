@@ -1117,8 +1117,9 @@ static void fillBorder(u32 size, u32 narrowPosition, u32 widePosition) {
 	}
 	i32 index = pixelIndex(h40() ? widePosition : narrowPosition);
 	u32 px = mdC2 ? c2PensNow()[v.io.backgroundColor & 63] : 5 << 9 | cramColor(v.io.backgroundColor);
-	for (u32 n = 0; n < size * (h40() ? 4u : 5u); ++n) {
-		md.canvas[v.dac.pixels + index + (i32) n] = px;
+	u32* const row = &md.canvas[v.dac.pixels + index];
+	for (u32 n = 0, count = size * (h40() ? 4u : 5u); n < count; ++n) {
+		row[n] = px;
 	}
 }
 
@@ -2148,7 +2149,7 @@ void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const
 		hdLine(l, vram, vsram, cram);
 	}
 	if (!l->dot && l->m32x) {
-		m32xLineCompose(l->out + l->m32xOffset, l->m32xLine, l->m32xFlip, l->m32xDots);
+		m32xLineDraw(l->out + l->m32xOffset, &l->m32xLine, l->m32xDots);
 	}
 }
 
@@ -2309,7 +2310,7 @@ static void fastLine(bool wide) {
 	struct MdLine* l = mdLineNext(true);  // (drawn on the drawing thread, or here without one)
 	l->compact = lineCompact(wide);
 	// (the 32X's line over it, as its frame buffer is now: on a 256-wide line a little to the right)
-	l->m32x = md.mega32X && m32xLineDecode(l->m32xLine, vcounter(), &l->m32xFlip);
+	l->m32x = md.mega32X && m32xLineTake(&l->m32xLine, vcounter());
 	l->m32xDots = l->compact ? 1 : 4;
 	l->m32xOffset = l->compact || wide ? 0 : 13;
 	l->out = l->compact ? md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH : &md.canvas[v.dac.active];

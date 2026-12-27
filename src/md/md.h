@@ -80,6 +80,15 @@ struct MdLayer {
 
 // Fast: what one line of the picture is drawn from (vdp.c's fastLine), as it starts: so the drawing can be
 // left to a thread of its own (vdpthread.c), with its own copy of the VDP's memories.
+// A line of the 32X's as it was in its frame buffer when it started (m32xLineTake).
+struct M32xLine {
+	u8 mode, shift;
+	bool recolored;  // (palette: the colours from this line on)
+	u16 flip;
+	u16 words[320];
+	u16 palette[256];
+};
+
 struct MdLine {
 	u32* out;  // where its first column goes on the canvas; for a CRAM dot, where the dot goes
 	u8 dot;    // a CRAM dot (its colour in "color") instead of a line
@@ -96,11 +105,11 @@ struct MdLine {
 	u8 sprites[320];  // the line's sprite pixels, drawn as it starts
 	bool c2;          // an arcade board's, with its colours as the line starts (c2.h)
 	u16 c2Pens[128];
-	// The 32X's picture over it (Fast and Balanced): its pixels as the line starts, put over the line
-	// m32xOffset dots from out, m32xDots to a pixel (m32xLineCompose).
+	// The 32X's picture over it (Fast and Balanced): put over the line m32xOffset dots from out, m32xDots to a
+	// pixel (m32xLineDraw).
 	u8 m32x, m32xDots;
-	u16 m32xOffset, m32xFlip;
-	u16 m32xLine[320];
+	u16 m32xOffset;
+	struct M32xLine m32xLine;
 };
 
 struct MdVdp {

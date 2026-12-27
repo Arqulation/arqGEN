@@ -100,10 +100,11 @@ void m32xSyncTo(u64 until);  // up to a clock it has already passed
 void m32xVblank(bool line);
 void m32xHblank(bool line);
 void m32xScanline(u32* pixels, u32 y, int dots);  // dots: a pixel's on the canvas (1: a compact row)
-// The same in two halves: the line's pixels as they are now (false if it has none), then put over the
-// Mega Drive's line, where and when it is drawn.
-bool m32xLineDecode(u16* line, u32 y, u16* flip);
-void m32xLineCompose(u32* pixels, const u16* line, u32 flip, int dots);
+struct M32xLine;
+// The same in two halves: the line as it is now in the frame buffer (false if it has none), then put over the
+// Mega Drive's line, where and when it is drawn. Every line taken is drawn, in order (the palette's changes).
+bool m32xLineTake(struct M32xLine* l, u32 y);
+void m32xLineDraw(u32* pixels, const struct M32xLine* l, int dots);
 u16 m32xCartRead(unsigned upper, unsigned lower, u32 address, u16 data);
 void m32xCartWrite(unsigned upper, unsigned lower, u32 address, u16 data);
 u16 m32xReadExternal(unsigned upper, unsigned lower, u32 address, u16 data);

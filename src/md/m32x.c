@@ -265,18 +265,35 @@ static void fill(void) {
 // A line of the picture, over the Mega Drive's: dots of its own to a pixel (4, or 1 on a compact line).
 // A pixel goes over the Mega Drive's backdrop always, and over the rest when its through bit says so
 // (set: it shows, unless priority turns that round). Marked (bit 15) as the 32X's.
-bool m32xLineDecode(u16* line, u32 y, u16* flip) {
+// Taken as it is now in the frame buffer (m32xLineTake), and made into pixels where it's drawn, maybe on the
+// drawing thread: that has a palette of its own, which comes with the first line taken after a change.
+static u16 linePalette[256];
+static bool paletteChanged = true;
+
+bool m32xLineTake(struct M32xLine* l, u32 y) {
 	if (y >= (m32x.vdp.latch.lines ? 240u : 224u) || m32x.vdp.latch.mode == 0) {
 		return false;
 	}
-	*flip = m32x.vdp.latch.priority ? 0x8000 : 0;
+	l->flip = m32x.vdp.latch.priority ? 0x8000 : 0;
+	l->mode = m32x.vdp.latch.mode, l->shift = m32x.vdp.latch.dotshift;
 	const u16* fbram = &m32x.vdp.dram[m32x.vdp.fbram];
-	const u16* cram = m32x.vdp.cram;
-	u16 address = fbram[y];
-	if (m32x.vdp.latch.mode == 1) {
-		u32 shift = m32x.vdp.latch.dotshift;
-		if (!shift && address <= 0x10000 - 160) {
-			const u16* words = &fbram[address];
+	// (Mode 1 has two pixels to a word; a run of mode 3 is a word, and may be of one pixel.)
+	u32 const address = fbram[y], words = l->mode == 1 ? 161 : 320, first = words < 0x10000 - address ? words : 0x10000 - address;
+	memcpy(l->words, &fbram[address], first * sizeof(u16));
+	memcpy(l->words + first, fbram, (words - first) * sizeof(u16));
+	l->recolored = paletteChanged;
+	if (paletteChanged) {
+		memcpy(l->palette, m32x.vdp.cram, sizeof(l->palette));
+		paletteChanged = false;
+	}
+	return true;
+}
+
+static void lineDecode(u16* line, const struct M32xLine* l) {
+	const u16* cram = linePalette;
+	const u16* words = l->words;
+	if (l->mode == 1) {
+		if (!l->shift) {
 			for (u32 x = 0; x < 160; ++x) {
 				u16 word = words[x];
 				line[2 * x] = cram[word >> 8];
@@ -284,17 +301,15 @@ bool m32xLineDecode(u16* line, u32 y, u16* flip) {
 			}
 		} else {
 			for (u32 x = 0; x < 320; ++x) {
-				u16 word = fbram[(address + ((x + shift) >> 1)) & 0xffff];
-				line[x] = cram[(x + shift) & 1 ? (u8) word : (u8) (word >> 8)];
+				u16 word = words[(x + 1) >> 1];
+				line[x] = cram[(x + 1) & 1 ? (u8) word : (u8) (word >> 8)];
 			}
 		}
-	} else if (m32x.vdp.latch.mode == 2) {
-		for (u32 x = 0; x < 320; ++x) {
-			line[x] = fbram[(u16) (address + x)];
-		}
+	} else if (l->mode == 2) {
+		memcpy(line, words, 320 * sizeof(u16));
 	} else {
 		for (u32 x = 0; x < 320;) {
-			u16 word = fbram[address++];
+			u16 word = *words++;
 			u32 length = word >> 8;
 			u16 pixel = cram[word & 0xff];
 			u32 count = length + 1 < 320 - x ? length + 1 : 320 - x;
@@ -303,10 +318,9 @@ bool m32xLineDecode(u16* line, u32 y, u16* flip) {
 			}
 		}
 	}
-	return true;
 }
 
-void m32xLineCompose(u32* pixels, const u16* line, u32 flip, int dots) {
+static void lineCompose(u32* pixels, const u16* line, u32 flip, int dots) {
 #if defined(__ARM_NEON)
 	if (dots == 1 || dots == 4) {
 		uint32x4_t const flips = vdupq_n_u32(flip), top = vdupq_n_u32(0x8000), through = vdupq_n_u32(0x800);
@@ -350,10 +364,19 @@ void m32xLineCompose(u32* pixels, const u16* line, u32 flip, int dots) {
 	}
 }
 
+void m32xLineDraw(u32* pixels, const struct M32xLine* l, int dots) {
+	u16 line[320];
+	if (l->recolored) {
+		memcpy(linePalette, l->palette, sizeof(linePalette));
+	}
+	lineDecode(line, l);
+	lineCompose(pixels, line, l->flip, dots);
+}
+
 void m32xScanline(u32* pixels, u32 y, int dots) {
-	u16 line[320], flip;
-	if (m32xLineDecode(line, y, &flip)) {
-		m32xLineCompose(pixels, line, flip, dots);
+	struct M32xLine l;
+	if (m32xLineTake(&l, y)) {
+		m32xLineDraw(pixels, &l, dots);
 	}
 }
 
@@ -707,6 +730,7 @@ static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower
 
 static void writePalette(unsigned upper, unsigned lower, u32 address, u16 data) {
 	u16* word = &m32x.vdp.cram[address >> 1 & 0xff];
+	paletteChanged = true;
 	if (upper) {
 		*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
 	}
@@ -1174,6 +1198,7 @@ void m32xPower(bool reset) {
 
 	memset(m32x.vdp.dram, 0, sizeof(m32x.vdp.dram));
 	memset(m32x.vdp.cram, 0, sizeof(m32x.vdp.cram));
+	paletteChanged = true;
 	m32x.vdp.mode = m32x.vdp.lines = m32x.vdp.priority = m32x.vdp.dotshift = 0;
 	memset(&m32x.vdp.latch, 0, sizeof(m32x.vdp.latch));
 	m32x.vdp.autofillLength = 0;
@@ -1310,6 +1335,7 @@ void m32xStateLoad(const u8* at) {
 		modeSet();  // (now, so that a state of the same mode goes on with its caches)
 	}
 	m32xStateBytes(&sm, true, &m32x, sizeof(m32x));
+	paletteChanged = true;
 	m32x.pwmSample = pwmSample;
 	memcpy(unseen.value, at + offsetof(struct M32x, pwmSample), sizeof(unseen.value));
 	memcpy(before, m32xSdram, sizeof(m32xSdram));
