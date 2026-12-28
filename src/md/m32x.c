@@ -238,8 +238,44 @@ int32_t m32xPollUntil(unsigned which, u32 A, i32 from) {
 	return fenUntil(from);
 }
 
+static void pwmCatchUp(i32* dmaHax);
+static u16 pwmQueueWord(u32 address, u16 data);
+
+static bool pwmTakes(void) {
+	// (A cycle of 1 stops it, and so do the two modes that aren't one.)
+	return m32x.pwm.cycle != 1 && (((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1));
+}
+
+// The time up to which the full and empty bits of the sound's queues stay, brought up to from: a full queue's
+// until the next sample is taken from it, another's until its last is.
+static i32 pwmUntil(i32 from) {
+	const u64 at = threadAt(from);
+	if (!pwmTakes() || m32x.pwm.thread.clock <= at) {
+		return INT32_MAX;  // (the second: it waits for its interrupt, where the piece ends)
+	}
+	u32 samples = 3;
+	for (unsigned n = 0; n < 2; ++n) {
+		const u32 count = n ? m32x.pwm.rfifo.count : m32x.pwm.lfifo.count, left = count == 3 ? 1 : count ? count : 3;
+		samples = left < samples ? left : samples;
+	}
+	u32 clocks = (m32x.pwm.cycle - 1u) & 0xfff;
+	clocks += !clocks;
+	const u64 until = m32x.pwm.thread.clock + m32x.pwm.thread.scalar * clocks * (samples - 1);
+	const i64 end = (i64) from + (i64) ((until - at + m32x.thread.scalar - 1) / m32x.thread.scalar);
+	return end > INT32_MAX ? INT32_MAX : (i32) end;
+}
+
 // The status word as readInternal has it (sh2config.h SH2_POLL_TIMED_WORD).
 bool m32xPollWord(uint32_t A, int32_t t, uint16_t* word, int32_t* until) {
+	if ((A & 0x1f0) == 0x030) {
+		if ((A & 0xe) < 4 || (A & 0xe) > 8) {
+			return false;
+		}
+		pwmCatchUp(&t);
+		*word = pwmQueueWord(0x4030 | (A & 0xe), 0);
+		*until = pwmUntil(t);
+		return true;
+	}
 	if ((A & 0xe) != 0xa) {
 		return false;
 	}
@@ -427,8 +463,7 @@ static void pwmRunTo(u64 until) {
 		if (clocks == 0) {
 			clocks++;
 		}
-		// (A cycle of 1 stops it, and so do the two modes that aren't one.)
-		if (m32x.pwm.cycle != 1 && (((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
+		if (pwmTakes()) {
 			m32x.pwm.lsample = pwmRead(&m32x.pwm.lfifo);
 			m32x.pwm.rsample = pwmRead(&m32x.pwm.rfifo);
 			if (m32x.pwm.periods++ == ((m32x.pwm.timer - 1u) & 15)) {
@@ -464,7 +499,7 @@ static void pwmRunTo(u64 until) {
 
 // When the PWM next asks the SH-2s for samples (its timer's interrupt), or ~0 if it won't.
 static inline __attribute__((always_inline)) u64 pwmNextInterrupt(void) {
-	if (m32x.pwm.cycle == 1 || !(((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
+	if (!pwmTakes()) {
 		return ~0ull;
 	}
 	u32 clocks = (m32x.pwm.cycle - 1u) & 0xfff;
@@ -474,6 +509,28 @@ static inline __attribute__((always_inline)) u64 pwmNextInterrupt(void) {
 }
 
 // The SH-2s' registers at $4000-$43ff.
+
+// 0x4034, 0x4036 and 0x4038: a queue's last sample, and whether it is empty or full.
+static __attribute__((noinline)) u16 pwmQueueWord(u32 address, u16 data) {
+	switch (address) {
+	case 0x4034:
+		SET(data, 0, 12, m32x.pwm.lfifoLatch);
+		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo));
+		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo));
+		break;
+	case 0x4036:
+		SET(data, 0, 12, m32x.pwm.rfifoLatch);
+		SET(data, 14, 14, pwmEmpty(&m32x.pwm.rfifo));
+		SET(data, 15, 15, pwmFull(&m32x.pwm.rfifo));
+		break;
+	case 0x4038:
+		SET(data, 0, 12, m32x.pwm.mfifoLatch);
+		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo) && pwmEmpty(&m32x.pwm.rfifo));
+		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo) || pwmFull(&m32x.pwm.rfifo));
+		break;
+	}
+	return data;
+}
 
 static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 	const struct M32xCpu* c = &m32x.cpu[which];
@@ -547,19 +604,9 @@ static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 		SET(data, 0, 11, m32x.pwm.cycle);
 		break;
 	case 0x4034:
-		SET(data, 0, 12, m32x.pwm.lfifoLatch);
-		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo));
-		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo));
-		break;
 	case 0x4036:
-		SET(data, 0, 12, m32x.pwm.rfifoLatch);
-		SET(data, 14, 14, pwmEmpty(&m32x.pwm.rfifo));
-		SET(data, 15, 15, pwmFull(&m32x.pwm.rfifo));
-		break;
 	case 0x4038:
-		SET(data, 0, 12, m32x.pwm.mfifoLatch);
-		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo) && pwmEmpty(&m32x.pwm.rfifo));
-		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo) || pwmFull(&m32x.pwm.rfifo));
+		data = pwmQueueWord(address, data);
 		break;
 	case 0x4100:
 		SET(data, 0, 1, m32x.vdp.mode);

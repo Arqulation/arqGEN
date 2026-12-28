@@ -97,6 +97,9 @@ int32_t m32xPollUntil(unsigned which, uint32_t A, int32_t from);
 bool m32xPollWord(uint32_t A, int32_t t, uint16_t* word, int32_t* until);
 #define SH2_POLL_TIMED_WORD(W, A, t, word, until) m32xPollWord((A), (t), (word), (until))
 #define SH2_POLL_TIMED_BITS 2
+// And the sound's queues, whose full and empty bits move with its samples.
+#define SH2_SPIN_TIMED(A) ((A) >> 4 == SH2_POLL_TIMED >> 4 || (A) >> 4 == 0x20004030u >> 4)
+#define SH2_SPIN_TIMED_BITS(A) ((A) & 0x100 ? SH2_POLL_TIMED_BITS : 0xc000)
 
 static inline __attribute__((format(printf, 1, 2))) void m32xSh2Dbg(const char* format, ...) {
 	(void) format;
