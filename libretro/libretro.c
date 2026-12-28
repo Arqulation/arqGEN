@@ -3637,7 +3637,9 @@ static void biosBram(bool load) {
 }
 
 // Where the Mega CD's and 32X's memories are, by the 68000's or the SH-2s' addresses, for achievements
-// (the Mega CD's program RAM above them all, at $80020000, so that all of it can be reached).
+// (the Mega CD's program RAM above them all, at $80020000, so that all of it can be reached); and the
+// ColecoVision's, its Super Game Module's RAM above the Z80's addresses (at $10000, where
+// achievements look for it), as it would hide the BIOS and the console's RAM.
 static void giveMemoryMaps(void) {
 	const u64 flags = RETRO_MEMDESC_SYSTEM_RAM;
 	if (systemKind == SYSTEM_MCD) {
@@ -3653,6 +3655,15 @@ static void giveMemoryMaps(void) {
 		descriptors[0] = (struct retro_memory_descriptor) {flags, md.cpu.ram, 0, 0xff0000, 0, 0, sizeof(md.cpu.ram), "68KRAM"};
 		descriptors[1] = (struct retro_memory_descriptor) {flags, m32xSdram, 0, 0x06000000, 0, 0, sizeof(m32xSdram), "SDRAM"};
 		struct retro_memory_map map = {descriptors, 2};
+		environment(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
+	} else if (systemKind == SYSTEM_SG && sg.model == SG_COLECO && !adamOn) {
+		// (a frontend wants each one's length a power of two)
+		static struct retro_memory_descriptor descriptors[4];
+		descriptors[0] = (struct retro_memory_descriptor) {flags, sg.ram, 0, 0x6000, 0, 0, 0x400, "RAM"};
+		descriptors[1] = (struct retro_memory_descriptor) {flags, coleco.ram, 0, 0x10000, 0, 0, 0x2000, "SGMLOW"};
+		descriptors[2] = (struct retro_memory_descriptor) {flags, coleco.ram, 0x2000, 0x12000, 0, 0, 0x2000, "SGMHIGH"};
+		descriptors[3] = (struct retro_memory_descriptor) {flags, coleco.ram, 0x4000, 0x14000, 0, 0, 0x4000, "SGMHIGH"};
+		struct retro_memory_map map = {descriptors, 4};
 		environment(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
 	}
 }
