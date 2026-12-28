@@ -46,6 +46,9 @@ target_link_libraries(genrun arq_gen)
 # Save states checked as they load: crafted ones refused or put right (run under the sanitizers).
 add_executable(statefuzz tests/statefuzz.c)
 target_link_libraries(statefuzz arq_gen)
+# The main 68000's reads of the CD decoder's data.
+add_executable(cdchosttest tests/cdchosttest.c)
+target_link_libraries(cdchosttest arq_gen)
 add_executable(colecotest tests/colecotest.c)
 target_link_libraries(colecotest arq_gen)
 
