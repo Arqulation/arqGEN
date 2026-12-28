@@ -264,11 +264,7 @@ static void writeIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 		mcd.cdd.dac.attenuator = (u16) ((mcd.cdd.dac.attenuator & 0x3f) | (data & 0xffc0));
 	}
 	if (address == 0xff8036 && lower) {
-		if (!mcd.cdd.hostClockEnable && BIT(data, 2)) {
-			// The interrupt comes with the drive's first status, on its own clock. (ares raises it here,
-			// where a program that turns HOCK on before it enables level 4 never gets it.)
-			mcd.cdd.statusPending = 1;
-		}
+		// (Turning HOCK on raises nothing by itself: level 4 comes with the drive's status.)
 		mcd.cdd.hostClockEnable = BIT(data, 2);
 		mcd.cdd.counter = 0;
 	}

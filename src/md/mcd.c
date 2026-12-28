@@ -742,10 +742,9 @@ void mcdCddClock(void) {
 	if (!cdd.hostClockEnable) {
 		return;
 	}
-	if (cdd.statusPending) {
-		cdd.statusPending = 0;
-		mcdIrqRaise(&cdd.irq);
-	}
+	// A real drive sends its status every time, whether or not the host wrote a command: one that
+	// missed an interrupt while masked waits for the next one before it writes.
+	mcdIrqRaise(&cdd.irq);
 	unsigned track;
 	switch (cdd.io.status) {
 	case CDD_STOPPED:
@@ -956,7 +955,6 @@ void mcdCddProcess(void) {
 	}
 	cdd.status[0] = cdd.io.status;
 	cddChecksum();
-	cdd.statusPending = 1;
 }
 
 void mcdCddEject(void) {

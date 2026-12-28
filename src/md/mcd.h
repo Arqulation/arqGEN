@@ -119,7 +119,7 @@ struct McdCdd {
 		u16 sample;
 		u8 track, tocRead, subcodePosition;
 	} io;
-	u8 hostClockEnable, statusPending;
+	u8 hostClockEnable, statusPending;  // statusPending: unused, kept for the saved state's layout
 	u8 status[10], command[10];
 	u16 subcode[64];
 };
