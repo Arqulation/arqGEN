@@ -40,7 +40,9 @@ void m32xDack(unsigned which, unsigned ch);
 
 extern int m32xSh2Mode;
 #define SH2_MODE m32xSh2Mode
-#define SH2_TURN() (m32xSh2Mode <= SH2_MODE_FAST ? 256 : m32xSh2Mode == SH2_MODE_BALANCED ? 64 : 0)
+// (Fast's turns are long: each costs the switch from one CPU to the other and back. A write to the ports both use
+// still brings the slave up to it first: SH2_SYNC_WRITE.)
+#define SH2_TURN() (m32xSh2Mode == SH2_MODE_TURBO ? 1024 : m32xSh2Mode <= SH2_MODE_FAST ? 256 : m32xSh2Mode == SH2_MODE_BALANCED ? 64 : 0)
 #define SH2_NO_DMA_PENALTY 0
 // Balanced and Fast: the clocks a CPU that empties its cache takes to load its next code again: eight lines
 // of SDRAM, 12 clocks each. (A game's slave otherwise answers the 68000 before that has read back its own clear
