@@ -1316,9 +1316,33 @@ u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	return mdBusAccessRead(upper, lower, address, data);
 }
 
+// Whether a write to the cartridge can move what the 68000 reads its code from only by a ROM bank.
+static inline bool cartKeepsPages(void) {
+	return md.cart.board == MD_BOARD_STANDARD && !md.megaCD && !md.cart.replayRom && !md.cart.upmem && !md.megasd.open && !md.megasd.disc;
+}
+
 void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	// (A Mega CD's program and word RAM, there, are never in the table: only the 68000's RAM is, so its
 	// writes, a game's all the time, change nothing the table or the compiled code read from.)
+	const bool cart = address <= 0x3fffff || (address >= 0xa13000 && address <= 0xa130ff);
+	if (cart && cartKeepsPages()) {
+		// (Its save RAM, or the switches for it: games write these many times a frame. Only a ROM bank moves
+		// what the table and the compiled code read from; the save RAM's own pages are never in the table.)
+		u8 banks[sizeof(md.cart.romBank)];
+		memcpy(banks, md.cart.romBank, sizeof(banks));
+		catchUpFor(address, false);
+		sync32x(address);
+		int clocks = mdBusRefreshBegin(address);
+		if (clocks) {
+			mdCpuWait((u32) clocks);
+			mdBusRefreshEnd(address);
+		}
+		mdBusAccessWrite(upper, lower, address, data);
+		if (memcmp(banks, md.cart.romBank, sizeof(banks))) {
+			mdPagesLost();
+		}
+		return;
+	}
 	if ((address <= 0x3fffff && !(md.megaCD && !md.mega32X)) || (address >= 0xa13000 && address <= 0xa130ff) ||
 	    (address >= 0xa14000 && address <= 0xa14fff) || (md.megaCD && (address | 1) == 0xa12007)) {
 		mdPagesLost();  // (a bank, the save RAM or the boot ROM may be switched)
