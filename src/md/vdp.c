@@ -2609,8 +2609,14 @@ static void linePoll(void) {
 	irqPoll();
 }
 
-// A word through the data port, written at once (as the FIFO would write it).
+// A word through the data port, written at once (as the FIFO would write it). It is kept in the FIFO's
+// slots though nothing waits in them: a read of CRAM, VSRAM or a byte of
+// VRAM has the bits they don't give it from the next slot's word (prefetchRun), as does a fill of CRAM or
+// VSRAM.
 static void lineWrite(unsigned target, u32 address, u16 data) {
+	struct MdVdpSlot* slots = v.fifo.slots;
+	slots[0].data = slots[1].data, slots[1].data = slots[2].data, slots[2].data = slots[3].data;
+	slots[3].data = data;
 	if (target == 1 && v.vram.mode == 0) {
 		vramWriteByte(address ^ 1, (u8) data);
 		vramWriteByte(address, (u8) (data >> 8));
@@ -2897,7 +2903,7 @@ void mdVdpWriteDataEnd(u16 data) {
 		lineWrite(v.command.target, v.command.address, data);
 		v.command.address = (v.command.address + v.command.increment) & 0x1ffff;
 		if (v.command.pending && v.dma.mode == 2) {
-			v.dma.data = data;
+			v.dma.data = v.command.target == 1 ? data : v.fifo.slots[0].data;
 			v.dma.read = 1;
 			v.dma.wait = 0;
 			lineDma();
@@ -3124,7 +3130,7 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 			lineWrite(v.command.target, v.command.address, data);
 			v.command.address = (v.command.address + v.command.increment) & 0x1ffff;
 			if (v.command.pending && v.dma.mode == 2) {
-				v.dma.data = data;
+				v.dma.data = v.command.target == 1 ? data : v.fifo.slots[0].data;
 				v.dma.read = 1;
 				v.dma.wait = 0;
 				lineDma();
