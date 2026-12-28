@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// colecotest: the ColecoVision's boards that keep a save, driven through the bus as a game drives them.
+// colecotest: the ColecoVision's cartridge boards, driven through the bus as a game drives them.
 #include "../src/m24c.h"
 #include "../src/sg/sg.h"
 
@@ -120,10 +120,28 @@ static void flash(void) {
 	check(colecoSave(&kept) && kept == 0x20000, "save size");
 }
 
+static void megaCart(void) {
+	printf("MegaCart\n");
+	load(COLECO_MEGACART, M24C_NONE, 0x10000);
+	check(colecoRead(0x8000) == 6 && colecoRead(0xc000) == 0, "banks at power on");
+	colecoRead(0xffc2);
+	check(colecoRead(0xc000) == 4, "a read switches");
+	// (the connector has no write line: a game that writes there switches the bank the same way)
+	colecoWrite(0xffc1, 0);
+	check(colecoRead(0xc000) == 2, "a write switches");
+	colecoRead(0xffc3);
+	colecoWrite(0xfffd, 2);
+	check(colecoRead(0xc000) == 2, "the address picks the bank, not the byte");
+	colecoRead(0xffc2);
+	colecoWrite(0xc000, 3);
+	check(colecoRead(0xc000) == 4 && colecoRead(0x8000) == 6, "a write elsewhere does nothing");
+}
+
 int main(void) {
 	eeprom(M24C_M24C02, false, 256, "24C02");
 	eeprom(M24C_M24C256, true, 32768, "24C256");
 	flash();
+	megaCart();
 	sgUnload();
 	printf(failures ? "%d WRONG\n" : "all ok\n", failures);
 	return failures != 0;

@@ -72,8 +72,10 @@ int colecoGameDevice(void) {
 
 // The cartridge: 32 KiB at $8000. A bigger one switches a bank in by a read of its last 64 bytes: the
 // MegaCart keeps its last 16 KiB at $8000 and has the bank at $c000; the pirate carts of many games in one
-// switch all 32 KiB. A few boards are told by the game's CRC-32: one with its first 16 KiB at $8000, a bank
-// at $c000 switched by writes and perhaps a serial EEPROM, and one that is a flash chip in four banks of 8 KiB.
+// switch all 32 KiB. A write to those bytes switches the MegaCart's bank as well (the connector has no read
+// or write line), and some homebrew switches no other way. A few boards are told by the game's CRC-32: one
+// with its first 16 KiB at $8000, a bank at $c000 switched by writes and perhaps a serial EEPROM, and one
+// that is a flash chip in four banks of 8 KiB.
 
 static struct M24c eeprom;
 
@@ -268,7 +270,11 @@ static void flashWrite(u32 address, u8 data) {
 }
 
 static void cartWrite(u16 address, u8 data) {
-	if (coleco.board == COLECO_ACTIVISION) {
+	if (coleco.board == COLECO_MEGACART) {
+		if (address >= 0x7fc0) {
+			coleco.bank = (u16) (address % coleco.banks);
+		}
+	} else if (coleco.board == COLECO_ACTIVISION) {
 		bool const line = address >> 4 & 1;
 		switch (address) {
 		case 0x7f90: case 0x7fa0: case 0x7fb0:
