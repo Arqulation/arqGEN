@@ -29,9 +29,23 @@ bool mdSparseDots;
 struct MdEnhance mdEnhance;
 bool mdSkipPicture;
 // Balanced and Fast: until when a fill or copy done at once still shows as under way, and when each of
-// the FIFO's four last writes (written at once) would have left it, oldest first. Not in a state.
+// the FIFO's four last writes (written at once) would have left it, oldest first.
 static u64 lineDmaBusy;
 static u64 lineFifo[4];
+
+// A state's: given to it, or taken from it (a time past what any transfer takes is a damaged state's).
+void mdVdpLineBusy(u64 busy[5], bool loaded) {
+	if (!loaded) {
+		busy[0] = lineDmaBusy;
+		memcpy(busy + 1, lineFifo, sizeof(lineFifo));
+		return;
+	}
+	u64 const most = md.cpuThread.clock + (u64) md.vdpThread.scalar * (md.frequency / 4);
+	lineDmaBusy = busy[0] < most ? busy[0] : 0;
+	for (int n = 0; n < 4; n++) {
+		lineFifo[n] = busy[n + 1] < most ? busy[n + 1] : 0;
+	}
+}
 
 static inline u32 vcounter(void) {
 	return v.state.vcounter;

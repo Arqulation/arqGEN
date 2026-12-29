@@ -608,6 +608,7 @@ void mdPsgRunTo(u64 until);
 // The same PSG sample given count times (in place of md.psgSample's, where it is set as well).
 extern void (*mdPsgRepeat)(double sample, u32 count);
 void mdVdpUnsettle(void);
+void mdVdpLineBusy(u64 busy[5], bool loaded);
 // vdpthread.c
 struct MdLine* mdLineNext(bool threaded);
 void mdLineSubmit(struct MdLine* l);

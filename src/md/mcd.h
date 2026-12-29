@@ -199,6 +199,7 @@ void mcdCdcWrite(u8 data);
 void mcdCdcPower(void);
 // After a state is loaded: the sub 68000 checked (m68kLoaded).
 void mcdCpuLoaded(void);
+void mcdCpuOwing(u32 clocks[4], bool loaded);  // a state's: the clocks not passed on yet, given or taken
 void mcdCdcTransferDma(void);
 u16 mcdCdcTransferRead(void);
 

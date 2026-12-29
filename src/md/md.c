@@ -2601,6 +2601,17 @@ static size_t stateBase(void) {
 enum { STATE_RESERVE = 256 * 1024, STATE_ROWS = 1, STATE_PICTURES = 2 };
 enum { CODE_PIXEL = 21, CODE_SAME = 0, CODE_REPEAT = 1, CODE_RUN = 2 };
 static u32 stateCode[STATE_RESERVE / sizeof(u32)];
+// The reserve's last words: what runs depend on that isn't in the structs. A state from before it was kept has
+// zeros there. (Nothing of it needs keeping in Exact.)
+struct StateMore {
+	u32 mark;
+	u32 mcdAsked;
+	u32 owing[4];      // the sub 68000's clocks (mcdCpuOwing), and one spare
+	u64 lineBusy[5];   // the VDP's (mdVdpLineBusy)
+};
+enum { STATE_MORE = sizeof(struct StateMore) / sizeof(u32) };
+static const u32 stateMoreMark = 0x4d4f5245;
+#define STATE_CODE_END (stateCode + sizeof(stateCode) / sizeof(u32) - STATE_MORE)
 
 // Words put at *at, up to end: false if they don't fit.
 static bool codePut(u32** at, u32* end, u32 a, u32 b, u32 c, int count) {
@@ -2699,7 +2710,7 @@ static bool decodeRows(const u32** at, const u32* end, u32* rows, u32 count, boo
 
 // The pictures coded into stateCode: what it keeps.
 static u32 codePictures(void) {
-	u32* const end = stateCode + sizeof(stateCode) / sizeof(u32);
+	u32* const end = STATE_CODE_END;
 	u32* at = stateCode + 2;
 	u32 keeps = 0;
 	if (codeRows(&at, end, md.canvas + (size_t) (drawnRows() ? md.drawnFirst : 0) * MD_SCREEN_WIDTH, drawnRows(), NULL)) {
@@ -2719,6 +2730,10 @@ static u32 codePictures(void) {
 	}
 	stateCode[0] = (u32) (at - stateCode - 2), stateCode[1] = keeps;
 	memset(at, 0, (size_t) (end - at) * sizeof(u32));
+	struct StateMore more = {.mark = stateMoreMark, .mcdAsked = mcdAsked};
+	mcdCpuOwing(more.owing, false);
+	mdVdpLineBusy(more.lineBusy, false);
+	memcpy(end, &more, sizeof(more));
 	return keeps;
 }
 
@@ -2846,6 +2861,13 @@ bool mdStateLoad(const u8* state, size_t size) {
 	mdApuLoaded();
 	sn76489Loaded(&md.vdp.psg.chip);
 	ym2612Loaded(&md.opn2.chip);
+	struct StateMore more = {.mcdAsked = 1};  // (an older state: the sub 68000 is brought up once more than need be)
+	if (coded && STATE_CODE_END[0] == stateMoreMark) {
+		memcpy(&more, STATE_CODE_END, sizeof(more));
+	}
+	mcdAsked = more.mcdAsked;
+	mcdCpuOwing(more.owing, true);
+	mdVdpLineBusy(more.lineBusy, true);
 	if (md.megaCD) {
 		struct CompactDisc* disc = mcd.disc;
 		void (*trace)(u32, u32) = mcd.trace;

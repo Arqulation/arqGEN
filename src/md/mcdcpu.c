@@ -618,6 +618,18 @@ void mcdCpuLoaded(void) {
 	m68kLoaded();
 }
 
+// Those three are the state's too: left as they were, a state loaded went on with the clocks of whatever ran
+// before it. (None is ever near a second's: a damaged state's aren't taken.)
+void mcdCpuOwing(u32 clocks[4], bool loaded) {
+	if (!loaded) {
+		clocks[0] = owed, clocks[1] = held, clocks[2] = quiet;
+	} else if (clocks[0] < 0x10000 && clocks[1] < 0x10000) {
+		owed = clocks[0], held = clocks[1], quiet = clocks[2];
+	} else {
+		owed = held = quiet = 0;
+	}
+}
+
 // What the processor does next, decided once: 0 halted, 1-6 an interrupt of that level, 7 its reset,
 // 8 an instruction.
 static u8 choose(void) {
