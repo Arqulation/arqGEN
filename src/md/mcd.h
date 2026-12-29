@@ -194,7 +194,7 @@ bool mcdIrqLower(struct McdIrq* irq);
 
 void mcdCdcClock(void);
 void mcdCdcLineSettle(void);
-void mcdCdcDecode(i32 sector);
+bool mcdCdcDecode(i32 sector);
 u8 mcdCdcRead(void);
 void mcdCdcWrite(u8 data);
 void mcdCdcPower(void);

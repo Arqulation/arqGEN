@@ -73,10 +73,28 @@ static inline u8 bcd(unsigned value) {
 	return (u8) (value / 10 << 4 | value % 10);
 }
 
-void mcdCdcDecode(i32 sector) {
+// The decoder's own block, 75 times a second: with sync insertion on it goes on when no sector comes (a
+// seek, a stopped drive, an audio track), and interrupts for each all the same. Krikzz's test of a real
+// console waits for that with no command sent to the drive, and while it seeks. Its header is no sector's.
+static void cdcDecodeNothing(void) {
+	if (!cdc.decoder.enable || !cdc.control.syncInterrupt) {
+		return;
+	}
+	memset(&cdc.header, 0, sizeof(cdc.header));
+	cdc.decoder.valid = 0;
+	cdc.irq.decoder.pending = 1;
+	cdcPoll();
+	if (cdc.control.writeRequest) {
+		cdc.transfer.pointer += 2352;
+		cdc.transfer.target += 2352;
+	}
+}
+
+// Whether a sector was decoded.
+bool mcdCdcDecode(i32 sector) {
 	u8 data[2352];
 	if (!cdc.decoder.enable || !mcdDiscRead(sector, data)) {
-		return;
+		return false;
 	}
 	// The time of the sector, counted from two seconds before the first (a time before that counts
 	// back from a hundred minutes; one out of range is 0:0 and frame 255, as an empty MSF of ares is).
@@ -110,6 +128,7 @@ void mcdCdcDecode(i32 sector) {
 			cdc.ram[(cdc.transfer.pointer + index) >> 1 & 0x1fff] = (u16) (data[12 + index] << 8 | data[13 + index]);
 		}
 	}
+	return true;
 }
 
 static void transferStop(void) {
@@ -365,6 +384,10 @@ void mcdCdcWrite(u8 data) {
 		cdc.control.errorCorrection = BIT(data, 5);
 		cdc.control.edcCorrection = BIT(data, 6);
 		cdc.decoder.enable = BIT(data, 7);
+		if (!cdc.decoder.enable && cdc.irq.decoder.pending) {
+			cdc.irq.decoder.pending = 0;
+			cdcPoll();
+		}
 		cdc.decoder.mode = cdc.control.mode;
 		cdc.decoder.form = cdc.control.form & cdc.control.autoCorrection;
 		break;
@@ -780,15 +803,9 @@ static void cddReadSubcode(void) {
 	mcdIrqRaise(&mcd.irq.subcode);
 }
 
-// 75 times a second (every 434th call).
-void mcdCddClock(void) {
-	if (++cdd.counter < 434) {
-		return;
-	}
-	cdd.counter = 0;
-	if (!cdd.hostClockEnable) {
-		return;
-	}
+// The drive's tick; whether it gave the decoder a sector.
+static bool cddClock(void) {
+	bool decoded = false;
 	// A real drive sends its status every time, whether or not the host wrote a command: one that
 	// missed an interrupt while masked waits for the next one before it writes.
 	mcdIrqRaise(&cdd.irq);
@@ -815,7 +832,7 @@ void mcdCddClock(void) {
 		if (discTrackIsAudio(cddTrack())) {
 			break;
 		}
-		mcdCdcDecode(cdd.io.sector);
+		decoded = mcdCdcDecode(cdd.io.sector);
 		cddAdvance();
 		break;
 	case CDD_TRACKING:
@@ -828,6 +845,23 @@ void mcdCddClock(void) {
 			cdd.io.track = (u8) track;
 		}
 		break;
+	}
+	return decoded;
+}
+
+// 75 times a second (every 434th call).
+void mcdCddClock(void) {
+	if (++cdd.counter < 434) {
+		// (the decoder's flag is up for two fifths of each block, read or not)
+		if (cdd.counter == 434 * 2 / 5) {
+			mcd.cdc.irq.decoder.pending = 0;  // (an interrupt asked for already stays asked for)
+			mcdCdcLineSettle();
+		}
+		return;
+	}
+	cdd.counter = 0;
+	if (!cdd.hostClockEnable || !cddClock()) {
+		cdcDecodeNothing();
 	}
 }
 
