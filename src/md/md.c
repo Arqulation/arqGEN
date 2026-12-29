@@ -314,7 +314,72 @@ static inline void cpuOwe(u32 clocks, bool wait) {
 	}
 }
 
+// The memory refreshes compiled code waits for. The RAM's comes every 132 clocks and the cartridge's (below
+// $800000) every 128, and a word fetched in the last 19 or 7 of them waits up to 3 or 2 clocks, as the
+// interpreter's fetches do (ramRefresh, cpuReadSlow). Code with a longer gap between two fetches there, or a
+// loop in step with it, misses it and goes on. So the compiled code says when it last fetched: bit n of
+// fetched for a word read (its 4 clocks over) 2n clocks before the clocks owed so far. A refresh is looked at
+// once it has begun, before the clocks are paid; one still to be met stays in the count for the code after.
+static u8 jit68Refresh;  // what the code running comes from: 1 the RAM, 2 below $800000, 0 neither
+// The same for the words the instruction reads and writes, all reached at its end (spots), and the first's
+// address. Compiled code names the two by where they are in a table (jit68NoteOf), 0 once looked at.
+enum { JIT68_NOTES = 0xf000 };
+static struct { u32 fetched, spots; } jit68Notes[JIT68_NOTES];
+static u32 jit68Note, jit68SpotsAt;
+
+static u8 jit68RefreshAt(u32 address) {
+	address &= 0xffffff;
+	return address >= 0xe00000 ? 1 : address < 0x800000 ? 2 : 0;
+}
+
+// (Out of line: cpuPay is in every way to memory, and a small processor's instruction cache is soon full.)
+static NOINLINE void jit68Refreshes(void) {
+	u32 const spots = jit68Notes[jit68Note].spots;
+	u8 const where = spots ? jit68RefreshAt(jit68SpotsAt) : 0;
+	// What the code comes from, then the other. A count is left below its period, so cpuPay seldom comes here.
+	for (int n = 0; n < 2; n++) {
+		u8 const of = n ? 3 - jit68Refresh : jit68Refresh;
+		bool const ram = of == 1;
+		int* count = ram ? &md.cpu.refresh.ram : &md.cpu.refresh.external;
+		int const every = ram ? 132 : 128, from = ram ? 113 : 121;
+		int at = *count + (int) owed;
+		if (at < from) {
+			continue;
+		}
+		u32 const begun = (n ? 0 : jit68Notes[jit68Note].fetched) | (where == of ? spots : 0);
+		do {
+			int const began = at - from, ended = at - (every - 1);  // (both so many clocks ago)
+			int met;
+			if (ended >= 64) {
+				met = !n || begun >> 30 ? ended : -1;  // (further back than is known: a fetch comes every few clocks)
+			} else {
+				// (the first word read since it began, if that was before it ended)
+				u32 since = began < 62 ? begun & ((2u << (began >> 1)) - 1) : begun;
+				met = since ? 2 * (31 - __builtin_clz(since)) : -1;
+				met = met >= ended ? met : -1;
+			}
+			if (met >= 0) {
+				int const left = every - (at - met), most = ram ? 3 : 2, wait = left < most ? left : most;
+				owed += (u32) wait;
+				at = ram ? met : at + wait - every;
+			} else if (ended > 0) {
+				at -= every;
+			} else {
+				break;
+			}
+		} while (at >= from);
+		*count = at - (int) owed;
+	}
+}
+
 static inline void cpuPay(void) {
+	if (jit68Refresh) {
+		// (no refresh has begun: none to look for)
+		if (md.cpu.refresh.ram + (int) owed >= 113 || md.cpu.refresh.external + (int) owed >= 121) {
+			jit68Refreshes();
+		}
+		jit68Note = 0;
+	}
 	if (owed) {
 		u32 clocks = owed;
 		owed = 0;
@@ -1305,10 +1370,15 @@ static inline void sync32x(u32 address) {
 static void mdBankSwitched(void);
 static void mdRvSwitched(void);
 
+static inline int busRefresh(u32 address) {
+	// (compiled code's access: its refresh was looked at where the word is read, jit68Refreshes)
+	return jit68Refresh && md.active == MD_ACTIVE_CPU ? 0 : mdBusRefreshBegin(address);
+}
+
 u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	catchUpFor(address, true);
 	sync32x(address);
-	int clocks = mdBusRefreshBegin(address);
+	int clocks = busRefresh(address);
 	if (clocks) {
 		mdCpuWait((u32) clocks);
 		mdBusRefreshEnd(address);
@@ -1332,7 +1402,7 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		memcpy(banks, md.cart.romBank, sizeof(banks));
 		catchUpFor(address, false);
 		sync32x(address);
-		int clocks = mdBusRefreshBegin(address);
+		int clocks = busRefresh(address);
 		if (clocks) {
 			mdCpuWait((u32) clocks);
 			mdBusRefreshEnd(address);
@@ -1353,7 +1423,7 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 		u32 bank = m32x.io.romBank;
 		catchUpFor(address, false);
 		sync32x(address);
-		int clocks = mdBusRefreshBegin(address);
+		int clocks = busRefresh(address);
 		if (clocks) {
 			mdCpuWait((u32) clocks);
 			mdBusRefreshEnd(address);
@@ -1370,7 +1440,7 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	catchUpFor(address, false);
 	sync32x(address);
-	int clocks = mdBusRefreshBegin(address);
+	int clocks = busRefresh(address);
 	if (clocks) {
 		mdCpuWait((u32) clocks);
 		mdBusRefreshEnd(address);
@@ -1387,6 +1457,9 @@ void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 static bool plainCart;
 
 static inline void ramRefresh(void) {
+	if (jit68Refresh) {
+		return;  // (as mdBusRefreshBegin)
+	}
 	while (md.cpu.refresh.ram >= 132) {
 		md.cpu.refresh.ram -= 132;
 	}
@@ -1585,10 +1658,10 @@ static inline u16 cpuReadPast(unsigned upper, unsigned lower, u32 address) {
 	}
 	const u16* rom = plainRom(address);
 	if (rom) {
-		while (md.cpu.refresh.external >= 128) {
+		while (md.cpu.refresh.external >= 128 && !jit68Refresh) {
 			md.cpu.refresh.external -= 128;
 		}
-		if (md.cpu.refresh.external >= 121) {
+		if (md.cpu.refresh.external >= 121 && !jit68Refresh) {
 			int left = 128 - md.cpu.refresh.external;
 			cpuWait((u32) (left < 2 ? left : 2));
 			md.cpu.refresh.external -= 128;
@@ -1852,12 +1925,16 @@ static void jit68Run(const a64ins* code, u32 from, bool checking) {
 	// ends before it; checking, one block at a time)
 	u32 ahead = clocksAhead(), whole = irqNear ? JIT68_LINKED : 0;
 	jit68Limit = checking || ahead < whole ? 0 : ahead - whole;
+	jit68Limit -= jit68Limit / 40;  // (the refreshes to come)
+	jit68Refresh = mdC2 ? 0 : jit68RefreshAt(from);
 	jit68Stays = arq_genMode == MODE_FAST && !checking && !md.megaCD && !md.trace;
 	if (checking) {
 		jit68Checked(code, from);
 	} else {
 		((void (*)(void)) (void*) code)();
 	}
+	cpuPay();
+	jit68Refresh = 0;
 	jit68LinkMade();
 }
 #else
