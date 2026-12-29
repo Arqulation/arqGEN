@@ -859,8 +859,9 @@ void mcdCddProcess(void) {
 		sum += cdd.command[n];
 	}
 	u8 msf[3];
+	u8 error = 0;  // (said once: a real drive's logs have it back at what it was doing in the next status)
 	if ((~sum & 15) != cdd.command[9]) {
-		cdd.io.status = CDD_CHECKSUM_ERROR;
+		error = CDD_CHECKSUM_ERROR;
 	} else {
 		switch (cdd.command[0]) {
 		case 0x0:  // idle
@@ -958,10 +959,10 @@ void mcdCddProcess(void) {
 			cddStatus(0xf, 0, 0, 0, 0, 0, 0, 0);
 			break;
 		default:
-			cdd.io.status = CDD_COMMAND_ERROR;
+			error = CDD_COMMAND_ERROR;
 		}
 	}
-	cdd.status[0] = cdd.io.status;
+	cdd.status[0] = error ? error : cdd.io.status;
 	cddChecksum();
 }
 
