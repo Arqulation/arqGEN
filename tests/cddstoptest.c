@@ -2,7 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// cddstoptest: a stopped drive stays stopped until the next command, as a real one does.
+// cddstoptest: a stopped drive stays stopped until the next command, as a real one does, and one asked for the
+// disc's contents wakes.
 #include <stdio.h>
 
 #include "md/mcd.h"
@@ -26,6 +27,22 @@ int main(void) {
 	bool ok = mcd.cdd.io.status == CDD_STOPPED && mcd.cdd.io.sector == 0 && mcd.cdd.io.track == 0;
 	printf("a stopped drive stays stopped, at the start: %s (status %X, sector %d, track %d)\n", ok ? "ok" : "WRONG",
 	       mcd.cdd.io.status, mcd.cdd.io.sector, mcd.cdd.io.track);
+
+	// Asked for the disc's length, it says so while stopped, and then spins up and reads the contents.
+	mcd.cdd.command[0] = 0x2;
+	mcd.cdd.command[3] = 0x3;
+	mcd.cdd.command[9] = (u8) (~5 & 15);
+	mcdCddProcess();
+	bool wakes = mcd.cdd.io.status == CDD_STOPPED;
+	int ticks = 0;
+	for (; ticks < 200 && mcd.cdd.io.status == CDD_STOPPED; ++ticks) {
+		for (int n = 0; n < 434; ++n) {
+			mcdCddClock();
+		}
+	}
+	wakes = wakes && ticks > 80 && ticks < 90 && mcd.cdd.io.status == CDD_READING_TOC;
+	printf("one asked for the disc's contents wakes: %s (after %d ticks, status %X)\n", wakes ? "ok" : "WRONG", ticks,
+	       mcd.cdd.io.status);
 	mcd.disc = NULL;
-	return !ok;
+	return !(ok && wakes);
 }
