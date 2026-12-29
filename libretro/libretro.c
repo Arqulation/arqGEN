@@ -2279,18 +2279,19 @@ static void giveControllerInfo(void) {
 // each frame; those for ROM patch it (a Master System Game Genie code with a compare value patches each
 // bank where the byte matches), and are taken out again when the cheats change.
 
-enum { CHEATS_MOST = 256 };
+// RetroArch's database has lists of more than a thousand cheats, and cheats of up to some 60 codes.
+enum { CHEATS_MOST = 2048, CODES_MOST = 4096 };
 static struct Cheat {
 	u32 address;
 	u16 data;
 	bool ram;
 	bool byte;  // (Mega Drive: one byte of the word)
-} cheats[CHEATS_MOST];
+} cheats[CODES_MOST];
 static int cheatCount;
 static struct Patch {
 	u32 offset;
 	u16 old;
-} patches[CHEATS_MOST * 4];
+} patches[CODES_MOST];
 static int patchCount;
 
 static int hexDigit(char c) {
@@ -2314,7 +2315,7 @@ static bool hexValue(const char* text, size_t length, const char* skip, u32* val
 }
 
 static void patchRom(u32 offset, u16 data) {
-	if (patchCount == CHEATS_MOST * 4) {
+	if (patchCount == CODES_MOST) {
 		return;
 	}
 	if (megaDrive()) {
@@ -2442,7 +2443,7 @@ static void addCheat(const char* code) {
 		return;
 	}
 	if (cheat.ram) {
-		if (cheatCount < CHEATS_MOST) {
+		if (cheatCount < CODES_MOST) {
 			cheats[cheatCount++] = cheat;
 		}
 		return;
@@ -2481,22 +2482,28 @@ static void writeCheats(void) {
 	}
 }
 
-static char cheatText[CHEATS_MOST][128];
-static bool cheatOn[CHEATS_MOST];
+static char* cheatText[CHEATS_MOST];  // those turned on, the others NULL
+
+static void forgetCheats(void) {
+	for (int n = 0; n < CHEATS_MOST; ++n) {
+		free(cheatText[n]);
+		cheatText[n] = NULL;
+	}
+}
 
 // The cheats as the frontend has them now, applied again from the unpatched ROM.
 static void applyCheats(void) {
 	unpatchRom();
 	cheatCount = 0;
 	for (int n = 0; n < CHEATS_MOST; ++n) {
-		if (!cheatOn[n]) {
+		char* const text = cheatText[n] ? strdup(cheatText[n]) : NULL;
+		if (!text) {
 			continue;
 		}
-		char text[128];
-		memcpy(text, cheatText[n], sizeof(text));
 		for (char* code = strtok(text, "+ ,;\t\n"); code; code = strtok(NULL, "+ ,;\t\n")) {
 			addCheat(code);
 		}
+		free(text);
 	}
 }
 
@@ -3812,7 +3819,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 
 void retro_unload_game(void) {
 	vgmStop();
-	memset(cheatOn, 0, sizeof(cheatOn));
+	forgetCheats();
 	patchCount = cheatCount = 0;
 	if (sharedBram) {
 		biosBram(false);
@@ -4064,7 +4071,7 @@ bool retro_unserialize(const void* data, size_t size) {
 }
 
 void retro_cheat_reset(void) {
-	memset(cheatOn, 0, sizeof(cheatOn));
+	forgetCheats();
 	if (loaded) {
 		applyCheats();
 	}
@@ -4074,8 +4081,8 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code) {
 	if (index >= CHEATS_MOST || !code) {
 		return;
 	}
-	snprintf(cheatText[index], sizeof(cheatText[index]), "%s", code);
-	cheatOn[index] = enabled;
+	free(cheatText[index]);
+	cheatText[index] = enabled ? strdup(code) : NULL;
 	if (loaded) {
 		applyCheats();
 	}
