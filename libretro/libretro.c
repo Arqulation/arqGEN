@@ -3535,7 +3535,8 @@ static bool loadSg(void) {
 		sgSetColecoBios(bios, size);
 		free(bios);
 		if (!colecoBiosSet()) {
-			loadError("The ColecoVision needs its BIOS (8 KiB) as colecovision.rom in the system folder.");
+			loadError(computer ? "The Adam needs colecovision.rom (8 KiB) and MAME's adam.zip, adam_kb.zip, adam_ddp.zip, adam_fdc.zip and adam_prn.zip in the system folder."
+			                   : "The ColecoVision needs its BIOS (8 KiB) as colecovision.rom in the system folder.");
 			return false;
 		}
 	}
