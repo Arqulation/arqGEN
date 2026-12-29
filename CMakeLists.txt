@@ -70,6 +70,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_options(arq_gen_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
 endif()
 
+# The Mega CD drive's status interrupt.
+add_executable(cddclocktest tests/cddclocktest.c)
+target_link_libraries(cddclocktest arq_gen)
+
 # arq_gen, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake
 option(ARQ_GEN_APP "Build arq_gen, the standalone SDL2 app" OFF)
 if(ARQ_GEN_APP)
