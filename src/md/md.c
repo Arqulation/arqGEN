@@ -1739,6 +1739,23 @@ static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 dat
 #include "m68k.inc"
 #include "m68kjit.inc"
 
+// A cheat changed the cartridge, or changes a word of RAM (which can be code).
+void mdRomChanged(void) {
+	mdPagesLost();
+	m32xRomChanged();
+}
+
+void mdRamPoke(u32 address, u16 word) {
+	u16* ram = &md.cpu.ram[address >> 1 & 0x7fff];
+	if (*ram == word) {
+		return;
+	}
+	*ram = word;
+	if (jit68RamCode[address >> 4 & (JIT68_PIECES - 1)]) {
+		jit68RamWritten(address >> 4 & (JIT68_PIECES - 1));
+	}
+}
+
 static void cpuMain(void) {
 	if (md.trace) {
 		md.trace(m68k.r.pc, m68k.r.d[0] ^ m68k.r.a[7] ^ (u32) m68k.r.irc << 16 ^ md.cpu.state.interruptPending << 8);

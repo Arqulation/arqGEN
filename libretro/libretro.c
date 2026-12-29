@@ -2284,6 +2284,7 @@ static struct Cheat {
 	u32 address;
 	u16 data;
 	bool ram;
+	bool byte;  // (Mega Drive: one byte of the word)
 } cheats[CHEATS_MOST];
 static int cheatCount;
 static struct Patch {
@@ -2322,7 +2323,7 @@ static void patchRom(u32 offset, u16 data) {
 		}
 		patches[patchCount++] = (struct Patch) {offset >> 1, md.cart.rom[offset >> 1]};
 		md.cart.rom[offset >> 1] = data;
-		m32xRomChanged();
+		mdRomChanged();
 		return;
 	}
 	u8* rom = systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sg.cart.rom : ms.cart.rom;
@@ -2338,7 +2339,7 @@ static void unpatchRom(void) {
 		struct Patch* p = &patches[--patchCount];
 		if (megaDrive()) {
 			md.cart.rom[p->offset] = p->old;
-			m32xRomChanged();
+			mdRomChanged();
 		} else {
 			(systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sg.cart.rom : ms.cart.rom)[p->offset] = (u8) p->old;
 		}
@@ -2378,7 +2379,10 @@ static bool mdCheat(const char* code, struct Cheat* cheat) {
 	} else {
 		return false;
 	}
-	*cheat = (struct Cheat) {address & 0xffffff, (u16) data, (address & 0xffffff) >= 0xe00000};
+	// Four digits are a word, 00xx too (its high byte is written as zero); one or two are a byte. At an odd
+	// address 00xx is that byte alone.
+	bool byte = code[4] != '-' && (length < 10 || ((address & 1) && data < 0x100));
+	*cheat = (struct Cheat) {address & 0xffffff, (u16) data, (address & 0xffffff) >= 0xe00000, byte};
 	return true;
 }
 
@@ -2404,7 +2408,7 @@ static bool msCheat(const char* code, struct Cheat* cheat, int* compare) {
 			ref = first << 4 | second;
 			*compare = (int) (((ref >> 2) | (ref & 3) << 6) ^ 0xba);
 		}
-		*cheat = (struct Cheat) {address, (u16) data, false};
+		*cheat = (struct Cheat) {address, (u16) data, false, true};
 		return true;
 	}
 	if (length == 9 && code[4] == '-') {
@@ -2418,8 +2422,13 @@ static bool msCheat(const char* code, struct Cheat* cheat, int* compare) {
 	} else {
 		return false;
 	}
-	*cheat = (struct Cheat) {address, (u16) data, address >= 0xc000};
+	*cheat = (struct Cheat) {address, (u16) data, address >= 0xc000, true};
 	return true;
+}
+
+// A word with one of its bytes, the one at this address, replaced.
+static u16 withByte(u16 word, u32 address, u16 data) {
+	return (u16) (address & 1 ? (word & 0xff00) | (data & 0xff) : (word & 0x00ff) | (data & 0xff) << 8);
 }
 
 static void addCheat(const char* code) {
@@ -2439,6 +2448,9 @@ static void addCheat(const char* code) {
 		return;
 	}
 	if (megaDrive()) {
+		if (cheat.byte && cheat.address >> 1 < md.cart.romSize) {
+			cheat.data = withByte(md.cart.rom[cheat.address >> 1], cheat.address, cheat.data);
+		}
 		patchRom(cheat.address & ~1u, cheat.data);
 		return;
 	}
@@ -2459,12 +2471,8 @@ static void writeCheats(void) {
 	for (int n = 0; n < cheatCount; ++n) {
 		const struct Cheat* c = &cheats[n];
 		if (megaDrive()) {
-			u16* word = &md.cpu.ram[c->address >> 1 & 0x7fff];
-			if (c->data > 0xff) {
-				*word = c->data;
-			} else {
-				*word = c->address & 1 ? (u16) ((*word & 0xff00) | c->data) : (u16) ((*word & 0x00ff) | c->data << 8);
-			}
+			u16 word = md.cpu.ram[c->address >> 1 & 0x7fff];
+			mdRamPoke(c->address, c->byte ? withByte(word, c->address, c->data) : c->data);
 		} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 			sg.ram[c->address & (sg.model == SG_SC3000 ? 0x7ff : 0x3ff)] = (u8) c->data;
 		} else {
