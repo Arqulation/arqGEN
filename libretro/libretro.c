@@ -23,6 +23,7 @@
 #include "inplace.h"
 #include "linkmode.h"
 #include "unpack.h"
+#include "gamekind.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -3777,6 +3778,15 @@ bool retro_load_game(const struct retro_game_info* info) {
 	loaded = true;
 	applyHd();
 	return true;
+}
+
+const char* gameKind(bool* archived) {
+	*archived = false;
+	if (!loaded || archive || archiveIs(kindPath)) {
+		return "";
+	}
+	*archived = archiveIs(gamePath);
+	return kindPath;
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t count) {
