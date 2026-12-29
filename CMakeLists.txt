@@ -49,6 +49,9 @@ target_link_libraries(statefuzz arq_gen)
 add_executable(colecotest tests/colecotest.c)
 target_link_libraries(colecotest arq_gen)
 
+add_executable(cddtest tests/cddtest.c)
+target_link_libraries(cddtest arq_gen)
+
 # Each chip alone on random input, to compare with ares's own (tools/ref). The 68000 and its test are
 # Arqulators', and the YM2413 and its tests are in Arqulators alone.
 add_executable(z80fuzz tests/z80fuzz.c)

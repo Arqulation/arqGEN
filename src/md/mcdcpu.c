@@ -265,7 +265,9 @@ static void writeIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (address == 0xff8036 && lower) {
 		if (!mcd.cdd.hostClockEnable && BIT(data, 2)) {
-			mcdIrqRaise(&mcd.cdd.irq);
+			// The interrupt comes with the drive's first status, on its own clock. (ares raises it here,
+			// where a program that turns HOCK on before it enables level 4 never gets it.)
+			mcd.cdd.statusPending = 1;
 		}
 		mcd.cdd.hostClockEnable = BIT(data, 2);
 		mcd.cdd.counter = 0;
