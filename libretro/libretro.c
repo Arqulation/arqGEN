@@ -3550,7 +3550,7 @@ static bool loadSg(void) {
 		sgSetColecoBios(bios, size);
 		free(bios);
 		if (!colecoBiosSet()) {
-			loadError(computer ? "The Adam needs colecovision.rom (8 KiB) and MAME's adam.zip, adam_kb.zip, adam_ddp.zip, adam_fdc.zip and adam_prn.zip in the system folder."
+			loadError(computer ? "The Adam needs colecovision.rom and MAME's five adam*.zip in the system folder."
 			                   : "The ColecoVision needs its BIOS (8 KiB) as colecovision.rom in the system folder.");
 			return false;
 		}
@@ -3558,7 +3558,7 @@ static bool loadSg(void) {
 	sgSetAdam(computer);
 	if (computer) {
 		if (!adamChips()) {
-			loadError("The Adam needs its ROMs in the system folder: MAME's adam.zip, adam_kb.zip, adam_ddp.zip, adam_fdc.zip and adam_prn.zip.");
+			loadError("The Adam needs MAME's five adam*.zip in the system folder.");
 			return false;
 		}
 		if (!adamMedia(gameSize)) {
