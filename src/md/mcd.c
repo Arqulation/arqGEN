@@ -747,12 +747,6 @@ void mcdCddClock(void) {
 	mcdIrqRaise(&cdd.irq);
 	unsigned track;
 	switch (cdd.io.status) {
-	case CDD_STOPPED:
-		cdd.io.status = mcd.disc ? CDD_READING_TOC : CDD_NO_DISC;
-		cdd.io.sector = 0;
-		cdd.io.sample = 0;
-		cdd.io.track = 0;
-		break;
 	case CDD_READING_TOC:
 		cdd.io.sector++;
 		if (!(mcd.disc && discInLeadIn(&mcd.disc->session, cdd.io.sector))) {
@@ -872,6 +866,10 @@ void mcdCddProcess(void) {
 			break;
 		case 0x1:  // stop
 			cdd.io.status = mcd.disc ? CDD_STOPPED : cdd.io.status == CDD_DOOR_OPENED ? CDD_DOOR_OPENED : CDD_NO_DISC;
+			// (ares then reads the contents again and pauses; a real drive stays stopped.)
+			cdd.io.sector = 0;
+			cdd.io.sample = 0;
+			cdd.io.track = 0;
 			cddStatus(0, 0, 0, 0, 0, 0, 0, 0);
 			break;
 		case 0x2:  // request: what the status reports
