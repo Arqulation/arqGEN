@@ -2355,7 +2355,9 @@ static void fastLine(bool wide) {
 	v.dac.active += (wide ? 320 : 256) * (wide ? 4 : 5);
 }
 
-// One slot: this line is one per source line, since where it stops is named by the line number.
+// One slot: this line is one per source line, since where it stops is named by the line number, counted from
+// line()'s first, which is 2328 as in arqGEN 1.2. States keep it (v.pc), so a slot in line() has to stay on its line.
+#define SLOT_LINE (__LINE__ - LINE_FIRST + 2328)
 #define TICK(refresh) \
 	if (plain) { \
 		plain--; \
@@ -2370,13 +2372,13 @@ static void fastLine(bool wide) {
 		} else { \
 			tickBegin(wide); \
 		} \
-		v.pc = __LINE__; \
+		v.pc = SLOT_LINE; \
 		if (md.vdpUntil < md.vdpThread.clock) { \
 			md.vdpHorizon = quietUntil(); \
 			return true; \
 		} \
 		/* fall through */ \
-	case __LINE__: \
+	case SLOT_LINE: \
 		if (settled) { \
 			quietEnd(wide, (refresh)); \
 		} else { \
@@ -2384,6 +2386,7 @@ static void fastLine(bool wide) {
 		} \
 	} while (0)
 
+enum { LINE_FIRST = __LINE__ + 2 };
 // A line, or the rest of one. True if it stopped for the 68000 (false: the line ended).
 static bool line(void) {
 	bool wide = v.latch.displayWidth;
