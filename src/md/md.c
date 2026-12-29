@@ -1339,7 +1339,9 @@ static inline void catchUpFor(u32 address, bool read) {
 	    !(md.mega32X && address >= 0xa15100 && address <= 0xa153ff) && !catchUpNot(address, read) && !catchUpZ80(address)) {
 		u64 now = md.cpuThread.clock;
 		md.cpuThread.clock = mdSoundDue = waited;
+		mcdFlagComing = !read && md.megaCD && address >= 0xa12000 && address <= 0xa120ff;
 		catchUp();
+		mcdFlagComing = false;
 		md.cpuThread.clock = now;
 		catchAt = 0;  // and the waits in the access too
 	}

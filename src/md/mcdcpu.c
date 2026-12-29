@@ -490,6 +490,7 @@ case (id):
 // PCM chip), and before the main 68000 has its turn. So the unit moves on in the instruction it would have
 // at each of its bus cycles, but stepped once for many instructions. (Exact steps at each, as ares does.)
 static u32 owed, held, quiet;
+bool mcdFlagComing;
 
 static inline void settle(void) {
 	mcd.thread.clock += mcd.thread.scalar * owed;
@@ -555,8 +556,24 @@ static u16 eventRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000) {
 		u32 at = address & 0xffffff;
-		if (at >= 0xff800e && at <= 0xff802f) {
-			return eventReadDone(busRead(upper, lower, address, data));  // (the main 68000's flags and words)
+		if ((at >= 0xff800e && at <= 0xff801f) || (at & ~1u) == 0xff8002) {
+			// What the main 68000 writes. This processor is brought up to it before it does (mcdFlagComing), and is
+			// up to an instruction ahead by then: a read after that write is held until it is done, as in Exact.
+			// Read early, the flag was missed and a loop waiting for it went round once more.
+			switch (mcd.stage) {
+			case 0:
+				if (!mcdFlagComing) {
+					break;
+				}
+				if (md.cpuThread.clock < mcd.thread.clock + mcd.thread.scalar * owed) {
+					settle();
+				}
+				YIELD(1);
+			}
+			return eventReadDone(busRead(upper, lower, address, data));
+		}
+		if (at >= 0xff8020 && at <= 0xff802f) {
+			return eventReadDone(busRead(upper, lower, address, data));  // (this processor's own words)
 		}
 		if (at <= 0x0dffff && !mcd.gpu.active && !mcd.cdc.transfer.active) {
 			return eventReadDone(busRead(upper, lower, address, data));  // (word RAM, which only they change)

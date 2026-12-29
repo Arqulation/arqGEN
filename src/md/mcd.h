@@ -224,6 +224,7 @@ bool mcdDiscRead(i32 sector, u8 data[2352]);  // a sector as it is on the disc; 
 // mcdcpu.c: the processor and its buses.
 void mcdProgramWrite(u32 address, u16 data);
 bool mcdWrite(unsigned upper, unsigned lower, u32 address, u16 data);  // its own bus, for the controller's DMA
+extern bool mcdFlagComing;  // the main 68000 is about to write a register the sub one reads
 void mcdRun(void);                // until it is ahead of the main 68000
 void mcdPower(bool reset);
 void mcdLoad(const u8* bios, size_t size, struct CompactDisc* disc);  // 128 KiB of BIOS; the disc may be NULL
