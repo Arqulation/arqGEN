@@ -748,10 +748,10 @@ void mcdCddClock(void) {
 	unsigned track;
 	switch (cdd.io.status) {
 	case CDD_STOPPED:
-		cdd.io.status = mcd.disc ? CDD_READING_TOC : CDD_NO_DISC;
-		cdd.io.sector = 0;
-		cdd.io.sample = 0;
-		cdd.io.track = 0;
+		// (one asked for the disc's contents spins up, and reads them again)
+		if (cdd.io.latency && !--cdd.io.latency) {
+			cdd.io.status = mcd.disc ? CDD_READING_TOC : CDD_NO_DISC;
+		}
 		break;
 	case CDD_READING_TOC:
 		cdd.io.sector++;
@@ -859,8 +859,9 @@ void mcdCddProcess(void) {
 		sum += cdd.command[n];
 	}
 	u8 msf[3];
+	u8 error = 0;  // (said once: a real drive's logs have it back at what it was doing in the next status)
 	if ((~sum & 15) != cdd.command[9]) {
-		cdd.io.status = CDD_CHECKSUM_ERROR;
+		error = CDD_CHECKSUM_ERROR;
 	} else {
 		switch (cdd.command[0]) {
 		case 0x0:  // idle
@@ -872,9 +873,17 @@ void mcdCddProcess(void) {
 			break;
 		case 0x1:  // stop
 			cdd.io.status = mcd.disc ? CDD_STOPPED : cdd.io.status == CDD_DOOR_OPENED ? CDD_DOOR_OPENED : CDD_NO_DISC;
+			// (ares then reads the contents again and pauses; a real drive stays stopped.)
+			cdd.io.latency = 0;
+			cdd.io.sector = 0;
+			cdd.io.sample = 0;
+			cdd.io.track = 0;
 			cddStatus(0, 0, 0, 0, 0, 0, 0, 0);
 			break;
 		case 0x2:  // request: what the status reports
+			if (cdd.io.status == CDD_STOPPED && !cdd.io.latency && cdd.command[3] >= 3 && cdd.command[3] <= 5) {
+				cdd.io.latency = 85;  // (a real drive's logs: 84 to 86 of its ticks)
+			}
 			switch (cdd.command[3]) {
 			case 0x0:  // absolute time
 				discMsfFromLba(cdd.io.sector, msf);
@@ -950,10 +959,10 @@ void mcdCddProcess(void) {
 			cddStatus(0xf, 0, 0, 0, 0, 0, 0, 0);
 			break;
 		default:
-			cdd.io.status = CDD_COMMAND_ERROR;
+			error = CDD_COMMAND_ERROR;
 		}
 	}
-	cdd.status[0] = cdd.io.status;
+	cdd.status[0] = error ? error : cdd.io.status;
 	cddChecksum();
 }
 

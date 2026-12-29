@@ -58,6 +58,9 @@ target_link_libraries(cddtest arq_gen)
 # Each chip alone on random input, to compare with ares's own (tools/ref). The 68000 and its test are
 # Arqulators', and the YM2413 and its tests are in Arqulators alone.
 add_executable(z80fuzz tests/z80fuzz.c)
+# A stopped Mega CD drive.
+add_executable(cddstoptest tests/cddstoptest.c)
+target_link_libraries(cddstoptest arq_gen)
 add_executable(m68kfuzz arqulators/tests/m68kfuzz.c)
 target_link_libraries(m68kfuzz arqulators-m68k)
 add_executable(opnfuzz tests/opnfuzz.c src/ym2612.c src/sound.c)
