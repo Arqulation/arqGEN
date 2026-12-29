@@ -841,6 +841,9 @@ u16 mcdReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (address == 0xa12004) {
 		data = (u16) (mcd.cdc.transfer.destination << 8 | mcd.cdc.transfer.ready << 14 | mcd.cdc.transfer.completed << 15);
 	}
+	if (address == 0xa12008 && mcd.cdc.transfer.destination == 2) {
+		data = mcdCdcTransferRead();
+	}
 	if (address == 0xa12006) {
 		data = (u16) mcd.io.vectorLevel4;
 	}
