@@ -107,7 +107,7 @@ static u16 readIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 		}
 	}
 	if (address == 0xff8008) {
-		data = mcdCdcTransferRead();
+		data = mcdCdcTransferRead(mcd.cdc.transfer.destination == 3);
 	}
 	if (address == 0xff800a) {
 		data = (u16) (mcd.cdc.transfer.address >> 3);
@@ -223,10 +223,15 @@ static void writeIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 		}
 		if (upper) {
 			mcd.cdc.transfer.destination = BITS(data, 8, 10);
+			mcd.cdc.transfer.address = 0;
+			mcd.cdc.transfer.completed = 0;  // (only this, and a transfer begun, takes the end's flag back)
 		}
 	}
 	if (address == 0xff8006 && lower) {
 		mcdCdcWrite((u8) data);
+	}
+	if (address == 0xff8008) {
+		mcdCdcTransferRead(mcd.cdc.transfer.destination == 3);  // (a word written there is one passed over)
 	}
 	if (address == 0xff800a) {
 		mcd.cdc.transfer.address = (u32) data << 3;
@@ -447,6 +452,14 @@ static bool busWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 // For the CD controller's DMA. False if word RAM is with the main 68000: the DMA waits for it.
+// The CD controller's writes to program RAM, which its write protection doesn't stop.
+void mcdProgramWrite(u32 address, u16 data) {
+	u8 protect = mcd.io.pramProtect;
+	mcd.io.pramProtect = 0;
+	busWrite(1, 1, address & 0x7fffe, data);
+	mcd.io.pramProtect = protect;
+}
+
 bool mcdWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	return busWrite(upper, lower, address, data);
 }
@@ -859,8 +872,8 @@ u16 mcdReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (address == 0xa12004) {
 		data = (u16) (mcd.cdc.transfer.destination << 8 | mcd.cdc.transfer.ready << 14 | mcd.cdc.transfer.completed << 15);
 	}
-	if (address == 0xa12008 && mcd.cdc.transfer.destination == 2) {
-		data = mcdCdcTransferRead();
+	if (address == 0xa12008) {
+		data = mcdCdcTransferRead(mcd.cdc.transfer.destination == 2);
 	}
 	if (address == 0xa12006) {
 		data = (u16) mcd.io.vectorLevel4;
@@ -882,6 +895,9 @@ u16 mcdReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 
 void mcdWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	address &= ~0xc0u;
+	if (address == 0xa12008) {
+		mcdCdcTransferRead(mcd.cdc.transfer.destination == 2);  // (a word written there is one passed over)
+	}
 	if (address == 0xa12000) {
 		if (lower) {
 			// (A written sequence that resets the gate array is noticed here by ares and left alone.)

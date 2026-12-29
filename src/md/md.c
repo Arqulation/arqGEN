@@ -2877,6 +2877,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 		at += sizeof(mcd);
 		mcd.disc = disc, mcd.trace = trace, mcd.pcmSample = pcmSample, mcd.cddSample = cddSample;
 		mcdCpuLoaded();
+		mcdCdcLineSettle();
 	}
 	if (md.mega32X) {
 		m32xStateLoad(at);

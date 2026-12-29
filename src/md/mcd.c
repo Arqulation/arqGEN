@@ -42,16 +42,26 @@ bool mcdIrqLower(struct McdIrq* irq) {
 
 #define cdc mcd.cdc
 
-// Whenever the state of its interrupt line may have changed.
+// Its interrupt line, which its three sources share. The gate array asks for the interrupt as the line goes
+// down, not while it is held: a source left as it was keeps the others' interrupts from coming.
+static bool lineHeld;  // (what cdcLine gave last: a state's is worked out again)
+static bool cdcLine(void) {
+	return (cdc.irq.decoder.enable && cdc.irq.decoder.pending) || (cdc.irq.transfer.enable && cdc.irq.transfer.pending) ||
+	       (cdc.irq.command.enable && cdc.irq.command.pending);
+}
+
+void mcdCdcLineSettle(void) {
+	lineHeld = cdcLine();
+}
+
+// Whenever the state of the line may have changed.
 static void cdcPoll(void) {
-	bool pending = false;
-	pending |= cdc.irq.decoder.enable && cdc.irq.decoder.pending;
-	pending |= cdc.irq.transfer.enable && cdc.irq.transfer.pending;
-	pending |= cdc.irq.command.enable && cdc.irq.command.pending;
-	if (pending) {
-		mcdIrqRaise(&cdc.irq.line);
-	} else {
+	bool was = lineHeld;
+	mcdCdcLineSettle();
+	if (!lineHeld) {
 		mcdIrqLower(&cdc.irq.line);
+	} else if (!was) {
+		mcdIrqRaise(&cdc.irq.line);
 	}
 }
 
@@ -84,6 +94,8 @@ void mcdCdcDecode(i32 sector) {
 	cdc.header.mode = 0x01;
 
 	cdc.decoder.valid = 1;
+	cdc.irq.decoder.pending = 0;  // (each sector's is one of its own, the last one's read or not)
+	mcdCdcLineSettle();
 	cdc.irq.decoder.pending = 1;
 	cdcPoll();
 
@@ -115,6 +127,16 @@ static void transferComplete(void) {
 	cdcPoll();
 }
 
+// For a processor to read, a word is taken out of the controller ahead: with the last one taken the transfer is
+// over (its flag and its interrupt), while that word still waits to be read.
+static void transferAhead(void) {
+	if (cdc.transfer.ready && cdc.transfer.active && cdc.transfer.length <= 1) {
+		cdc.transfer.length = 0xfff;
+		transferComplete();
+		cdc.transfer.ready = 1;
+	}
+}
+
 static void transferStart(void) {
 	if (!cdc.transfer.enable) {
 		return;
@@ -123,8 +145,8 @@ static void transferStart(void) {
 	cdc.transfer.busy = 1;
 	cdc.transfer.ready = cdc.transfer.destination == 2 || cdc.transfer.destination == 3;
 	cdc.transfer.completed = 0;
-	cdc.irq.transfer.pending = 0;
-	cdcPoll();
+	// (Its interrupt's flag stays up from the transfer before until DTACK is written, and until then no other comes.)
+	transferAhead();
 }
 
 // Two bytes counted off the length, each of which can end the transfer.
@@ -134,6 +156,7 @@ static inline void transferCount(void) {
 		cdc.transfer.length = (cdc.transfer.length - 1) & 0xfff;
 		if (done) {
 			transferComplete();
+			break;
 		}
 	}
 }
@@ -145,15 +168,26 @@ void mcdCdcTransferDma(void) {
 	if (cdc.transfer.destination != 4 && cdc.transfer.destination != 5 && cdc.transfer.destination != 7) {
 		return;
 	}
+	if (!cdc.transfer.length) {
+		// (An odd length: its last byte makes no word, and only the PCM chip's RAM, bytes wide, takes it.)
+		if (cdc.transfer.destination == 4) {
+			mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff), (u8) (cdc.ram[cdc.transfer.source >> 1 & 0x1fff] >> 8));
+		}
+		transferCount();
+		return;
+	}
 	u16 data = cdc.ram[cdc.transfer.source >> 1 & 0x1fff];
 	switch (cdc.transfer.destination) {
 	case 4:  // the PCM chip's RAM, the 4 KiB bank selected
-		mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff) | 1, (u8) (data >> 8));
-		mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff) | 0, (u8) data);
+		mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff) | 0, (u8) (data >> 8));  // (in the disc's order)
+		mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff) | 1, (u8) data);
 		cdc.transfer.address = (cdc.transfer.address + 2) & 0x7ffff;  // two writes of a byte each time
 		break;
-	case 5:  // program RAM
-		mcdWrite(1, 1, cdc.transfer.address & 0x7fffe, data);
+	case 5:  // program RAM, protected from the processor or not: it waits while the main 68000 has the bus
+		if (mcd.io.request) {
+			return;
+		}
+		mcdProgramWrite(cdc.transfer.address, data);
 		break;
 	case 7:  // word RAM
 		if (mcd.io.wramMode == 0) {
@@ -172,13 +206,22 @@ void mcdCdcTransferDma(void) {
 	transferCount();
 }
 
-u16 mcdCdcTransferRead(void) {
+// By the processor it is for (taker), or by the other, which sees the word but doesn't take it.
+u16 mcdCdcTransferRead(bool taker) {
 	if (!cdc.transfer.ready) {
 		return 0xffff;
 	}
 	u16 data = cdc.ram[cdc.transfer.source >> 1 & 0x1fff];
+	if (!taker) {
+		return data;
+	}
 	cdc.transfer.source += 2;
-	transferCount();
+	if (cdc.transfer.active) {
+		transferCount();
+		transferAhead();
+	} else {
+		cdc.transfer.ready = 0;  // (the last one)
+	}
 	return data;
 }
 
@@ -246,6 +289,9 @@ u8 mcdCdcRead(void) {
 		cdc.decoder.valid = 0;
 		cdc.irq.decoder.pending = 0;
 		cdcPoll();
+		break;
+	default:  // (no register there)
+		data = 0xff;
 		break;
 	}
 	// Reading COMIN doesn't move the address on.
@@ -381,6 +427,7 @@ void mcdCdcPower(void) {
 	memset(&cdc, 0, sizeof(cdc));
 	cdc.command.empty = 1;
 	cdc.status.empty = 1;
+	mcdCdcLineSettle();
 }
 
 #undef cdc
