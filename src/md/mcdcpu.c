@@ -578,6 +578,12 @@ static void eventWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	case 0:
 		if (arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000) {
 			settle();
+			// Word RAM is swapped once the main 68000 has come to this clock, as in Exact. This processor is at the
+			// end of its instruction, ahead of it: a swap done early, between the main one's read of the register
+			// and its write asking again for that swap, left it asking for ever.
+			if ((address & 0xffffff) >= 0xff8000 && (address & 0x1fe) == 0x02) {
+				YIELD(2);
+			}
 		}
 		// Word RAM that the main 68000 has: held until it is handed over (or this processor is halted).
 		while (!busWrite(upper, lower, address, data)) {
