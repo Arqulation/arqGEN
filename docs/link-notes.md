@@ -113,3 +113,15 @@ From SMS Power's Gear to Gear Cable page and a developer's 1993 programming guid
   frames a second), and linked the two ran at about 990. The drawing, PSG and memory reads made faster
   since have a Game Gear alone at about 3800 to 4200 and the two linked at about 1950; on a Raspberry
   Pi 5, 1180 to 2030-2170 alone and 580 to 1020 linked.
+
+## Separate
+
+- **Exact** is Arqulators' even intervals (its docs/LINK.md), half a frame each: both consoles run one,
+  swap what they sent in it, and go back to run it again until each has run it with just what the other
+  sent, at the tick it arrives. Going back takes the console's own struct, its save RAM, what's on the
+  cable, and the sound made since. One console following just behind the other, as arqGBA's, wasn't
+  enough: a linked racing game asks and expects an answer within the frame, and lost the other console
+  over and over.
+- **Standard** lets each console run on, so an answer comes a frame or more late. That racing game doesn't
+  get to its race with it.
+- **Checked:** the racing game through RetroArch's netplay, joining, leaving and joining again.

@@ -181,11 +181,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"save folder's arqGEN/Player 2. Separate: one Game Gear on each device, joined through RetroArch's netplay.",
 		NULL, "link", { { "Off", NULL }, { "Together", NULL }, { "Separate", NULL }, { NULL, NULL } }, "Off" },
 	{ "arq_gen_gg_link_timing", "Separate Timing (applies on restart)", NULL,
-		"With Link Mode Separate. Standard: each Game Gear runs at its own pace, and what one sends comes in when "
-		"the network brings it, a frame or more late. Exact: the one that sent last leads and the other keeps just "
-		"behind it, so what's sent comes in exactly when a real cable would bring it; the network's delay slows "
-		"both, so it wants a short ping. Both players should pick the same.",
-		NULL, "link", { { "Standard", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Standard" },
+		"With Link Mode Separate. Exact: both run half a frame at a time and agree on what was sent, so it comes "
+		"in exactly when a real cable would bring it; the network's delay slows both, so it wants a short ping. "
+		"Standard: each Game Gear runs at its own pace, and what one sends comes in when "
+		"the network brings it, a frame or more late, which many games don't take. Both players should pick the same.",
+		NULL, "link", { { "Exact", NULL }, { "Standard", NULL }, { NULL, NULL } }, "Exact" },
 	{ "arq_gen_gg_screens", "Linked Screens", NULL,
 		"The two Game Gears' screens side by side (one above the other when two wide ones don't fit), one above "
 		"the other, or one alone, which is then the one heard.",
@@ -738,6 +738,25 @@ static void vgmWrite(int chip, u8 address, u8 data) {
 		vgmByte(address);
 	}
 	vgmByte(data);
+}
+
+// Link Mode Separate's Exact timing: a Game Gear going back to run part of its frame again takes its sound
+// and its log back too.
+static void ggSoundAgain(bool back) {
+	static struct Stream sounded;
+	static double last;
+	static u32 written;
+	static long at;
+	struct Stream* const s = &streams[STREAM_PSG];
+	if (!back) {
+		sounded = *s, last = vgmLast, written = vgmWritten, at = vgm ? ftell(vgm) : 0;
+		return;
+	}
+	s->count = sounded.count, s->lastLeft = sounded.lastLeft, s->lastRight = sounded.lastRight;
+	if (vgm) {
+		vgmLast = last, vgmWritten = written;
+		fseek(vgm, at, SEEK_SET);
+	}
 }
 
 static void put32(u8* at, u32 value) {
@@ -3403,8 +3422,10 @@ static bool loadMs(void) {
 	}
 	// or the cable to one on another device, through netplay
 	if (gg && optionIs(environment, "arq_gen_gg_link", "Separate")) {
+		msSoundAgain = ggSoundAgain;
+		arqCableSeparateInterval(msCableInterval());
 		msCableSet(arqCableSeparate(environment, true, optionIs(environment, "arq_gen_gg_link_timing", "Exact"), msCableLookahead(),
-			"arqGEN Gear-to-Gear 1", "Gear-to-Gear cable"));
+			"arqGEN Gear-to-Gear 2", "Gear-to-Gear cable"));
 	}
 	return true;
 }

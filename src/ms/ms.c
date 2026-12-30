@@ -178,6 +178,12 @@ void msCableSet(const struct ArqCable* to) {
 	cableWake = cable ? 0 : ~0ull;
 }
 
+// Exact timing's intervals, half a frame: both consoles run one, swap what they sent in it, and go back
+// to run it again until each has run it with just what the other sent (Arqulators' linkmode.h).
+u64 msCableInterval(void) {
+	return (u64) ((double) THREAD_SECOND * (228.0 * (ms.region == MS_PAL ? 313 : 262) / 2) / ms.colorburst) >> CABLE_SHIFT;
+}
+
 // The frame's whole ticks taken off link.time, so it never runs out
 void msCableFrameEnd(void) {
 	if (!cable) {
@@ -922,12 +928,81 @@ static inline void instruction(void) {
 	z80Instruction();
 }
 
+static void runUntil(u64 until, bool toFrame);
+void (*msSoundAgain)(bool back);
+
+// What going back to an interval's start takes: the console but its pictures (the rows drawn since are
+// drawn again), its save RAM, and what's on the cable
+static struct {
+	u8 before[offsetof(struct Ms, screens)], after[sizeof(struct Ms) - offsetof(struct Ms, screens) - sizeof(((struct Ms*) 0)->screens)];
+	u8* ram;
+	u32 ramSize;
+	struct ArqCableEvent coming[CABLE_LINES];
+	u32 comingCount;
+	u8 lines, driven;
+} agreed;
+
+static void intervalStart(void) {
+	memcpy(agreed.before, &ms, sizeof(agreed.before));
+	memcpy(agreed.after, (const u8*) &ms + sizeof(ms) - sizeof(agreed.after), sizeof(agreed.after));
+	if (ms.cart.ram && ms.cart.ramSize) {
+		if (agreed.ramSize < ms.cart.ramSize) {
+			free(agreed.ram);
+			agreed.ram = malloc(ms.cart.ramSize);
+			agreed.ramSize = agreed.ram ? ms.cart.ramSize : 0;
+		}
+		if (agreed.ram) {
+			memcpy(agreed.ram, ms.cart.ram, ms.cart.ramSize);
+		}
+	}
+	memcpy(agreed.coming, cableComing, sizeof(agreed.coming));
+	agreed.comingCount = cableComingCount, agreed.lines = cableLines, agreed.driven = cableDriven;
+	if (msSoundAgain) {
+		msSoundAgain(false);
+	}
+}
+
+static void intervalAgain(void) {
+	memcpy(&ms, agreed.before, sizeof(agreed.before));
+	memcpy((u8*) &ms + sizeof(ms) - sizeof(agreed.after), agreed.after, sizeof(agreed.after));
+	if (ms.cart.ram && agreed.ram) {
+		memcpy(ms.cart.ram, agreed.ram, ms.cart.ramSize);
+	}
+	memcpy(cableComing, agreed.coming, sizeof(agreed.coming));
+	cableComingCount = agreed.comingCount, cableLines = agreed.lines, cableDriven = agreed.driven;
+	cableWake = 0;  // (what the other sent is known now: look at once)
+	mapUpdate();
+	if (msSoundAgain) {
+		msSoundAgain(true);
+	}
+}
+
+// A frame in Exact timing's intervals
+static NOINLINE void runAgreed(void) {
+	u64 const half = ms.link.time + (msCableInterval() << CABLE_SHIFT);
+	for (int part = 0; part < 2; ++part) {
+		intervalStart();
+		for (;;) {
+			runUntil(part ? ~0ull : half, true);
+			psgSync();
+			if (!cable->again(cable->context, cableTick(ms.link.time))) {
+				break;
+			}
+			intervalAgain();
+		}
+	}
+}
+
 void msRunFrame(void) {
 	if (msSystemE) {
 		systemERunFrame();
 		return;
 	}
 	ms.frame = false;
+	if (cable && cable->again) {
+		runAgreed();
+		return;
+	}
 	do {
 		instruction();
 	} while (!ms.frame);
