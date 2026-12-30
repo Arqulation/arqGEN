@@ -320,6 +320,8 @@ static int bordersMode;  // 0 hidden, 1 top and bottom, 2 sides, 3 all
 static int leftBar;      // 0 shown, 1 the left hidden, 2 both sides cut
 static bool ggExtended, singleField, lcdGhosting, mono, invertMouse, crosshair;
 static int ntscFilter;   // COMPOSITE_*
+static bool turned;      // an arcade screen that stands upright: the frontend is asked to turn the picture
+                         // (RetroArch takes the shape as turned even where its Allow Rotate is off)
 static int aspect;       // 0 the console's pixels, 1 4:3, 2 square
 static int audioFilter;  // 0 off, 1 low-pass, 2 EQ
 static double lowpass, eqLow = 1, eqMid = 1, eqHigh = 1, paddleSpeed = 1;
@@ -2755,7 +2757,7 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 	info->geometry.base_height = megaDrive ? 224 : systemKind == SYSTEM_GG ? 144 : 192;
 	info->geometry.max_width = FILTERED_WIDTH > 320 * MD_HD_MOST ? FILTERED_WIDTH : 320 * MD_HD_MOST;
 	info->geometry.max_height = OUTPUT_HEIGHT > 240 * MD_HD_MOST ? OUTPUT_HEIGHT : 240 * MD_HD_MOST;
-	info->geometry.aspect_ratio = systemKind == SYSTEM_GG ? 10.0f / 9.0f : 4.0f / 3.0f;
+	info->geometry.aspect_ratio = systemKind == SYSTEM_GG ? 10.0f / 9.0f : turned ? 3.0f / 4.0f : 4.0f / 3.0f;  // (as it is seen, once turned)
 	info->timing.fps = framesPerSecond;
 	info->timing.sample_rate = RATE;
 }
@@ -3224,6 +3226,7 @@ static bool loadSystemE(const struct SeGame* g) {
 	if (ok && g->turned) {
 		unsigned rotation = 3;  // (90 degrees clockwise)
 		environment(RETRO_ENVIRONMENT_SET_ROTATION, &rotation);
+		turned = true;
 	}
 	seGame = ok ? g : NULL;
 	return ok;
@@ -3293,6 +3296,7 @@ static bool loadC2(const struct C2Set* set) {
 	unsigned rotation = 1;
 	if (set->flags & C2_TURNED) {
 		environment(RETRO_ENVIRONMENT_SET_ROTATION, &rotation);
+		turned = true;
 	}
 	return true;
 }
@@ -3710,6 +3714,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
 	// A System E set (MAME's zip)
 	seGame = NULL;
+	turned = false;
 	const struct SeGame* arcade = arqHasExtension(gamePath, "zip") ? seIdentify(gamePath) : NULL;
 	const struct C2Set* board = !arcade && arqHasExtension(gamePath, "zip") ? c2Identify(gamePath) : NULL;  // or a System C2's
 	// A game in a .zip or .7z: a cartridge read from it, or a disc opened in it as arqSAT's are
@@ -3962,6 +3967,9 @@ static void runFrame(void) {
 		drawCrosshair(&shown, gun);
 	}
 	double ratio = aspect == 1 ? 4.0 / 3.0 : aspect == 2 ? (double) shown.width / shown.height : shown.aspect;
+	if (turned) {
+		ratio = 1 / ratio;
+	}
 	if (ntscFilter != COMPOSITE_OFF) {
 		filterPicture(&shown);
 	}
