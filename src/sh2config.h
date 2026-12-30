@@ -55,6 +55,9 @@ extern int m32xSh2Mode;
 extern uint16_t m32xSdram[0x20000];
 #define SH2_JIT_RAM m32xSdram
 #define SH2_JIT_RAM_BITS 18
+// Balanced and Fast where the recompiler can't run: the quick loop. (SDRAM doesn't repeat in its area.)
+#define SH2_QUICK
+#define SH2_QUICK_RAM(A) (((A) & 0xDFFC0000) == 0x06000000)
 // Plain memory (A: the low 27 bits): SDRAM, and the cartridge's ROM up to its end or its save RAM.
 extern uint32_t m32xRomPlain;
 #define SH2_PLAIN(A) (((A) & 0x07FC0000) == 0x06000000 || ((A) >= 0x02000000 && (A) < 0x02000000 + m32xRomPlain))
