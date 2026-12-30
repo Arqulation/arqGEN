@@ -1761,6 +1761,7 @@ static void cpuMain(void) {
 		md.trace(m68k.r.pc, m68k.r.d[0] ^ m68k.r.a[7] ^ (u32) m68k.r.irc << 16 ^ md.cpu.state.interruptPending << 8);
 	}
 	if (md.cpu.state.interruptPending) {
+		u32 held = mdVdpIrqHeld();
 		mdVdpSync();
 		if (mdCpuLower(MD_IRQ_RESET)) {
 			u32 high = cpuRead(1, 1, 0);
@@ -1774,13 +1775,13 @@ static void cpuMain(void) {
 			m68kInterrupt(Vector_Level6, 6);
 			return;
 		}
-		if (6 > m68k.r.i && !mdC2 && mdCpuLower(MD_IRQ_VBLANK)) {
+		if (6 > m68k.r.i && !mdC2 && !(held >> MD_IRQ_VBLANK & 1) && mdCpuLower(MD_IRQ_VBLANK)) {
 			mdVdpIrqAcknowledge(6);
 			m68kInterrupt(Vector_Level6, 6);
 			return;
 		}
 		// (The VDP's line interrupt is level 4, and on a Pico level 5.)
-		if ((mdPico ? 5 : 4) > m68k.r.i && mdCpuLower(MD_IRQ_HBLANK)) {
+		if ((mdPico ? 5 : 4) > m68k.r.i && !(held >> MD_IRQ_HBLANK & 1) && mdCpuLower(MD_IRQ_HBLANK)) {
 			mdVdpIrqAcknowledge(4);
 			m68kInterrupt(mdPico ? Vector_Level5 : Vector_Level4, mdPico ? 5 : 4);
 			return;

@@ -2623,8 +2623,34 @@ u64 mdVdpStatusUntil(u16 status) {
 }
 
 static void linePoll(void) {
+	u8 held = v.irq.delay;
 	v.irq.delay = 0;
 	irqPoll();
+	v.irq.delay = held;
+}
+
+// A register write by the 68000 that lets a waiting interrupt through reaches it too late for the instruction's
+// end: it runs one more before it takes that one (an earlier one it takes at once). A game that turns on two may
+// count on the order they then come in, or on the instruction after. The line engine keeps which in v.irq.delay, which
+// Exact counts slots with: 1 the line's, 2 the frame's.
+static void lineEnablePoll(void) {
+	u32 before = md.cpu.state.interruptPending;
+	v.irq.delay = 0;
+	irqPoll();
+	if (md.active == MD_ACTIVE_CPU) {
+		u32 raised = md.cpu.state.interruptPending & ~before, mask = md.cpu.m68k.r.i;
+		v.irq.delay = (u8) ((raised >> MD_IRQ_HBLANK & 1 && mask < (mdPico ? 5 : 4)) | (raised >> MD_IRQ_VBLANK & 1 && mask < 6) << 1);
+	}
+}
+
+// The interrupts held for the instruction the 68000 is about to run (bits as mdCpuRaise's), once.
+u32 mdVdpIrqHeld(void) {
+	if (!lineEngine() || !v.irq.delay) {
+		return 0;
+	}
+	u32 held = (u32) (v.irq.delay & 1) << MD_IRQ_HBLANK | (u32) (v.irq.delay >> 1 & 1) << MD_IRQ_VBLANK;
+	v.irq.delay = 0;
+	return held;
 }
 
 // A word through the data port, written at once (as the FIFO would write it). It is kept in the FIFO's
@@ -3171,7 +3197,7 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 				v.dma.wait = 0;
 				lineDma();
 			}
-			linePoll();
+			lineEnablePoll();
 		}
 		return;
 	case 0x10:

@@ -602,6 +602,7 @@ void mdDrawLineLive(const struct MdLine* l);
 void mdVdpRun(void);
 void mdVdpSync(void);
 bool mdVdpIrqNear(void);
+u32 mdVdpIrqHeld(void);
 u64 mdVdpStatusUntil(u16 status);
 void mdVdpPower(bool reset);
 void mdPsgRunTo(u64 until);
