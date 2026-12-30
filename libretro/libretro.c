@@ -917,8 +917,14 @@ static bool pictureLater;  // being made on the drawing thread
 
 // A row of the picture as RGB565.
 static void pictureRow(const struct PictureRows* p, const u32* canvas, u32 r) {
-	const u32* row = canvas + (size_t) (p->first + r * p->step) * MD_SCREEN_WIDTH;
+	u32 const at = p->first + r * p->step;
 	u16* to = output + (size_t) r * OUTPUT_WIDTH;
+	if (at >= md.rows) {
+		// (240 lines asked for on an NTSC console: more than its frame has left, and interlaced, than the canvas)
+		memset(to, 0, p->width * sizeof(u16));
+		return;
+	}
+	const u32* row = canvas + (size_t) at * MD_SCREEN_WIDTH;
 	u32 compact = row[MD_SCREEN_WIDTH - 1];
 	if (compact == MD_COMPACT + 320 && p->width == 320) {
 		convertRow(to, row, 1, 320);
