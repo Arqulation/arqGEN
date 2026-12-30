@@ -20,6 +20,8 @@ void m32xBusCs3(uint32_t A, uint32_t* DB, unsigned size, bool write, int32_t* dm
 #define SH2_BUS_CS12(c, A, DB, size, write, burstHax, dmaHax) ((void) (burstHax), m32xBusCs12((c)->which, (A), (DB), (size), (write), (dmaHax)))
 #define SH2_BUS_CS3(c, A, DB, size, write, burstHax, dmaHax) ((void) (burstHax), m32xBusCs3((A), (DB), (size), (write), (dmaHax)))
 
+// x86-64 runs AArch64's compiled code, so that Fast plays alike on both (netplay between them).
+#define SH2_X64_AS_A64
 #define SH2_TS_DISABLED 0x7FFFFFFF
 void m32xDmaEvent(unsigned which, int32_t ts);
 #define SH2_DMA_EVENT(c, ts) m32xDmaEvent((c)->which, (ts))
