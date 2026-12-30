@@ -1852,13 +1852,24 @@ static void idleWatch(u32 from) {
 	}
 }
 
+// Frames run ahead of a save (run-ahead, a netplay catch-up) are played again from later saves: while
+// saves of that kind are made, every frame begins at such a point, saved there or not.
+static u32 replayFrames;    // frames that still do
+static bool replayStarted;  // the frame to come has it already
+
 // A point play may go on from twice (a state saved that may be loaded again, or loaded): what isn't saved
 // that runs depend on, put the same way at both: the idle loop watched, and the recompilers' links and
 // what decides them (jit68Replay), so the code compiled before changes nothing.
 static void replayPoint(bool loaded) {
 	(void) loaded;
+	replayStarted = true;
 	idle.watching = false;
 	idleVdp = 0;
+	if (arq_genMode != MODE_EXACT) {
+		catchAt = 0;
+		irqNear = false;
+		waited = mdSoundDue = md.cpuThread.clock;
+	}
 	jit68Replay();
 	if (md.mega32X) {
 		m32xReplayPoint();
@@ -1968,6 +1979,13 @@ static void jit68Run(const a64ins* code, u32 from, bool checking) {
 #endif
 
 void mdRunFrame(void) {
+	if (replayFrames) {
+		--replayFrames;
+		if (!replayStarted) {
+			replayPoint(false);
+		}
+	}
+	replayStarted = false;
 	static int checking = -1;
 	if (checking < 0) {
 		checking = getenv("ARQ_GEN_JITCHECK") != NULL;
@@ -2766,6 +2784,7 @@ void mdStateSave(u8* state) {
 	mdRenderFence();  // the canvas drawn
 	if (mdSavesReplay) {
 		replayPoint(false);  // (what a load puts afresh, put so here too: see md.h)
+		replayFrames = 60;
 	}
 	struct StateHeader h = {"armGEN2", (u32) mdStateSize(), md.mega32X, md.megaCD, cartRamBytes()};
 	memcpy(state, &h, sizeof(h));
