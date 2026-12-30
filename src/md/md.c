@@ -2343,17 +2343,23 @@ static void identifyStorage(u8* rom, size_t* length) {
 		c->board = MD_BOARD_T5740;
 		return;
 	}
+	// Another edition of a football game the table has, on the same board: it stops at a coloured screen
+	// when nothing answers it at $200001.
+	static const struct MdGame football = {.eeprom = M24C_M24C02, .eepromSize = 256, .rsda = 0, .wsda = 0, .wscl = 8};
+	if (!game && !memcmp(&rom[0x183], "T-081276", 8)) {
+		game = &football;
+	}
 	if (game && game->eeprom && game->eepromSize) {
-		// An EEPROM comes before any RAM. (ares doesn't know the X24C02, the table's type 13: nothing answers.)
-		c->sramAddr = address;
+		// An EEPROM comes before any RAM, and never below $200000. (One header gives 200001 in decimal, which is
+		// inside the ROM: the game then fails its own checksum.)
+		c->sramAddr = address < 0x200000 ? 0x200000 : address;
 		c->sramSize = 1;
-		if (game->eeprom <= M24C_M24C512) {
-			c->m24c = calloc(1, sizeof(struct M24c));
-			m24cLoad(c->m24c, game->eeprom);
-			c->rsda = game->rsda;
-			c->wsda = game->wsda;
-			c->wscl = game->wscl;
-		}
+		// (The table's type 13, the X24C02, is read and written as an M24C02 is.)
+		c->m24c = calloc(1, sizeof(struct M24c));
+		m24cLoad(c->m24c, game->eeprom <= M24C_M24C512 ? game->eeprom : M24C_M24C02);
+		c->rsda = game->rsda;
+		c->wsda = game->wsda;
+		c->wscl = game->wscl;
 	} else if (mode && bytes) {
 		c->ramMode = (u8) mode;
 		c->sramAddr = address;
@@ -2832,7 +2838,12 @@ bool mdStateLoad(const u8* state, size_t size) {
 	memcpy(&h, state, sizeof(h));
 	// (a state from arqGEN 1.0: its pictures as they are, its length theirs)
 	bool const coded = !memcmp(h.magic, "armGEN2", 8);
-	if ((!coded && memcmp(h.magic, "armGEN", 7)) || h.size != size || size < sizeof(h) + sizeof(md) || h.mega32X != md.mega32X || h.megaCD != md.megaCD || h.ram != cartRamBytes()) {
+	if ((!coded && memcmp(h.magic, "armGEN", 7)) || h.size != size || size < sizeof(h) + sizeof(md) || h.mega32X != md.mega32X || h.megaCD != md.megaCD) {
+		return false;
+	}
+	// (a state from before the game's EEPROM was known has none)
+	bool const noEeprom = md.cart.m24c && !h.ram;
+	if (h.ram != cartRamBytes() && !noEeprom) {
 		return false;
 	}
 	const u8* at = state + sizeof(h);
@@ -2847,7 +2858,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 	u32 const pictureRows = md.rows;  // (the pictures' size, from the game loaded)
 	size_t const picture = (size_t) MD_SCREEN_WIDTH * pictureRows * sizeof(u32);
 	u32 const pictures = heldAt <= heldCount ? waitingPictures(pending, heldCount, heldAt) : 0;
-	size_t const base = stateBase();
+	size_t const base = stateBase() - (noEeprom ? cartRamBytes() : 0);
 	if (heldAt > heldCount || pictures > 64 || size != base + (coded ? STATE_RESERVE : rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture)
 	    || (rows && (u64) last * MD_SCREEN_WIDTH >= (u64) MD_SCREEN_WIDTH * md.rows)) {
 		return false;
@@ -2976,7 +2987,11 @@ bool mdStateLoad(const u8* state, size_t size) {
 		at += sizeof(c2);
 		c2Loaded();
 	}
-	if (md.cart.m24c) {
+	if (noEeprom) {
+		m24cPower(md.cart.m24c);  // (what it holds stays)
+		md.cart.rsda = live.cart.rsda, md.cart.wsda = live.cart.wsda, md.cart.wscl = live.cart.wscl;
+		md.cart.eepromEnable = md.cart.wscl != 8;
+	} else if (md.cart.m24c) {
 		memcpy(md.cart.m24c, at, sizeof(struct M24c));
 	} else if (md.cart.ram) {
 		memcpy(md.cart.ram, at, h.ram);
