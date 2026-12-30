@@ -325,6 +325,7 @@ const u8* msCartPage(u16 address);
 extern const u8 msPagePass[1];
 void msCartPower(void);
 // vdp.c
+void msVdpLoaded(void);
 void msVdpPower(void);
 void msVdpRun(void);
 u8 msVdpVcounterQuery(void);

@@ -827,7 +827,7 @@ void adamStateLoad(const u8* from) {
 	}
 	// (what it says brought into range)
 	i64 const most = (i64) TRACK_BYTES * BYTE_TIME - 1;
-	adam.time = adam.time < 0 ? 0 : adam.time;
+	adam.time = adam.time < 0 || adam.time > (i64) 1 << 60 ? 0 : adam.time;
 	adam.tape.at = adam.tape.at < 0 ? 0 : adam.tape.at > most ? most : adam.tape.at;
 	adam.tape.track &= 1;
 	adam.tape.write.count = adam.tape.write.count < 1024 ? adam.tape.write.count : 1023;
@@ -838,6 +838,21 @@ void adamStateLoad(const u8* from) {
 	adam.disk.count = (u16) (adam.disk.count > room && adam.disk.stage != READ_ENDS ? room : adam.disk.count);
 	threadFrequency(&adam.thread, NET_CLOCK);
 	for (unsigned n = 0; n < NODES; ++n) {
-		arc6801Loaded(&adam.node[n]);
+		// (the network's parts are never more than an instruction apart)
+		struct Arc6801* const p = &adam.node[n];
+		if (p->clock < adam.time - 1000 || p->clock > adam.time + 1000) {
+			p->clock = adam.time;
+		}
+		arc6801Loaded(p);
 	}
+	i64 const now = adam.node[DISK].clock;
+	if (adam.disk.stage != IDLE && (adam.disk.due < now - 1000 || adam.disk.due > now + 10 * TURN)) {
+		adam.disk.due = now;
+	}
+	adam.disk.ready = adam.disk.ready > now + 3 * TURN ? now + 2 * TURN : adam.disk.ready;
+	i64 const moved = adam.node[TAPE].clock;
+	if (adam.tape.seen > moved || adam.tape.seen < moved - ((i64) 1 << 40)) {
+		adam.tape.seen = moved;
+	}
+	adam.tape.write.from = adam.tape.write.from < 0 || adam.tape.write.from > most ? adam.tape.at : adam.tape.write.from;
 }

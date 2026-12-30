@@ -648,6 +648,25 @@ void mcdCpuLoaded(void) {
 	m68kLoaded();
 }
 
+// A damaged state's: what indexes a table, or is counted to by equality, to what the machine itself leaves there.
+void mcdStateLoaded(void) {
+	mcd.logged = mcd.logged <= 128 ? mcd.logged : 0, mcd.logAt = mcd.logAt <= mcd.logged ? mcd.logAt : mcd.logged;
+	mcd.counter.divider %= 384, mcd.counter.dma %= 6;
+	mcd.counter.pcm = mcd.counter.pcm >= 0 && mcd.counter.pcm < 1000 ? mcd.counter.pcm : 0;
+	mcd.io.wramSelect &= 1, mcd.io.wramMode &= 1, mcd.io.wramPriority &= 3, mcd.io.pramBank &= 3;
+	mcd.cdc.address &= 31;
+	mcd.cdc.command.read &= 7, mcd.cdc.command.write &= 7, mcd.cdc.status.read &= 7, mcd.cdc.status.write &= 7;
+	mcd.gpu.stamp.map.address &= 0x1ffff, mcd.gpu.vector.address &= 0x1ffff, mcd.gpu.image.address &= 0x7ffff;
+	mcd.gpu.image.vcells &= 31, mcd.gpu.image.hdots &= 0x1ff;
+	mcd.pcm.io.channel &= 7, mcd.pcm.io.bank &= 15;
+	mcd.cdd.io.sample = mcd.cdd.io.sample <= 2352 ? mcd.cdd.io.sample : 0;
+	mcd.cdd.io.track = mcd.cdd.io.track < 100 ? mcd.cdd.io.track : 0;  // (the disc's table has 1 to 99)
+	mcd.cdd.io.status &= 15, mcd.cdd.io.seeking &= 15, mcd.cdd.io.subcodePosition &= 63;
+	if (mcd.cdd.io.sector < -(1 << 20) || mcd.cdd.io.sector > 1 << 20) {
+		mcd.cdd.io.sector = 0;
+	}
+}
+
 // Those three are the state's too: left as they were, a state loaded went on with the clocks of whatever ran
 // before it. (None is ever near a second's: a damaged state's aren't taken.)
 void mcdCpuOwing(u32 clocks[4], bool loaded) {

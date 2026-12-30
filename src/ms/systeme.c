@@ -298,6 +298,8 @@ static void cpuOut(u16 address, u8 data) {
 void systemELoaded(void) {
 	// (which of its two banks each VDP has in its own video RAM)
 	se.vramIn[0] &= 1, se.vramIn[1] &= 1;
+	threadFrequency(&se.cpuThread, 315.0 / 88.0 * 1000000.0 * 1.5);
+	threadFrequency(&se.psgThread, 315.0 / 88.0 * 1000000.0 / 16.0);
 	z80Loaded();
 	sn76489Loaded(&se.psg[0]);
 	sn76489Loaded(&se.psg[1]);

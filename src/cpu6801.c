@@ -865,6 +865,13 @@ void arc6801Loaded(struct Arc6801* p) {
 		}
 		p->next = p->due[n] < p->next ? p->due[n] : p->next;
 	}
+	int64_t const far = 1 << 20;  // (longer than a byte and the wait before it at the slowest rate)
+	if (p->sendStart < 0 || p->sendStart > p->clock + far) {
+		p->sendStart = p->clock;
+	}
+	if (p->idleFrom < 0 || p->idleFrom > p->clock + far) {
+		p->idleFrom = p->clock;
+	}
 	p->waits &= WAITS_SAVED | WAITS_SLEEPS;
 	p->pin = !!p->pin;
 }

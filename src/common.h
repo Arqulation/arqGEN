@@ -76,4 +76,32 @@ static inline void threadCpuClock(struct Thread* t, double frequency, u8 quarter
 	threadFrequency(t, quarters == 0 || quarters == 4 ? frequency : frequency * quarters / 4.0);
 }
 
+// A state's parts keep the clocks it says, but not one half a second on (each frame takes them all down to
+// near 0), nor a rate no such part has: a damaged state's, which the others would wait for without end, or
+// divide by 0. The rates are noted before a load, and looked at after.
+#define THREAD_FAR (THREAD_SECOND / 2)
+enum { THREADS = 12 };
+
+// Whether a state's own frequency can be one of this console's (its region may differ from that now set).
+static inline bool frequencyFits(double state, double live) {
+	return state > live * 0.9 && state < live * 1.1;
+}
+
+static inline void threadRates(struct Thread* const* threads, unsigned count, u64* rates) {
+	for (unsigned n = 0; n < count; ++n) {
+		rates[n] = threads[n] ? threads[n]->scalar : 0;
+	}
+}
+
+static inline void threadsLoaded(struct Thread* const* threads, unsigned count, const u64* rates) {
+	for (unsigned n = 0; n < count; ++n) {
+		if (threads[n] && (threads[n]->scalar < rates[n] / 64 + 1 || threads[n]->scalar > rates[n] * 64)) {
+			threads[n]->scalar = rates[n];
+		}
+		if (threads[n] && threads[n]->clock > THREAD_FAR) {
+			threads[n]->clock = 0;
+		}
+	}
+}
+
 #endif

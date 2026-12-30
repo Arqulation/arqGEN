@@ -731,6 +731,14 @@ static void msVdpSync(void) {
 	ms.vdpHorizon = 0;
 }
 
+// A damaged state's counters could miss the values that end a line or a frame, and the frame never end.
+void msVdpLoaded(void) {
+	V.position %= 684;
+	V.io.hcounter = V.position;  // (they go together)
+	V.io.vcounter %= lines();
+	V.y = V.drawing && V.y >= 240 ? 0 : V.y;
+}
+
 void msVdpPower(void) {
 	u8 revision = V.revision;
 	memset(&V, 0, sizeof(V));

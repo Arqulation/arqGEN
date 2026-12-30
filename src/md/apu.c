@@ -316,6 +316,10 @@ static NOINLINE void apuLoop(void) {
 		md.apu.logAt = 0;
 		apuMain();
 		md.apu.running = false;
+		if (md.bus.acquired & MD_BUS_APU) {
+			// Let go of within the instruction that took it, but for one a damaged state had it halfway through.
+			md.bus.acquired &= ~(u32) (MD_BUS_APU | MD_BUS_VDPFIFO);
+		}
 	}
 }
 

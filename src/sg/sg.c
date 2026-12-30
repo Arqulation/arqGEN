@@ -546,6 +546,8 @@ bool sgStateLoad(const u8* state, size_t size) {
 		return false;
 	}
 	struct Sg live = sg;
+	u64 rates[4];
+	threadRates(live.threads, 4, rates);
 	memcpy(&sg, at, sizeof(sg));
 	at += sizeof(sg);
 	sg.canvas = live.canvas, sg.picture = live.picture, sg.cart.rom = live.cart.rom, sg.cart.ram = live.cart.ram, sg.tape.high = live.tape.high;
@@ -558,6 +560,10 @@ bool sgStateLoad(const u8* state, size_t size) {
 	sg.tape.length = live.tape.length, sg.tape.frequency = live.tape.frequency, sg.tapeThread.scalar = live.tapeThread.scalar;
 	sg.tape.position = sg.tape.position < sg.tape.length ? sg.tape.position : sg.tape.length;
 	memcpy(sg.threads, live.threads, sizeof(sg.threads));
+	sg.model = live.model;
+	if (!frequencyFits(sg.colorburst, live.colorburst)) {
+		sg.colorburst = live.colorburst, sg.region = live.region;
+	}
 	sg.psgSample = live.psgSample;
 	z80Loaded();
 	sgVdpLoaded();
@@ -580,6 +586,12 @@ bool sgStateLoad(const u8* state, size_t size) {
 	}
 	if (adamOn) {
 		adamStateLoad(at);
+	}
+	threadsLoaded(live.threads, 4, rates);
+	threadFrequency(&sg.vdpThread, sg.colorburst * 3);  // (the chips' rates come from the console's clock)
+	threadFrequency(&sg.psgThread, sg.colorburst / 16.0);
+	if (sg.vdpHorizon > THREAD_FAR) {
+		sg.vdpHorizon = 0;
 	}
 	return true;
 }

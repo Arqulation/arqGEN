@@ -2852,6 +2852,8 @@ bool mdStateLoad(const u8* state, size_t size) {
 	mdVdpUnsettle();
 	replayPatch(false);  // the ROM as it was, for the state's own patches
 	struct Md live = md;
+	u64 rates[THREADS];
+	threadRates(live.threads, live.threadCount, rates);
 	memcpy(&md, at, sizeof(md));
 	at += sizeof(md);
 	md.cart.rom = live.cart.rom, md.cart.ram = live.cart.ram, md.cart.m24c = live.cart.m24c, md.cart.upmem = live.cart.upmem, md.cart.replayRom = live.cart.replayRom;
@@ -2864,8 +2866,9 @@ bool mdStateLoad(const u8* state, size_t size) {
 	md.cart.spi.address &= SPI_SIZE - 1;
 	md.cart.spi.pageCount = md.cart.spi.pageCount < 32 ? md.cart.spi.pageCount : 32;
 	md.cart.spi.inBits &= 7, md.cart.spi.outBits &= 7;
-	if (md.cart.replayPatched) {
-		md.cart.replayPatched = 0;
+	bool const patched = md.cart.replayPatched && md.cart.replayRom;
+	md.cart.replayPatched = 0;
+	if (patched) {
 		replayPatch(true);
 	}
 	md.megasd.disc = live.megasd.disc;
@@ -2873,11 +2876,41 @@ bool mdStateLoad(const u8* state, size_t size) {
 	md.held = live.held, md.heldCount = live.heldCount, md.heldAt = live.heldAt, md.heldCapacity = live.heldCapacity;
 	memcpy(md.threads, live.threads, sizeof(md.threads));
 	md.threadCount = live.threadCount;
+	// What is attached and the picture's size, from the console as it is (the same in any state it saved).
+	md.megaCD = live.megaCD, md.mega32X = live.mega32X, md.rows = live.rows;
+	if (!frequencyFits(md.frequency, live.frequency) || (md.region == MD_PAL) != (live.region == MD_PAL)) {
+		md.frequency = live.frequency, md.region = live.region;  // (a PAL picture has more rows than the others' memory)
+	}
+	mdVdpLoaded();
+	md.cpu.minCyclesBetweenSyncs = live.cpu.minCyclesBetweenSyncs;
+	md.cpu.cyclesUntilFullSync = md.cpu.cyclesUntilFullSync > 1 << 16 ? 0 : md.cpu.cyclesUntilFullSync;
+	threadsLoaded(live.threads, live.threadCount, rates);  // (and again below, for the parts not read yet)
+	// (what the VDP was last asked to run to may be just behind a frame's start, so just under 0)
+	if (md.vdpHorizon > THREAD_FAR || md.vdpDue + THREAD_FAR > 2 * THREAD_FAR || md.vdpUntil + THREAD_FAR > 2 * THREAD_FAR) {
+		md.vdpHorizon = 0, md.vdpDue = md.vdpUntil = md.vdpThread.clock;
+	}
+	if (md.cpu.state.stolenMcycles < 0 || md.cpu.state.stolenMcycles > 1 << 24) {
+		md.cpu.state.stolenMcycles = 0;
+	}
+	if (!(md.megasd.counter >= 0 && md.megasd.counter < md.frequency)) {
+		md.megasd.counter = 0;
+	}
+	for (unsigned n = 0; n < 7; ++n) {
+		struct MdPort* port = n < 3 ? &md.ports[n] : &md.taps[n - 3];
+		port->index = port->index < sizeof(port->status) ? port->index : 0;
+	}
 	padThreads();  // for the devices in the state
 	md.trace = live.trace, md.psgSample = live.psgSample, md.opn2Sample = live.opn2Sample, md.megasdSample = live.megasdSample;
 	memcpy(md.pads, live.pads, sizeof(md.pads));
 	m68kLoaded();
 	mdApuLoaded();
+	// The bus is the VDP's only while a transfer from it goes on, and the Z80's only within a read or write of
+	// its own (the VDP's FIFO's too, while it waits there): held by nobody, it would never be let go.
+	if (!(md.vdp.command.pending && !md.vdp.dma.wait && md.vdp.dma.mode <= 1)) {
+		md.bus.acquired &= ~(u32) MD_BUS_VDPDMA;
+	}
+	bool const theZ80s = md.bus.acquired & MD_BUS_APU && md.apu.running && md.apu.stage >= 3;  // (apuLoop has it let go at the latest)
+	md.bus.acquired &= theZ80s ? MD_BUS_APU | MD_BUS_VDPFIFO | MD_BUS_VDPDMA : MD_BUS_VDPDMA;
 	sn76489Loaded(&md.vdp.psg.chip);
 	ym2612Loaded(&md.opn2.chip);
 	struct StateMore more = {.mcdAsked = 1};  // (an older state: the sub 68000 is brought up once more than need be)
@@ -2895,6 +2928,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 		memcpy(&mcd, at, sizeof(mcd));
 		at += sizeof(mcd);
 		mcd.disc = disc, mcd.trace = trace, mcd.pcmSample = pcmSample, mcd.cddSample = cddSample;
+		mcdStateLoaded();
 		mcdCpuLoaded();
 		mcdCdcLineSettle();
 	}
@@ -2908,6 +2942,10 @@ bool mdStateLoad(const u8* state, size_t size) {
 		memcpy(&pico, at, sizeof(pico));
 		at += sizeof(pico);
 		pico.buttons = buttons, pico.penX = x, pico.penY = y;  // (the player's hands stay where they are)
+		struct PicoPcm* p = &pico.pcm;
+		p->fifoRead &= 63, p->fifoWrite &= 63, p->audioClock &= 31;
+		p->step = p->step < 0 ? 0 : p->step > 15 ? 15 : p->step;
+		p->rate = p->rate ? p->rate : 1, p->clocks = p->clocks > 0 ? p->clocks : 4;
 	}
 	if (mdPicoKeyboard) {
 		memcpy(&picoKeyboard, at, sizeof(picoKeyboard));
@@ -2952,6 +2990,22 @@ bool mdStateLoad(const u8* state, size_t size) {
 		} else {
 			memset(into, 0, picture);
 		}
+	}
+	threadsLoaded(live.threads, live.threadCount, rates);
+	// The chips' rates come from the console's clock, or are their own. (The 68000's is the CPU Clock option's.)
+	threadFrequency(&md.vdpThread, md.frequency);
+	threadFrequency(&md.psgThread, md.frequency / 15.0);
+	threadFrequency(&md.apuThread, md.frequency / 15.0);
+	threadFrequency(&md.opn2Thread, md.frequency / 7.0);
+	if (md.cart.board == MD_BOARD_SVP) {
+		threadFrequency(&md.cartThread, 23000000);
+	}
+	if (md.megaCD) {
+		threadFrequency(&mcd.thread, 12500000);
+	}
+	if (md.mega32X) {
+		threadFrequency(&m32x.thread, md.frequency / 7.0 * 3.0);
+		threadFrequency(&m32x.pwm.thread, md.frequency / 7.0 * 3.0);
 	}
 	mdRenderSync();
 	waited = mdSoundDue = md.cpuThread.clock;

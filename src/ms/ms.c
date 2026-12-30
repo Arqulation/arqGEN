@@ -1240,6 +1240,10 @@ static bool stateLoad(const u8* state, size_t size) {
 	u32 biosMask = ms.bios.mask;
 	struct Thread* threads[6];
 	memcpy(threads, ms.threads, sizeof(threads));
+	u64 rates[6];
+	threadRates(threads, 6, rates);
+	double const colorburst = ms.colorburst;
+	u8 const region = ms.region;
 	void (*psgSample)(double, double) = ms.psgSample;
 	void (*psgRepeat)(double, double, u32) = ms.psgRepeat;
 	void (*opllSample)(double) = ms.opllSample;
@@ -1254,12 +1258,33 @@ static bool stateLoad(const u8* state, size_t size) {
 	ms.cart.romSize = cart.romSize, ms.cart.romMask = cart.romMask, ms.cart.ramSize = cart.ramSize, ms.cart.ramMask = cart.ramMask;
 	ms.bios.mask = biosMask;
 	memcpy(ms.threads, threads, sizeof(threads));
+	threadsLoaded(threads, 6, rates);
+	if (ms.vdpHorizon > THREAD_FAR) {
+		ms.vdpHorizon = 0;
+	}
+	if (!frequencyFits(ms.colorburst, colorburst)) {
+		ms.colorburst = colorburst, ms.region = region;
+	}
+	threadFrequency(&ms.vdpThread, ms.colorburst * 15.0 / 5.0);  // (the chips' rates come from the console's clock)
+	if (!msSystemE) {  // (System E's sound is its own: systemELoaded)
+		threadFrequency(&ms.psgThread, ms.colorburst / 16.0);
+	}
+	// (the FM unit keeps time only where this console has one)
+	bool opll = false;
+	for (unsigned n = 0; n < 6; ++n) {
+		opll |= threads[n] == &ms.opllThread;
+	}
+	u8 had;
+	memcpy(&had, &ms.hasOpll, 1);
+	ms.hasOpll = had && opll;
 	deviceThreads();  // for the devices in the state
 	ms.psgSample = psgSample, ms.psgRepeat = psgRepeat, ms.opllSample = opllSample;
 	ms.vdp.dac.output = h.output == ~0u ? NULL : ms.canvas + h.output;
+	msVdpLoaded();
 	z80Loaded();
 	sn76489Loaded(&ms.psg.chip);
 	if (ms.hasOpll) {  // (else it's all zeros)
+		threadFrequency(&ms.opllThread, ms.colorburst / 72.0);
 		msOpllLoaded(&ms.opll.chip);
 	}
 	if (h.ram) {  // (no RAM: ms.cart.ram is NULL)
@@ -1430,11 +1455,15 @@ static bool stateLoadNow(const u8* state, size_t size) {
 		if (!fits) {
 			return false;
 		}
+		struct Thread* const own[4] = {&se.cpuThread, &se.psgThread, &msConsoles[0].vdpThread, &msConsoles[1].vdpThread};
+		u64 rates[4];
+		threadRates(own, 4, rates);
 		stateLoad(state, h.size);
 		msNow = &msConsoles[1];
 		stateLoad(state + h.size, h2.size);
 		msNow = &msConsoles[0];
 		memcpy(&se, state + h.size + h2.size, sizeof(se));
+		threadsLoaded(own, 4, rates);
 		systemELoaded();
 		return true;
 	}

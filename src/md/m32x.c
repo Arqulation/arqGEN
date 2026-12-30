@@ -1390,7 +1390,26 @@ void m32xStateLoad(const u8* at) {
 	memcpy(before, m32xSdram, sizeof(m32xSdram));
 	m32xStateBytes(&sm, true, m32xSdram, sizeof(m32xSdram));
 	sh2CodeLoaded(before, m32xSdram);
+	// A damaged state's places in the FIFOs and the frame buffers, to ones there are.
+	if (m32x.vdp.fbram + m32x.vdp.bbram != 0x10000 || (m32x.vdp.fbram && m32x.vdp.bbram)) {
+		m32x.vdp.framebufferActive &= 1;
+		m32x.vdp.fbram = 0x10000 * (m32x.vdp.framebufferActive == 0), m32x.vdp.bbram = 0x10000 * (m32x.vdp.framebufferActive == 1);
+	}
+	m32x.vdp.mode &= 3, m32x.vdp.latch.mode &= 3, m32x.vdp.dotshift &= 1, m32x.vdp.latch.dotshift &= 1;
+	m32x.dreq.fifoAt &= 7, m32x.dreq.fifoCount = m32x.dreq.fifoCount <= 8 ? m32x.dreq.fifoCount : 0;
+	m32x.pwm.lfifo.at %= 3, m32x.pwm.lfifo.count = m32x.pwm.lfifo.count <= 3 ? m32x.pwm.lfifo.count : 0;
+	m32x.pwm.rfifo.at %= 3, m32x.pwm.rfifo.count = m32x.pwm.rfifo.count <= 3 ? m32x.pwm.rfifo.count : 0;
+	m32x.pwm.cycle &= 0xfff, m32x.pwm.timer &= 15, m32x.pwm.periods = m32x.pwm.periods <= 15 ? m32x.pwm.periods : 0;
+	m32x.io.romBank &= 3;
 	stateBus(&sm, true);
+	// The SH-2s' time and a fill's end, near the bus's own.
+	i64 const apart = (i64) m32x.shTs - SH7095_mem_timestamp;
+	if (apart < -(1 << 22) || apart > 1 << 22) {
+		m32x.shTs = SH7095_mem_timestamp;
+	}
+	if ((i64) m32x.fillUntil - m32x.shTs > 1 << 12) {
+		m32x.fillUntil = m32x.shTs;
+	}
 	shEnd = m32x.shTs;
 }
 

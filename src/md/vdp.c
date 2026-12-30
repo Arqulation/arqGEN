@@ -3375,3 +3375,61 @@ u64 mdVdpRefreshUntil(u64 at) {
 	}
 	return UINT64_MAX;
 }
+
+// A state's, brought into range: a damaged one's counters could miss the values that end a line or a frame, and
+// the frame never end, and the places in the picture and in the tables could lie outside them.
+void mdVdpLoaded(void) {
+	// Its registers and flags, to the bits a write to them leaves. (A picture of neither height, for one,
+	// would never come to its last line.)
+	v.io.overscan &= 1, v.io.displayEnable &= 1, v.io.displayWidth &= 1, v.io.clockSelect &= 1, v.io.interlaceMode &= 3;
+	v.io.backgroundColor &= 63, v.io.shadowHighlightEnable &= 1, v.io.externalColorEnable &= 1, v.io.leftColumnBlank &= 1;
+	v.latch.displayWidth &= 1, v.latch.clockSelect &= 1, v.latch.displayEnable &= 1;
+	v.state.hblank &= 1, v.state.vblank &= 1;
+	v.vram.mode &= 1, v.layers.hscrollMode &= 3, v.layers.vscrollMode &= 1, v.layers.nametableWidth &= 3, v.layers.nametableHeight &= 3;
+	v.layerA.generatorAddress &= 0x8000, v.layerB.generatorAddress &= 0x8000, v.sprite.generatorAddress &= 0x8000;
+	v.dma.mode &= 3, v.command.target &= 15, v.command.address &= 0x1ffff;
+	// The FIFO fills from its first slot: one waiting behind an empty one would never be reached, and the
+	// FIFO full for ever.
+	v.prefetch.slot.upper &= 1, v.prefetch.slot.lower &= 1, v.prefetch.slot.target &= 15;
+	for (unsigned n = 0; n < 4; ++n) {
+		struct MdVdpSlot* slot = &v.fifo.slots[n];
+		// (its lower half goes first, so one with only that left would be gone without the others moving up)
+		slot->upper = slot->upper || slot->lower, slot->lower = slot->lower != 0, slot->target &= 15;
+		if (n && slotEmpty(slot - 1)) {
+			slot->upper = slot->lower = 0;
+		}
+	}
+	for (unsigned n = 0; n < 80; ++n) {
+		v.sprite.cache[n].link &= 0x7f, v.sprite.cache[n].width &= 3, v.sprite.cache[n].height &= 3;
+	}
+	for (unsigned n = 0; n < 21; ++n) {
+		v.sprite.mappings[n].width &= 3, v.sprite.mappings[n].height &= 3, v.sprite.mappings[n].palette &= 3, v.sprite.mappings[n].priority &= 1;
+	}
+	v.sprite.mappings[20].valid = 0;  // (one past the most a line has: where its patterns end)
+	for (unsigned n = 0; n < 20; ++n) {
+		v.sprite.visible[n] = v.sprite.visible[n] < 80 ? v.sprite.visible[n] : 0;
+	}
+	v.sprite.visibleLink = v.sprite.visibleLink < 80 ? v.sprite.visibleLink : 0;
+	v.state.vcounter &= 0x1ff;
+	if (v.state.topline > 0x1ff || v.state.bottomline > 0x1ff) {
+		updateScreenParams();
+	}
+	v.state.field &= 1, v.state.edclkPos %= 17;
+	v.latch.interlace &= 1, v.latch.overscan &= 1;
+	v.psg.test.volumeChannel &= 3;
+	v.sprite.visibleCount = v.sprite.visibleCount > 20 ? 20 : v.sprite.visibleCount;
+	v.sprite.mappingCount = v.sprite.mappingCount > 20 ? 20 : v.sprite.mappingCount;
+	v.sprite.patternIndex = v.sprite.patternIndex > 20 ? 20 : v.sprite.patternIndex;
+	v.block = v.block < 0 || v.block > 20 ? 20 : v.block;
+	v.cycle = v.cycle < 0 || v.cycle > 32 ? 32 : v.cycle;
+	// The line's place: one of the two a row starts at, and as far on as its columns drawn (all, in Fast).
+	i32 const pixels = v.dac.pixels, dot = v.latch.displayWidth ? 4 : 5, columns = v.latch.displayWidth ? 20 : 16;
+	bool fits = pixels == -1 || (pixels >= 0 && pixels < (i32) (md.rows * MD_SCREEN_WIDTH) && pixels % MD_SCREEN_WIDTH <= 53);
+	if (fits && pixels >= 0 && v.pc) {
+		i32 const drawn = v.dac.active - pixels - 13 * dot;
+		fits = drawn >= 0 && drawn % (16 * dot) == 0 && drawn <= columns * 16 * dot && (v.fastLine || v.pc <= 2 || drawn <= (v.block + 1) * 16 * dot);
+	}
+	if (!fits) {
+		v.dac.pixels = v.dac.active = -1;
+	}
+}
