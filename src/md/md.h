@@ -608,6 +608,7 @@ void mdPsgRunTo(u64 until);
 // The same PSG sample given count times (in place of md.psgSample's, where it is set as well).
 extern void (*mdPsgRepeat)(double sample, u32 count);
 void mdVdpUnsettle(void);
+void mdVdpLineBusy(u64 busy[5], bool loaded);
 // vdpthread.c
 struct MdLine* mdLineNext(bool threaded);
 void mdLineSubmit(struct MdLine* l);
@@ -647,6 +648,8 @@ void mdOpn2Write(u16 address, u8 data);  // a write to the YM2612 at 0-3 (after 
 void mdApuRunFast(void);
 extern u64 mdSoundDue;
 void mdCatchNow(void);
+void mdRomChanged(void);                // by a cheat: nothing compiled from the cartridge is kept
+void mdRamPoke(u32 address, u16 word);  // by a cheat
 void mdClocksReduced(u64 reduce);
 u16 mdVdpRead(unsigned upper, unsigned lower, u32 address, u16 data);
 void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data);

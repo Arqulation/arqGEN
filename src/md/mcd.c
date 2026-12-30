@@ -42,16 +42,26 @@ bool mcdIrqLower(struct McdIrq* irq) {
 
 #define cdc mcd.cdc
 
-// Whenever the state of its interrupt line may have changed.
+// Its interrupt line, which its three sources share. The gate array asks for the interrupt as the line goes
+// down, not while it is held: a source left as it was keeps the others' interrupts from coming.
+static bool lineHeld;  // (what cdcLine gave last: a state's is worked out again)
+static bool cdcLine(void) {
+	return (cdc.irq.decoder.enable && cdc.irq.decoder.pending) || (cdc.irq.transfer.enable && cdc.irq.transfer.pending) ||
+	       (cdc.irq.command.enable && cdc.irq.command.pending);
+}
+
+void mcdCdcLineSettle(void) {
+	lineHeld = cdcLine();
+}
+
+// Whenever the state of the line may have changed.
 static void cdcPoll(void) {
-	bool pending = false;
-	pending |= cdc.irq.decoder.enable && cdc.irq.decoder.pending;
-	pending |= cdc.irq.transfer.enable && cdc.irq.transfer.pending;
-	pending |= cdc.irq.command.enable && cdc.irq.command.pending;
-	if (pending) {
-		mcdIrqRaise(&cdc.irq.line);
-	} else {
+	bool was = lineHeld;
+	mcdCdcLineSettle();
+	if (!lineHeld) {
 		mcdIrqLower(&cdc.irq.line);
+	} else if (!was) {
+		mcdIrqRaise(&cdc.irq.line);
 	}
 }
 
@@ -63,10 +73,28 @@ static inline u8 bcd(unsigned value) {
 	return (u8) (value / 10 << 4 | value % 10);
 }
 
-void mcdCdcDecode(i32 sector) {
+// The decoder's own block, 75 times a second: with sync insertion on it goes on when no sector comes (a
+// seek, a stopped drive, an audio track), and interrupts for each all the same. Krikzz's test of a real
+// console waits for that with no command sent to the drive, and while it seeks. Its header is no sector's.
+static void cdcDecodeNothing(void) {
+	if (!cdc.decoder.enable || !cdc.control.syncInterrupt) {
+		return;
+	}
+	memset(&cdc.header, 0, sizeof(cdc.header));
+	cdc.decoder.valid = 0;
+	cdc.irq.decoder.pending = 1;
+	cdcPoll();
+	if (cdc.control.writeRequest) {
+		cdc.transfer.pointer += 2352;
+		cdc.transfer.target += 2352;
+	}
+}
+
+// Whether a sector was decoded.
+bool mcdCdcDecode(i32 sector) {
 	u8 data[2352];
 	if (!cdc.decoder.enable || !mcdDiscRead(sector, data)) {
-		return;
+		return false;
 	}
 	// The time of the sector, counted from two seconds before the first (a time before that counts
 	// back from a hundred minutes; one out of range is 0:0 and frame 255, as an empty MSF of ares is).
@@ -84,6 +112,8 @@ void mcdCdcDecode(i32 sector) {
 	cdc.header.mode = 0x01;
 
 	cdc.decoder.valid = 1;
+	cdc.irq.decoder.pending = 0;  // (each sector's is one of its own, the last one's read or not)
+	mcdCdcLineSettle();
 	cdc.irq.decoder.pending = 1;
 	cdcPoll();
 
@@ -98,6 +128,7 @@ void mcdCdcDecode(i32 sector) {
 			cdc.ram[(cdc.transfer.pointer + index) >> 1 & 0x1fff] = (u16) (data[12 + index] << 8 | data[13 + index]);
 		}
 	}
+	return true;
 }
 
 static void transferStop(void) {
@@ -115,6 +146,16 @@ static void transferComplete(void) {
 	cdcPoll();
 }
 
+// For a processor to read, a word is taken out of the controller ahead: with the last one taken the transfer is
+// over (its flag and its interrupt), while that word still waits to be read.
+static void transferAhead(void) {
+	if (cdc.transfer.ready && cdc.transfer.active && cdc.transfer.length <= 1) {
+		cdc.transfer.length = 0xfff;
+		transferComplete();
+		cdc.transfer.ready = 1;
+	}
+}
+
 static void transferStart(void) {
 	if (!cdc.transfer.enable) {
 		return;
@@ -123,8 +164,8 @@ static void transferStart(void) {
 	cdc.transfer.busy = 1;
 	cdc.transfer.ready = cdc.transfer.destination == 2 || cdc.transfer.destination == 3;
 	cdc.transfer.completed = 0;
-	cdc.irq.transfer.pending = 0;
-	cdcPoll();
+	// (Its interrupt's flag stays up from the transfer before until DTACK is written, and until then no other comes.)
+	transferAhead();
 }
 
 // Two bytes counted off the length, each of which can end the transfer.
@@ -134,6 +175,7 @@ static inline void transferCount(void) {
 		cdc.transfer.length = (cdc.transfer.length - 1) & 0xfff;
 		if (done) {
 			transferComplete();
+			break;
 		}
 	}
 }
@@ -145,15 +187,26 @@ void mcdCdcTransferDma(void) {
 	if (cdc.transfer.destination != 4 && cdc.transfer.destination != 5 && cdc.transfer.destination != 7) {
 		return;
 	}
+	if (!cdc.transfer.length) {
+		// (An odd length: its last byte makes no word, and only the PCM chip's RAM, bytes wide, takes it.)
+		if (cdc.transfer.destination == 4) {
+			mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff), (u8) (cdc.ram[cdc.transfer.source >> 1 & 0x1fff] >> 8));
+		}
+		transferCount();
+		return;
+	}
 	u16 data = cdc.ram[cdc.transfer.source >> 1 & 0x1fff];
 	switch (cdc.transfer.destination) {
 	case 4:  // the PCM chip's RAM, the 4 KiB bank selected
-		mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff) | 1, (u8) (data >> 8));
-		mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff) | 0, (u8) data);
+		mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff) | 0, (u8) (data >> 8));  // (in the disc's order)
+		mcdPcmWrite(0x1000 | (cdc.transfer.address >> 1 & 0xfff) | 1, (u8) data);
 		cdc.transfer.address = (cdc.transfer.address + 2) & 0x7ffff;  // two writes of a byte each time
 		break;
-	case 5:  // program RAM
-		mcdWrite(1, 1, cdc.transfer.address & 0x7fffe, data);
+	case 5:  // program RAM, protected from the processor or not: it waits while the main 68000 has the bus
+		if (mcd.io.request) {
+			return;
+		}
+		mcdProgramWrite(cdc.transfer.address, data);
 		break;
 	case 7:  // word RAM
 		if (mcd.io.wramMode == 0) {
@@ -172,13 +225,22 @@ void mcdCdcTransferDma(void) {
 	transferCount();
 }
 
-u16 mcdCdcTransferRead(void) {
+// By the processor it is for (taker), or by the other, which sees the word but doesn't take it.
+u16 mcdCdcTransferRead(bool taker) {
 	if (!cdc.transfer.ready) {
 		return 0xffff;
 	}
 	u16 data = cdc.ram[cdc.transfer.source >> 1 & 0x1fff];
+	if (!taker) {
+		return data;
+	}
 	cdc.transfer.source += 2;
-	transferCount();
+	if (cdc.transfer.active) {
+		transferCount();
+		transferAhead();
+	} else {
+		cdc.transfer.ready = 0;  // (the last one)
+	}
 	return data;
 }
 
@@ -246,6 +308,9 @@ u8 mcdCdcRead(void) {
 		cdc.decoder.valid = 0;
 		cdc.irq.decoder.pending = 0;
 		cdcPoll();
+		break;
+	default:  // (no register there)
+		data = 0xff;
 		break;
 	}
 	// Reading COMIN doesn't move the address on.
@@ -319,6 +384,10 @@ void mcdCdcWrite(u8 data) {
 		cdc.control.errorCorrection = BIT(data, 5);
 		cdc.control.edcCorrection = BIT(data, 6);
 		cdc.decoder.enable = BIT(data, 7);
+		if (!cdc.decoder.enable && cdc.irq.decoder.pending) {
+			cdc.irq.decoder.pending = 0;
+			cdcPoll();
+		}
 		cdc.decoder.mode = cdc.control.mode;
 		cdc.decoder.form = cdc.control.form & cdc.control.autoCorrection;
 		break;
@@ -381,6 +450,7 @@ void mcdCdcPower(void) {
 	memset(&cdc, 0, sizeof(cdc));
 	cdc.command.empty = 1;
 	cdc.status.empty = 1;
+	mcdCdcLineSettle();
 }
 
 #undef cdc
@@ -733,25 +803,19 @@ static void cddReadSubcode(void) {
 	mcdIrqRaise(&mcd.irq.subcode);
 }
 
-// 75 times a second (every 434th call).
-void mcdCddClock(void) {
-	if (++cdd.counter < 434) {
-		return;
-	}
-	cdd.counter = 0;
-	if (!cdd.hostClockEnable) {
-		return;
-	}
+// The drive's tick; whether it gave the decoder a sector.
+static bool cddClock(void) {
+	bool decoded = false;
 	// A real drive sends its status every time, whether or not the host wrote a command: one that
 	// missed an interrupt while masked waits for the next one before it writes.
 	mcdIrqRaise(&cdd.irq);
 	unsigned track;
 	switch (cdd.io.status) {
 	case CDD_STOPPED:
-		cdd.io.status = mcd.disc ? CDD_READING_TOC : CDD_NO_DISC;
-		cdd.io.sector = 0;
-		cdd.io.sample = 0;
-		cdd.io.track = 0;
+		// (one asked for the disc's contents spins up, and reads them again)
+		if (cdd.io.latency && !--cdd.io.latency) {
+			cdd.io.status = mcd.disc ? CDD_READING_TOC : CDD_NO_DISC;
+		}
 		break;
 	case CDD_READING_TOC:
 		cdd.io.sector++;
@@ -768,7 +832,7 @@ void mcdCddClock(void) {
 		if (discTrackIsAudio(cddTrack())) {
 			break;
 		}
-		mcdCdcDecode(cdd.io.sector);
+		decoded = mcdCdcDecode(cdd.io.sector);
 		cddAdvance();
 		break;
 	case CDD_TRACKING:
@@ -781,6 +845,23 @@ void mcdCddClock(void) {
 			cdd.io.track = (u8) track;
 		}
 		break;
+	}
+	return decoded;
+}
+
+// 75 times a second (every 434th call).
+void mcdCddClock(void) {
+	if (++cdd.counter < 434) {
+		// (the decoder's flag is up for two fifths of each block, read or not)
+		if (cdd.counter == 434 * 2 / 5) {
+			mcd.cdc.irq.decoder.pending = 0;  // (an interrupt asked for already stays asked for)
+			mcdCdcLineSettle();
+		}
+		return;
+	}
+	cdd.counter = 0;
+	if (!cdd.hostClockEnable || !cddClock()) {
+		cdcDecodeNothing();
 	}
 }
 
@@ -859,8 +940,9 @@ void mcdCddProcess(void) {
 		sum += cdd.command[n];
 	}
 	u8 msf[3];
+	u8 error = 0;  // (said once: a real drive's logs have it back at what it was doing in the next status)
 	if ((~sum & 15) != cdd.command[9]) {
-		cdd.io.status = CDD_CHECKSUM_ERROR;
+		error = CDD_CHECKSUM_ERROR;
 	} else {
 		switch (cdd.command[0]) {
 		case 0x0:  // idle
@@ -872,9 +954,17 @@ void mcdCddProcess(void) {
 			break;
 		case 0x1:  // stop
 			cdd.io.status = mcd.disc ? CDD_STOPPED : cdd.io.status == CDD_DOOR_OPENED ? CDD_DOOR_OPENED : CDD_NO_DISC;
+			// (ares then reads the contents again and pauses; a real drive stays stopped.)
+			cdd.io.latency = 0;
+			cdd.io.sector = 0;
+			cdd.io.sample = 0;
+			cdd.io.track = 0;
 			cddStatus(0, 0, 0, 0, 0, 0, 0, 0);
 			break;
 		case 0x2:  // request: what the status reports
+			if (cdd.io.status == CDD_STOPPED && !cdd.io.latency && cdd.command[3] >= 3 && cdd.command[3] <= 5) {
+				cdd.io.latency = 85;  // (a real drive's logs: 84 to 86 of its ticks)
+			}
 			switch (cdd.command[3]) {
 			case 0x0:  // absolute time
 				discMsfFromLba(cdd.io.sector, msf);
@@ -950,10 +1040,10 @@ void mcdCddProcess(void) {
 			cddStatus(0xf, 0, 0, 0, 0, 0, 0, 0);
 			break;
 		default:
-			cdd.io.status = CDD_COMMAND_ERROR;
+			error = CDD_COMMAND_ERROR;
 		}
 	}
-	cdd.status[0] = cdd.io.status;
+	cdd.status[0] = error ? error : cdd.io.status;
 	cddChecksum();
 }
 

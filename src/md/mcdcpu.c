@@ -107,7 +107,7 @@ static u16 readIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 		}
 	}
 	if (address == 0xff8008) {
-		data = mcdCdcTransferRead();
+		data = mcdCdcTransferRead(mcd.cdc.transfer.destination == 3);
 	}
 	if (address == 0xff800a) {
 		data = (u16) (mcd.cdc.transfer.address >> 3);
@@ -223,10 +223,15 @@ static void writeIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 		}
 		if (upper) {
 			mcd.cdc.transfer.destination = BITS(data, 8, 10);
+			mcd.cdc.transfer.address = 0;
+			mcd.cdc.transfer.completed = 0;  // (only this, and a transfer begun, takes the end's flag back)
 		}
 	}
 	if (address == 0xff8006 && lower) {
 		mcdCdcWrite((u8) data);
+	}
+	if (address == 0xff8008) {
+		mcdCdcTransferRead(mcd.cdc.transfer.destination == 3);  // (a word written there is one passed over)
 	}
 	if (address == 0xff800a) {
 		mcd.cdc.transfer.address = (u32) data << 3;
@@ -447,6 +452,14 @@ static bool busWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 // For the CD controller's DMA. False if word RAM is with the main 68000: the DMA waits for it.
+// The CD controller's writes to program RAM, which its write protection doesn't stop.
+void mcdProgramWrite(u32 address, u16 data) {
+	u8 protect = mcd.io.pramProtect;
+	mcd.io.pramProtect = 0;
+	busWrite(1, 1, address & 0x7fffe, data);
+	mcd.io.pramProtect = protect;
+}
+
 bool mcdWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	return busWrite(upper, lower, address, data);
 }
@@ -477,6 +490,7 @@ case (id):
 // PCM chip), and before the main 68000 has its turn. So the unit moves on in the instruction it would have
 // at each of its bus cycles, but stepped once for many instructions. (Exact steps at each, as ares does.)
 static u32 owed, held, quiet;
+bool mcdFlagComing;
 
 static inline void settle(void) {
 	mcd.thread.clock += mcd.thread.scalar * owed;
@@ -542,8 +556,24 @@ static u16 eventRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000) {
 		u32 at = address & 0xffffff;
-		if (at >= 0xff800e && at <= 0xff802f) {
-			return eventReadDone(busRead(upper, lower, address, data));  // (the main 68000's flags and words)
+		if ((at >= 0xff800e && at <= 0xff801f) || (at & ~1u) == 0xff8002) {
+			// What the main 68000 writes. This processor is brought up to it before it does (mcdFlagComing), and is
+			// up to an instruction ahead by then: a read after that write is held until it is done, as in Exact.
+			// Read early, the flag was missed and a loop waiting for it went round once more.
+			switch (mcd.stage) {
+			case 0:
+				if (!mcdFlagComing) {
+					break;
+				}
+				if (md.cpuThread.clock < mcd.thread.clock + mcd.thread.scalar * owed) {
+					settle();
+				}
+				YIELD(1);
+			}
+			return eventReadDone(busRead(upper, lower, address, data));
+		}
+		if (at >= 0xff8020 && at <= 0xff802f) {
+			return eventReadDone(busRead(upper, lower, address, data));  // (this processor's own words)
 		}
 		if (at <= 0x0dffff && !mcd.gpu.active && !mcd.cdc.transfer.active) {
 			return eventReadDone(busRead(upper, lower, address, data));  // (word RAM, which only they change)
@@ -578,6 +608,12 @@ static void eventWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	case 0:
 		if (arq_genMode != MODE_EXACT && (address & 0xffffff) >= 0x080000) {
 			settle();
+			// The registers the main 68000 sees too: written once it has come to this clock, as in Exact. This
+			// processor is at the end of its instruction, ahead of it: a word RAM swap done early, between the
+			// main one's read of the register and its write asking again for that swap, left it asking for ever.
+			if ((address & 0xffffff) >= 0xff8000 && (address & 0x1ff) < 0x30) {
+				YIELD(2);
+			}
 		}
 		// Word RAM that the main 68000 has: held until it is handed over (or this processor is halted).
 		while (!busWrite(upper, lower, address, data)) {
@@ -610,6 +646,18 @@ void mcdCpuLoaded(void) {
 	mcd.start = m68k;
 	m68k = now;
 	m68kLoaded();
+}
+
+// Those three are the state's too: left as they were, a state loaded went on with the clocks of whatever ran
+// before it. (None is ever near a second's: a damaged state's aren't taken.)
+void mcdCpuOwing(u32 clocks[4], bool loaded) {
+	if (!loaded) {
+		clocks[0] = owed, clocks[1] = held, clocks[2] = quiet;
+	} else if (clocks[0] < 0x10000 && clocks[1] < 0x10000) {
+		owed = clocks[0], held = clocks[1], quiet = clocks[2];
+	} else {
+		owed = held = quiet = 0;
+	}
 }
 
 // What the processor does next, decided once: 0 halted, 1-6 an interrupt of that level, 7 its reset,
@@ -841,8 +889,8 @@ u16 mcdReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (address == 0xa12004) {
 		data = (u16) (mcd.cdc.transfer.destination << 8 | mcd.cdc.transfer.ready << 14 | mcd.cdc.transfer.completed << 15);
 	}
-	if (address == 0xa12008 && mcd.cdc.transfer.destination == 2) {
-		data = mcdCdcTransferRead();
+	if (address == 0xa12008) {
+		data = mcdCdcTransferRead(mcd.cdc.transfer.destination == 2);
 	}
 	if (address == 0xa12006) {
 		data = (u16) mcd.io.vectorLevel4;
@@ -864,6 +912,9 @@ u16 mcdReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 
 void mcdWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	address &= ~0xc0u;
+	if (address == 0xa12008) {
+		mcdCdcTransferRead(mcd.cdc.transfer.destination == 2);  // (a word written there is one passed over)
+	}
 	if (address == 0xa12000) {
 		if (lower) {
 			// (A written sequence that resets the gate array is noticed here by ares and left alone.)

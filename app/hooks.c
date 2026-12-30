@@ -7,13 +7,66 @@
 #include "rc_consoles.h"
 #include "rc_hash.h"
 #include "disc.h"
+#include "gamekind.h"
+#include "unpack.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-// The core reads its games' files itself, so the console is told by the file's extension (a .bin
-// taken for a Mega Drive cartridge; a game in an archive has no achievements).
+// A cartridge in an archive as RetroAchievements hashes it: its own file, unpacked, in place of the archive's.
+struct Unpacked {
+	uint8_t* data;
+	size_t size, at;
+};
+
+static void* openUnpacked(const char* path) {
+	bool archived;
+	const char* const dot = strrchr(gameKind(&archived), '.');
+	struct Unpacked* const u = archived && dot ? malloc(sizeof(*u)) : NULL;
+	if (!u) {
+		return NULL;
+	}
+	// (the first file of its kind, as the core took it)
+	const char* const extensions[] = {dot + 1, NULL};
+	char name[1024];
+	*u = (struct Unpacked) {0};
+	u->data = unpackFile(path, extensions, name, sizeof(name), &u->size);
+	if (!u->data) {
+		free(u);
+		return NULL;
+	}
+	return u;
+}
+
+static void seekUnpacked(void* handle, int64_t offset, int origin) {
+	struct Unpacked* const u = handle;
+	int64_t const at = offset + (origin == SEEK_CUR ? (int64_t) u->at : origin == SEEK_END ? (int64_t) u->size : 0);
+	u->at = at < 0 ? 0 : (uint64_t) at > u->size ? u->size : (size_t) at;
+}
+
+static int64_t tellUnpacked(void* handle) {
+	return (int64_t) ((struct Unpacked*) handle)->at;
+}
+
+static size_t readUnpacked(void* handle, void* buffer, size_t bytes) {
+	struct Unpacked* const u = handle;
+	size_t const n = bytes < u->size - u->at ? bytes : u->size - u->at;
+	memcpy(buffer, u->data + u->at, n);
+	u->at += n;
+	return n;
+}
+
+static void closeUnpacked(void* handle) {
+	free(((struct Unpacked*) handle)->data);
+	free(handle);
+}
+
+static struct rc_hash_filereader unpackedReader = {openUnpacked, seekUnpacked, tellUnpacked, readUnpacked, closeUnpacked};
+
+// The core reads its games' files itself, so the console is told by the file's extension, in an archive too (a
+// .bin taken for a Mega Drive cartridge; a disc in an archive has no achievements).
 static uint32_t cheevosConsole(const uint8_t* data, size_t size) {
 	(void) data;
 	(void) size;
@@ -27,7 +80,9 @@ static uint32_t cheevosConsole(const uint8_t* data, size_t size) {
 		{ "sms", RC_CONSOLE_MASTER_SYSTEM }, { "gg", RC_CONSOLE_GAME_GEAR },    { "sg", RC_CONSOLE_SG1000 },
 		{ "sc", RC_CONSOLE_SG1000 },        { "col", RC_CONSOLE_COLECOVISION },
 	};
-	const char* dot = strrchr(app.gamePath, '.');
+	bool archived;
+	const char* const dot = strrchr(gameKind(&archived), '.');
+	rc_hash_init_custom_filereader(archived ? &unpackedReader : NULL);
 	for (size_t i = 0; dot && i < sizeof(consoles) / sizeof(consoles[0]); ++i) {
 		if (!strcasecmp(dot + 1, consoles[i].extension)) {
 			return consoles[i].console;

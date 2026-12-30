@@ -23,6 +23,7 @@
 #include "inplace.h"
 #include "linkmode.h"
 #include "unpack.h"
+#include "gamekind.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -2278,17 +2279,19 @@ static void giveControllerInfo(void) {
 // each frame; those for ROM patch it (a Master System Game Genie code with a compare value patches each
 // bank where the byte matches), and are taken out again when the cheats change.
 
-enum { CHEATS_MOST = 256 };
+// RetroArch's database has lists of more than a thousand cheats, and cheats of up to some 60 codes.
+enum { CHEATS_MOST = 2048, CODES_MOST = 4096 };
 static struct Cheat {
 	u32 address;
 	u16 data;
 	bool ram;
-} cheats[CHEATS_MOST];
+	bool byte;  // (Mega Drive: one byte of the word)
+} cheats[CODES_MOST];
 static int cheatCount;
 static struct Patch {
 	u32 offset;
 	u16 old;
-} patches[CHEATS_MOST * 4];
+} patches[CODES_MOST];
 static int patchCount;
 
 static int hexDigit(char c) {
@@ -2312,7 +2315,7 @@ static bool hexValue(const char* text, size_t length, const char* skip, u32* val
 }
 
 static void patchRom(u32 offset, u16 data) {
-	if (patchCount == CHEATS_MOST * 4) {
+	if (patchCount == CODES_MOST) {
 		return;
 	}
 	if (megaDrive()) {
@@ -2321,7 +2324,7 @@ static void patchRom(u32 offset, u16 data) {
 		}
 		patches[patchCount++] = (struct Patch) {offset >> 1, md.cart.rom[offset >> 1]};
 		md.cart.rom[offset >> 1] = data;
-		m32xRomChanged();
+		mdRomChanged();
 		return;
 	}
 	u8* rom = systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sg.cart.rom : ms.cart.rom;
@@ -2337,7 +2340,7 @@ static void unpatchRom(void) {
 		struct Patch* p = &patches[--patchCount];
 		if (megaDrive()) {
 			md.cart.rom[p->offset] = p->old;
-			m32xRomChanged();
+			mdRomChanged();
 		} else {
 			(systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sg.cart.rom : ms.cart.rom)[p->offset] = (u8) p->old;
 		}
@@ -2377,7 +2380,10 @@ static bool mdCheat(const char* code, struct Cheat* cheat) {
 	} else {
 		return false;
 	}
-	*cheat = (struct Cheat) {address & 0xffffff, (u16) data, (address & 0xffffff) >= 0xe00000};
+	// Four digits are a word, 00xx too (its high byte is written as zero); one or two are a byte. At an odd
+	// address 00xx is that byte alone.
+	bool byte = code[4] != '-' && (length < 10 || ((address & 1) && data < 0x100));
+	*cheat = (struct Cheat) {address & 0xffffff, (u16) data, (address & 0xffffff) >= 0xe00000, byte};
 	return true;
 }
 
@@ -2403,7 +2409,7 @@ static bool msCheat(const char* code, struct Cheat* cheat, int* compare) {
 			ref = first << 4 | second;
 			*compare = (int) (((ref >> 2) | (ref & 3) << 6) ^ 0xba);
 		}
-		*cheat = (struct Cheat) {address, (u16) data, false};
+		*cheat = (struct Cheat) {address, (u16) data, false, true};
 		return true;
 	}
 	if (length == 9 && code[4] == '-') {
@@ -2417,8 +2423,13 @@ static bool msCheat(const char* code, struct Cheat* cheat, int* compare) {
 	} else {
 		return false;
 	}
-	*cheat = (struct Cheat) {address, (u16) data, address >= 0xc000};
+	*cheat = (struct Cheat) {address, (u16) data, address >= 0xc000, true};
 	return true;
+}
+
+// A word with one of its bytes, the one at this address, replaced.
+static u16 withByte(u16 word, u32 address, u16 data) {
+	return (u16) (address & 1 ? (word & 0xff00) | (data & 0xff) : (word & 0x00ff) | (data & 0xff) << 8);
 }
 
 static void addCheat(const char* code) {
@@ -2432,12 +2443,15 @@ static void addCheat(const char* code) {
 		return;
 	}
 	if (cheat.ram) {
-		if (cheatCount < CHEATS_MOST) {
+		if (cheatCount < CODES_MOST) {
 			cheats[cheatCount++] = cheat;
 		}
 		return;
 	}
 	if (megaDrive()) {
+		if (cheat.byte && cheat.address >> 1 < md.cart.romSize) {
+			cheat.data = withByte(md.cart.rom[cheat.address >> 1], cheat.address, cheat.data);
+		}
 		patchRom(cheat.address & ~1u, cheat.data);
 		return;
 	}
@@ -2458,12 +2472,8 @@ static void writeCheats(void) {
 	for (int n = 0; n < cheatCount; ++n) {
 		const struct Cheat* c = &cheats[n];
 		if (megaDrive()) {
-			u16* word = &md.cpu.ram[c->address >> 1 & 0x7fff];
-			if (c->data > 0xff) {
-				*word = c->data;
-			} else {
-				*word = c->address & 1 ? (u16) ((*word & 0xff00) | c->data) : (u16) ((*word & 0x00ff) | c->data << 8);
-			}
+			u16 word = md.cpu.ram[c->address >> 1 & 0x7fff];
+			mdRamPoke(c->address, c->byte ? withByte(word, c->address, c->data) : c->data);
 		} else if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 			sg.ram[c->address & (sg.model == SG_SC3000 ? 0x7ff : 0x3ff)] = (u8) c->data;
 		} else {
@@ -2472,22 +2482,28 @@ static void writeCheats(void) {
 	}
 }
 
-static char cheatText[CHEATS_MOST][128];
-static bool cheatOn[CHEATS_MOST];
+static char* cheatText[CHEATS_MOST];  // those turned on, the others NULL
+
+static void forgetCheats(void) {
+	for (int n = 0; n < CHEATS_MOST; ++n) {
+		free(cheatText[n]);
+		cheatText[n] = NULL;
+	}
+}
 
 // The cheats as the frontend has them now, applied again from the unpatched ROM.
 static void applyCheats(void) {
 	unpatchRom();
 	cheatCount = 0;
 	for (int n = 0; n < CHEATS_MOST; ++n) {
-		if (!cheatOn[n]) {
+		char* const text = cheatText[n] ? strdup(cheatText[n]) : NULL;
+		if (!text) {
 			continue;
 		}
-		char text[128];
-		memcpy(text, cheatText[n], sizeof(text));
 		for (char* code = strtok(text, "+ ,;\t\n"); code; code = strtok(NULL, "+ ,;\t\n")) {
 			addCheat(code);
 		}
+		free(text);
 	}
 }
 
@@ -2720,7 +2736,7 @@ void retro_deinit(void) {
 void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqGEN";
-	info->library_version = "1.2";
+	info->library_version = "1.3";
 	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|sf7|omv|col|ddp|dsk|zip|7z";
 	info->need_fullpath = true;
 	info->block_extract = true;
@@ -3534,14 +3550,15 @@ static bool loadSg(void) {
 		sgSetColecoBios(bios, size);
 		free(bios);
 		if (!colecoBiosSet()) {
-			loadError("The ColecoVision needs its BIOS (8 KiB) as colecovision.rom in the system folder.");
+			loadError(computer ? "The Adam needs colecovision.rom and MAME's five adam*.zip in the system folder."
+			                   : "The ColecoVision needs its BIOS (8 KiB) as colecovision.rom in the system folder.");
 			return false;
 		}
 	}
 	sgSetAdam(computer);
 	if (computer) {
 		if (!adamChips()) {
-			loadError("The Adam needs its ROMs in the system folder: MAME's adam.zip, adam_kb.zip, adam_ddp.zip, adam_fdc.zip and adam_prn.zip.");
+			loadError("The Adam needs MAME's five adam*.zip in the system folder.");
 			return false;
 		}
 		if (!adamMedia(gameSize)) {
@@ -3779,6 +3796,15 @@ bool retro_load_game(const struct retro_game_info* info) {
 	return true;
 }
 
+const char* gameKind(bool* archived) {
+	*archived = false;
+	if (!loaded || archive || archiveIs(kindPath)) {
+		return "";
+	}
+	*archived = archiveIs(gamePath);
+	return kindPath;
+}
+
 bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t count) {
 	if ((type != SUBSYSTEM_GG_LINK && type != SUBSYSTEM_SC_TAPE) || count != 2 || !info || !info[0].path || !info[1].path) {
 		return false;
@@ -3793,7 +3819,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 
 void retro_unload_game(void) {
 	vgmStop();
-	memset(cheatOn, 0, sizeof(cheatOn));
+	forgetCheats();
 	patchCount = cheatCount = 0;
 	if (sharedBram) {
 		biosBram(false);
@@ -4045,7 +4071,7 @@ bool retro_unserialize(const void* data, size_t size) {
 }
 
 void retro_cheat_reset(void) {
-	memset(cheatOn, 0, sizeof(cheatOn));
+	forgetCheats();
 	if (loaded) {
 		applyCheats();
 	}
@@ -4055,8 +4081,8 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code) {
 	if (index >= CHEATS_MOST || !code) {
 		return;
 	}
-	snprintf(cheatText[index], sizeof(cheatText[index]), "%s", code);
-	cheatOn[index] = enabled;
+	free(cheatText[index]);
+	cheatText[index] = enabled ? strdup(code) : NULL;
 	if (loaded) {
 		applyCheats();
 	}

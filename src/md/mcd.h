@@ -193,14 +193,16 @@ bool mcdIrqRaise(struct McdIrq* irq);
 bool mcdIrqLower(struct McdIrq* irq);
 
 void mcdCdcClock(void);
-void mcdCdcDecode(i32 sector);
+void mcdCdcLineSettle(void);
+bool mcdCdcDecode(i32 sector);
 u8 mcdCdcRead(void);
 void mcdCdcWrite(u8 data);
 void mcdCdcPower(void);
 // After a state is loaded: the sub 68000 checked (m68kLoaded).
 void mcdCpuLoaded(void);
+void mcdCpuOwing(u32 clocks[4], bool loaded);  // a state's: the clocks not passed on yet, given or taken
 void mcdCdcTransferDma(void);
-u16 mcdCdcTransferRead(void);
+u16 mcdCdcTransferRead(bool taker);
 
 void mcdGpuStep(u32 clocks);
 void mcdGpuStart(void);
@@ -220,7 +222,9 @@ void mcdCddPower(void);
 bool mcdDiscRead(i32 sector, u8 data[2352]);  // a sector as it is on the disc; false if there is no disc
 
 // mcdcpu.c: the processor and its buses.
+void mcdProgramWrite(u32 address, u16 data);
 bool mcdWrite(unsigned upper, unsigned lower, u32 address, u16 data);  // its own bus, for the controller's DMA
+extern bool mcdFlagComing;  // the main 68000 is about to write a register the sub one reads
 void mcdRun(void);                // until it is ahead of the main 68000
 void mcdPower(bool reset);
 void mcdLoad(const u8* bios, size_t size, struct CompactDisc* disc);  // 128 KiB of BIOS; the disc may be NULL

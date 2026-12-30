@@ -232,11 +232,11 @@ static int craft(const char* name) {
 		memcpy(state + MD_HEADER, m, sizeof(*m));
 		free(m);
 		if (!strcmp(name, "x32-bus")) {
-			// The bus's time far past the master's, and its lock held.
+			// The bus's time far past the master's, and a mode there isn't where a state had its lock.
 			i32 const far = 0x7fff0000;
-			u32 const lock = 1;
+			u32 const mode = 0xff;
 			memcpy(state + busAt(), &far, 4);
-			memcpy(state + busAt() + 8, &lock, 4);
+			memcpy(state + busAt() + 8, &mode, 4);
 		}
 	} else if (is("se")) {
 		if (strcmp(name, "se-vram")) {
@@ -358,11 +358,12 @@ static int craft(const char* name) {
 		u8* again = malloc(stateSize());
 		mdStateSave(again);
 		i32 time;
-		u32 lock;
+		u32 mode;
 		memcpy(&time, again + busAt(), 4);
-		memcpy(&lock, again + busAt() + 8, 4);
+		memcpy(&mode, again + busAt() + 8, 4);
 		free(again);
-		WANT(lock == 0 && time < (1 << 23) && time > -(1 << 23));
+		WANT((mode & 0xff) == (u32) arq_genMode + 1);
+		WANT(time < (1 << 23) && time > -(1 << 23));
 	} else if (!strcmp(name, "ms-output")) {
 		// (the VDP may set its place afresh before it draws: where the load left it, read back)
 		u32* const end = ms.canvas + MS_SCREEN_WIDTH * MS_SCREEN_HEIGHT_PAL;

@@ -36,9 +36,25 @@ int main(void) {
 	bool const alone = mcd.cdc.transfer.ready && mcd.cdc.transfer.source == 0;
 
 	offer(2);
-	u16 first = mainReads(), second = mainReads();
+	u16 first = mainReads();
+	bool const ahead = mcd.cdc.transfer.completed && mcd.cdc.transfer.ready;
+	u16 second = mainReads();
 	check(alone && first == 0x1234 && second == 0x5678, "the main 68000 reads the words in turn, and only its own");
-	check(mcd.cdc.transfer.completed && !mcd.cdc.transfer.ready, "the last word ends the transfer");
+	check(ahead && mcd.cdc.transfer.completed && !mcd.cdc.transfer.ready, "the transfer is over with its last word waiting");
+
+	// To the PCM chip: in the disc's order, and an odd length's last byte too; to memory it is dropped.
+	offer(4);
+	mcd.cdc.transfer.ready = 0;
+	mcd.cdc.transfer.length = 2;  // (three bytes)
+	mcd.pcm.ram[3] = 0xaa;
+	mcdCdcTransferDma(), mcdCdcTransferDma();
+	check(mcd.pcm.ram[0] == 0x12 && mcd.pcm.ram[1] == 0x34 && mcd.pcm.ram[2] == 0x56 && mcd.pcm.ram[3] == 0xaa && mcd.cdc.transfer.completed, "three bytes to the PCM chip");
+	offer(5);
+	mcd.cdc.transfer.ready = 0;
+	mcd.cdc.transfer.length = 2;
+	mcd.pram[1] = 0xaaaa;
+	mcdCdcTransferDma(), mcdCdcTransferDma();
+	check(mcd.pram[0] == 0x1234 && mcd.pram[1] == 0xaaaa && mcd.cdc.transfer.completed, "three bytes to program RAM: one word");
 
 	return failures != 0;
 }
