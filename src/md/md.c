@@ -3054,6 +3054,9 @@ bool mdStateLoad(const u8* state, size_t size) {
 		jit68Lost();
 	}
 	replayPoint(true);
+	if (mdSavesReplay) {
+		replayFrames = 60;  // (as the machine that saved it went on)
+	}
 	return true;
 }
 
