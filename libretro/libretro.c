@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "libretro.h"
 #include "options.h"
+#include "osk.h"
 #include "patch.h"
 #include "stickdpad.h"
 
@@ -44,7 +45,13 @@ static retro_environment_t environment;
 static retro_video_refresh_t videoRefresh;
 static retro_audio_sample_batch_t audioBatch;
 static retro_input_poll_t inputPoll;
-static retro_input_state_t inputState;
+static retro_input_state_t frontendInput;
+
+// What the frontend's players press: nothing on the first one's pad, mouse and touch screen while the keyboard on
+// the screen has them.
+static i16 inputState(unsigned port, unsigned device, unsigned index, unsigned id) {
+	return port == 0 && device != RETRO_DEVICE_KEYBOARD && oskTakesPad() ? 0 : frontendInput(port, device, index, id);
+}
 static retro_log_printf_t logPrintf;
 
 enum { SYSTEM_NONE, SYSTEM_MD, SYSTEM_MCD, SYSTEM_32X, SYSTEM_MS, SYSTEM_GG, SYSTEM_SG, SYSTEM_SC };
@@ -57,6 +64,7 @@ static char kindPath[4096];
 // A disc in a .zip or .7z, open while it plays
 static struct Archive* archive;
 static char archivePath[4096];  // the file it is
+static bool oskWanted = true;  // the on-screen keyboard, by its option
 
 static bool megaDrive(void) {
 	return systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
@@ -260,6 +268,26 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "input", { { "6-Button", NULL }, { "3-Button", NULL }, { NULL, NULL } }, "6-Button" },
 	{ "arq_gen_left_stick_dpad", "Left Stick as D-Pad", NULL, "The left stick presses the D-pad too. Off: the game ignores the left stick.",
 		NULL, "input", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
+	{ "arq_gen_osk", "On-Screen Keyboard", NULL,
+		"L3 opens a keyboard or keypad on the screen, on the machines that have one: the SC-3000, the Adam, the ColecoVision, "
+		"the Othello Multivision and the Keyboard Pico. Each stick moves over its half and L2 and R2 type; or the D-pad and A, "
+		"or two fingers on a touch screen. Y holds a key, X deletes, Start enters, L and R change pages. On a ColecoVision "
+		"pad 1's L2 is then the keypad's 0.",
+		NULL, "input", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
+	{ "arq_gen_osk_thumbs", "Two-Thumb Typing", NULL,
+		"How two thumbs type on the keyboard on the screen. Sticks: each moves over its half, L2 and R2 type. Buttons: the "
+		"D-pad moves over the left half and the face buttons over the right one, L and R type, L2 deletes, R2 holds a key.",
+		NULL, "input", { { "Sticks", NULL }, { "Buttons", NULL }, { NULL, NULL } }, "Sticks" },
+	{ "arq_gen_osk_type", "Keyboard Typing Buttons", NULL,
+		"Which shoulder buttons type on the keyboard on the screen. Auto: L2 and R2 with the sticks, L and R with Two-Thumb Typing "
+		"on Buttons. The other two then change its pages, or with Buttons delete and hold a key.",
+		NULL, "input", { { "auto", "Auto" }, { "l_r", "L and R" }, { "l2_r2", "L2 and R2" }, { NULL, NULL } }, "auto" },
+	{ "arq_gen_osk_opacity", "Keyboard Opacity", NULL,
+		"How much of the picture the keyboard on the screen hides: at 100% nothing shows through its keys.",
+		NULL, "input", { OSK_OPACITY_VALUES, { NULL, NULL } }, "50" },
+	{ "arq_gen_osk_place", "Keyboard Position", NULL,
+		"Whether the keyboard on the screen is at the bottom of the picture, or at the top, for a game that shows what matters at the bottom. R3, or a finger on its handle, moves it to the other end until the game is closed.",
+		NULL, "input", { { "bottom", "Bottom" }, { "top", "Top" }, { NULL, NULL } }, "bottom" },
 	{ "arq_gen_paddle_speed", "Paddle and Sports Pad Speed", NULL, "How far a turn of the stick or a move of the mouse turns the paddle or rolls the Sports Pad.",
 		NULL, "input", { { "100%", NULL }, { "25%", NULL }, { "50%", NULL }, { "75%", NULL }, { "150%", NULL }, { "200%", NULL }, { "300%", NULL }, { NULL, NULL } }, "100%" },
 	{ "arq_gen_mouse_invert", "Mouse Up and Down", NULL, "The mouse's up and down as they are, or the other way round.",
@@ -392,6 +420,12 @@ static void readOptions(void) {
 	paddleSpeed = percent("arq_gen_paddle_speed") / 100.0;
 	sixButtons = !optionIs(environment, "arq_gen_pad", "3-Button");
 	leftStickDpad = !optionIs(environment, "arq_gen_left_stick_dpad", "Off");
+	oskWanted = !optionIs(environment, "arq_gen_osk", "Off");
+	oskPadThumbs(optionIs(environment, "arq_gen_osk_thumbs", "Buttons"));
+	oskTypeWith(optionIs(environment, "arq_gen_osk_type", "l_r") ? OSK_TYPE_L_R : optionIs(environment, "arq_gen_osk_type", "l2_r2") ? OSK_TYPE_L2_R2 : OSK_TYPE_AUTO);
+	const char* opacity = optionValue(environment, "arq_gen_osk_opacity");
+	oskOpacity(opacity ? (unsigned) atoi(opacity) : 50);
+	oskAtTop(optionIs(environment, "arq_gen_osk_place", "top"));
 	vgmWanted = optionIs(environment, "arq_gen_vgm", "On");
 	cpuQuarters = percent("arq_gen_cpu_clock") / 25;
 	replaySwitch = !optionIs(environment, "arq_gen_replay_switch", "Off");
@@ -1413,6 +1447,135 @@ static void plugDevices(void) {
 	}
 }
 
+// The keyboard on the screen: the machine's own keys, or its controllers' keypads.
+enum { OSK_SC3000, OSK_ADAM, OSK_OMV, OSK_PICO, OSK_COLECO_1, OSK_COLECO_2 };
+
+// (a key's code: its row and column)
+#define K(label, row, x, width, line, column) { label, row, x, width, OSK_SC3000, (line) << 4 | (column) }
+static const struct OskKey scKeys[] = {
+	K("1\n!", 0, 0, 2, 0, 0), K("2\n\"", 0, 2, 2, 1, 0), K("3\n#", 0, 4, 2, 2, 0), K("4\n$", 0, 6, 2, 3, 0), K("5\n%", 0, 8, 2, 4, 0),
+	K("6\n&", 0, 10, 2, 5, 0), K("7\n'", 0, 12, 2, 6, 0), K("8\n(", 0, 14, 2, 0, 8), K("9\n)", 0, 16, 2, 1, 8), K("0", 0, 18, 2, 2, 8),
+	K("-\n=", 0, 20, 2, 3, 8), K("\3\n\4", 0, 22, 2, 4, 8), K("YEN\n|", 0, 24, 3, 5, 8), K("BREAK", 0, 27, 5, 6, 8),
+	K("FUNC", 1, 0, 3, 5, 11), K("Q", 1, 3, 2, 0, 1), K("W", 1, 5, 2, 1, 1), K("E", 1, 7, 2, 2, 1), K("R", 1, 9, 2, 3, 1), K("T", 1, 11, 2, 4, 1),
+	K("Y", 1, 13, 2, 5, 1), K("U", 1, 15, 2, 6, 1), K("I", 1, 17, 2, 0, 7), K("O", 1, 19, 2, 1, 7), K("P", 1, 21, 2, 2, 7),
+	K("@\n`", 1, 23, 2, 3, 7), K("[\n\5", 1, 25, 2, 4, 7), K("DEL\nINS", 1, 27, 5, 3, 4),
+	K("CTRL", 2, 0, 4, 6, 10), K("A", 2, 4, 2, 0, 2), K("S", 2, 6, 2, 1, 2), K("D", 2, 8, 2, 2, 2), K("F", 2, 10, 2, 3, 2), K("G", 2, 12, 2, 4, 2),
+	K("H", 2, 14, 2, 5, 2), K("J", 2, 16, 2, 6, 2), K("K", 2, 18, 2, 0, 6), K("L", 2, 20, 2, 1, 6), K(";\n+", 2, 22, 2, 2, 6),
+	K(":\n*", 2, 24, 2, 3, 6), K("]\n\6", 2, 26, 2, 4, 6), K("CR", 2, 28, 4, 5, 6),
+	K("SHIFT\n\1", 3, 0, 5, 6, 11), K("Z", 3, 5, 2, 0, 3), K("X", 3, 7, 2, 1, 3), K("C", 3, 9, 2, 2, 3), K("V", 3, 11, 2, 3, 3),
+	K("B", 3, 13, 2, 4, 3), K("N", 3, 15, 2, 5, 3), K("M", 3, 17, 2, 6, 3), K(",\n<", 3, 19, 2, 0, 5), K(".\n>", 3, 21, 2, 1, 5),
+	K("/\n?", 3, 23, 2, 2, 5), K("PI", 3, 25, 2, 3, 5), K("^", 3, 27, 2, 6, 6), K("SHF\n\1", 3, 29, 3, 6, 11),
+	K("GRPH", 4, 0, 4, 6, 9), K("ENG", 4, 4, 3, 0, 4), K("SPACE", 4, 7, 14, 1, 4), K("HOME\nCLR", 4, 21, 4, 2, 4),
+	K("{", 4, 25, 2, 5, 5), K("~", 4, 27, 2, 4, 5), K("}", 4, 29, 2, 6, 5),
+};
+#undef K
+#define K(label, row, x, width, line, column) { label, row, x, width, OSK_ADAM, (line) << 4 | (column) }
+static const struct OskKey adamTyping[] = {
+	K("ESC", 0, 0, 3, 7, 1), K("I", 0, 3, 3, 0, 1), K("II", 0, 6, 3, 0, 2), K("III", 0, 9, 3, 0, 3), K("IV", 0, 12, 3, 0, 4), K("V", 0, 15, 3, 0, 5),
+	K("VI", 0, 18, 3, 0, 6), K("WILD", 0, 21, 4, 0, 0), K("UNDO", 0, 25, 4, 0, 7), K("CLR", 0, 29, 3, 7, 7),
+	K("1\n!", 1, 0, 2, 1, 0), K("2\n@", 1, 2, 2, 1, 1), K("3\n#", 1, 4, 2, 1, 2), K("4\n$", 1, 6, 2, 1, 3), K("5\n%", 1, 8, 2, 1, 4),
+	K("6\n_", 1, 10, 2, 1, 5), K("7\n&", 1, 12, 2, 1, 6), K("8\n*", 1, 14, 2, 1, 7), K("9\n(", 1, 16, 2, 5, 0), K("0\n)", 1, 18, 2, 5, 1),
+	K("-\n`", 1, 20, 2, 5, 2), K("+\n=", 1, 22, 2, 5, 3), K("\3\n\4", 1, 24, 2, 5, 4), K("BKSP", 1, 26, 6, 8, 4),
+	K("TAB", 2, 0, 3, 2, 0), K("Q", 2, 3, 2, 2, 1), K("W", 2, 5, 2, 2, 2), K("E", 2, 7, 2, 2, 3), K("R", 2, 9, 2, 2, 4), K("T", 2, 11, 2, 2, 5),
+	K("Y", 2, 13, 2, 2, 6), K("U", 2, 15, 2, 2, 7), K("I", 2, 17, 2, 6, 0), K("O", 2, 19, 2, 6, 1), K("P", 2, 21, 2, 6, 2),
+	K("[\n\5", 2, 23, 2, 6, 3), K("]\n\6", 2, 25, 2, 6, 4), K("\\\n|", 2, 27, 5, 7, 0),
+	K("LOCK", 3, 0, 4, 11, 0), K("A", 3, 4, 2, 3, 0), K("S", 3, 6, 2, 3, 1), K("D", 3, 8, 2, 3, 2), K("F", 3, 10, 2, 3, 3), K("G", 3, 12, 2, 3, 4),
+	K("H", 3, 14, 2, 3, 5), K("J", 3, 16, 2, 3, 6), K("K", 3, 18, 2, 3, 7), K("L", 3, 20, 2, 5, 5), K(";\n:", 3, 22, 2, 5, 6),
+	K("'\n\"", 3, 24, 2, 5, 7), K("RETURN", 3, 26, 6, 6, 7),
+	K("SHIFT\n\1", 4, 0, 5, 10, 0), K("Z", 4, 5, 2, 4, 0), K("X", 4, 7, 2, 4, 1), K("C", 4, 9, 2, 4, 2), K("V", 4, 11, 2, 4, 3),
+	K("B", 4, 13, 2, 4, 4), K("N", 4, 15, 2, 4, 5), K("M", 4, 17, 2, 4, 6), K(",\n<", 4, 19, 2, 4, 7), K(".\n>", 4, 21, 2, 6, 5),
+	K("/\n?", 4, 23, 2, 6, 6), K("^", 4, 27, 2, 8, 0), K("SHF\n\1", 4, 29, 3, 10, 0),
+	K("CTRL", 5, 0, 4, 9, 0), K("SPACE", 5, 4, 17, 7, 4), K("HOME", 5, 21, 4, 12, 0),
+	K("{", 5, 25, 2, 8, 3), K("~", 5, 27, 2, 8, 2), K("}", 5, 29, 2, 8, 1),
+};
+static const struct OskKey adamEditing[] = {
+	K("MOVE\nCOPY", 0, 0, 4, 7, 6), K("STORE\nGET", 0, 4, 4, 8, 6), K("CLEAR", 0, 8, 4, 7, 7),
+	K("INSERT", 1, 0, 4, 7, 5), K("DELETE", 1, 4, 4, 8, 5), K("PRINT", 1, 8, 4, 8, 7),
+};
+#undef K
+// (a keypad's: which of its keys)
+#define K(label, row, x, target, key) { label, row, x, 2, target, key }
+static const struct OskKey omvKeys[] = {
+	K("A", 0, 0, OSK_OMV, 10), K("B", 0, 2, OSK_OMV, 11), K("C", 0, 4, OSK_OMV, 12), K("D", 0, 6, OSK_OMV, 13), K("E", 0, 8, OSK_OMV, 14),
+	K("F", 0, 10, OSK_OMV, 15), K("G", 0, 12, OSK_OMV, 16), K("H", 0, 14, OSK_OMV, 17),
+	K("1", 1, 0, OSK_OMV, 0), K("2", 1, 2, OSK_OMV, 1), K("3", 1, 4, OSK_OMV, 2), K("4", 1, 6, OSK_OMV, 3), K("5", 1, 8, OSK_OMV, 4),
+	K("6", 1, 10, OSK_OMV, 5), K("7", 1, 12, OSK_OMV, 6), K("8", 1, 14, OSK_OMV, 7),
+	K("9", 2, 0, OSK_OMV, 8), K("0", 2, 2, OSK_OMV, 9),
+};
+#define KEYPAD(to)                                                             \
+	K("1", 0, 0, to, 1), K("2", 0, 2, to, 2), K("3", 0, 4, to, 3),             \
+	K("4", 1, 0, to, 4), K("5", 1, 2, to, 5), K("6", 1, 4, to, 6),             \
+	K("7", 2, 0, to, 7), K("8", 2, 2, to, 8), K("9", 2, 4, to, 9),             \
+	K("*", 3, 0, to, 10), K("0", 3, 2, to, 0), K("#", 3, 4, to, 11)
+static const struct OskKey colecoKeys1[] = { KEYPAD(OSK_COLECO_1) }, colecoKeys2[] = { KEYPAD(OSK_COLECO_2) };
+#undef KEYPAD
+#undef K
+// (a PS/2 keyboard's: its set 2 code)
+#define K(label, row, x, width, code) { label, row, x, width, OSK_PICO, code }
+static const struct OskKey picoKeys[] = {
+	K("ESC", 0, 0, 3, 0x76), K("1\n!", 0, 3, 2, 0x16), K("2\n\"", 0, 5, 2, 0x1e), K("3\n#", 0, 7, 2, 0x26), K("4\n$", 0, 9, 2, 0x25), K("5\n%", 0, 11, 2, 0x2e),
+	K("6\n&", 0, 13, 2, 0x36), K("7\n'", 0, 15, 2, 0x3d), K("8\n(", 0, 17, 2, 0x3e), K("9\n)", 0, 19, 2, 0x46), K("0", 0, 21, 2, 0x45),
+	K("-\n=", 0, 23, 2, 0x4e), K("\3\n\4", 0, 25, 2, 0x55), K("YEN\n|", 0, 27, 3, 0x6a), K("BS", 0, 30, 2, 0x66),
+	K("Q", 1, 4, 2, 0x15), K("W", 1, 6, 2, 0x1d), K("E", 1, 8, 2, 0x24), K("R", 1, 10, 2, 0x2d), K("T", 1, 12, 2, 0x2c), K("Y", 1, 14, 2, 0x35),
+	K("U", 1, 16, 2, 0x3c), K("I", 1, 18, 2, 0x43), K("O", 1, 20, 2, 0x44), K("P", 1, 22, 2, 0x4d), K("@\n`", 1, 24, 2, 0x54), K("[\n\5", 1, 26, 2, 0x5b),
+	K("ENTER", 1, 28, 4, 0x5a),
+	K("CAPS", 2, 0, 4, 0x58), K("A", 2, 4, 2, 0x1c), K("S", 2, 6, 2, 0x1b), K("D", 2, 8, 2, 0x23), K("F", 2, 10, 2, 0x2b), K("G", 2, 12, 2, 0x34),
+	K("H", 2, 14, 2, 0x33), K("J", 2, 16, 2, 0x3b), K("K", 2, 18, 2, 0x42), K("L", 2, 20, 2, 0x4b), K(";\n+", 2, 22, 2, 0x4c), K(":\n*", 2, 24, 2, 0x52),
+	K("]\n\6", 2, 26, 2, 0x5d), K("INS", 2, 28, 4, 0x81),
+	K("SHIFT\n\1", 3, 0, 5, 0x12), K("Z", 3, 5, 2, 0x1a), K("X", 3, 7, 2, 0x22), K("C", 3, 9, 2, 0x21), K("V", 3, 11, 2, 0x2a), K("B", 3, 13, 2, 0x32),
+	K("N", 3, 15, 2, 0x31), K("M", 3, 17, 2, 0x3a), K(",\n<", 3, 19, 2, 0x41), K(".\n>", 3, 21, 2, 0x49), K("/\n?", 3, 23, 2, 0x4a), K("\\\n_", 3, 25, 3, 0x51),
+	K("DEL", 3, 28, 4, 0x85),
+	// (the Japanese keys around the space bar, as F1 to F4 have them on the frontend's keyboard)
+	K("F1", 4, 2, 3, 0x67), K("SPACE", 4, 5, 14, 0x29), K("F2", 4, 19, 3, 0x64), K("F3", 4, 22, 3, 0x13), K("F4", 4, 25, 3, 0x17),
+};
+#undef K
+#define PAGE(name, title, keys, erase, enter) static const struct OskPage name = { title, keys, sizeof(keys) / sizeof(*keys), erase, enter }
+PAGE(scPage, "KEYBOARD", scKeys, "DEL", "CR");
+PAGE(adamPage, "KEYBOARD", adamTyping, "BKSP", "RETURN");
+PAGE(adamEditPage, "EDITING", adamEditing, NULL, NULL);
+PAGE(omvPage, "KEYPAD", omvKeys, NULL, NULL);
+PAGE(colecoPage1, "KEYPAD 1", colecoKeys1, NULL, NULL);
+PAGE(colecoPage2, "KEYPAD 2", colecoKeys2, NULL, NULL);
+PAGE(picoKeyPage, "KEYBOARD", picoKeys, "BS", "ENTER");
+#undef PAGE
+
+// Gives the keyboard on the screen the machine's pages: none for one with no keys of its own. True where that
+// changed whether it has any.
+static bool useOsk(void) {
+	static const struct OskPage* const scPages[] = { &scPage };
+	static const struct OskPage* const adamPages[] = { &adamPage, &adamEditPage, &colecoPage1, &colecoPage2 };
+	static const struct OskPage* const colecoPages[] = { &colecoPage1, &colecoPage2 };
+	static const struct OskPage* const omvPages[] = { &omvPage };
+	static const struct OskPage* const picoPages[] = { &picoKeyPage };
+	bool const had = oskHas();
+	if (!loaded || !oskWanted) {
+		oskUse(NULL, 0);
+	} else if (systemKind == SYSTEM_SC) {
+		oskUse(scPages, 1);
+	} else if (systemKind == SYSTEM_SG && sg.model == SG_COLECO) {
+		adamOn ? oskUse(adamPages, 4) : oskUse(colecoPages, 2);
+	} else if (systemKind == SYSTEM_SG && sg.model == SG_OMV) {
+		oskUse(omvPages, 1);
+	} else if (megaDrive() && !mdC2 && mdPicoKeyboard) {
+		oskUse(picoPages, 1);
+	} else {
+		oskUse(NULL, 0);
+	}
+	return had != oskHas();
+}
+
+static u8 picoDown[32];  // the Keyboard Pico's keys down this frame, a bit for each code
+
+static void pressOsk(const struct OskKey* key) {
+	switch (key->target) {
+	case OSK_SC3000: sg.keys[key->code >> 4] |= (u16) (1u << (key->code & 15)); break;
+	case OSK_ADAM: adamKeys[key->code >> 4] |= (u16) (1u << (key->code & 15)); break;
+	case OSK_OMV: sgKeypad |= 1u << key->code; break;
+	case OSK_PICO: picoDown[key->code >> 3] |= (u8) (1u << (key->code & 7)); break;
+	default: colecoKeys[key->target - OSK_COLECO_1] |= (u16) (1u << key->code); break;
+	}
+}
+
 static bool held(unsigned port, unsigned id) {
 	return inputState(port, RETRO_DEVICE_JOYPAD, 0, id) != 0;
 }
@@ -1544,15 +1707,16 @@ static const struct {
 };
 
 static void readPicoKeyboard(void) {
-	u8 down[32] = {0};
+	memset(picoDown, 0, sizeof(picoDown));
 	for (size_t n = 0; n < sizeof(picoKeyMap) / sizeof(picoKeyMap[0]); ++n) {
 		for (int k = 0; k < 2; ++k) {
 			if (picoKeyMap[n].keys[k] && inputState(0, RETRO_DEVICE_KEYBOARD, 0, picoKeyMap[n].keys[k])) {
-				down[picoKeyMap[n].code >> 3] |= (u8) (1u << (picoKeyMap[n].code & 7));
+				picoDown[picoKeyMap[n].code >> 3] |= (u8) (1u << (picoKeyMap[n].code & 7));
 			}
 		}
 	}
-	picoKeyboardKeys(down);
+	oskForEachDown(pressOsk);
+	picoKeyboardKeys(picoDown);
 }
 
 static void readKeyboard(void) {
@@ -1634,7 +1798,15 @@ static void readColecoKeypads(void) {
 	for (unsigned port = 0; port < 2; ++port) {
 		u16 down = 0;
 		for (size_t n = 0; n < sizeof(buttons) / sizeof(buttons[0]); ++n) {
-			down |= held(port, buttons[n].button) ? (u16) (1u << buttons[n].key) : 0;
+			// (pad 1's L3 opens the keyboard on the screen, where there is one: its 0 is on L2, but for a Super Action's purple)
+			unsigned button = buttons[n].button;
+			if (button == RETRO_DEVICE_ID_JOYPAD_L3 && port == 0 && oskHas()) {
+				if (colecoDevice[0] == COLECO_SUPER_ACTION) {
+					continue;
+				}
+				button = RETRO_DEVICE_ID_JOYPAD_L2;
+			}
+			down |= held(port, button) ? (u16) (1u << buttons[n].key) : 0;
 		}
 		int const x = inputState(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
 		int const y = inputState(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
@@ -1951,6 +2123,9 @@ static void giveDescriptors(bool always);
 static void readPads(void) {
 	inputPoll();
 	giveDescriptors(false);
+	if (oskHas()) {
+		oskUpdate(oskButtons(frontendInput, 0, frontendInput(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3) != 0));
+	}
 	for (int n = 0; n < 4; ++n) {
 		aimX[n] = aimY[n] = -1;
 	}
@@ -2005,16 +2180,19 @@ static void readPads(void) {
 	}
 	if (systemKind == SYSTEM_SC) {
 		readKeyboard();
+		oskForEachDown(pressOsk);
 	}
 	if (systemKind == SYSTEM_SG && sg.model == SG_OMV) {
 		readKeypad();
+		oskForEachDown(pressOsk);
 	}
 	if (systemKind == SYSTEM_SG && sg.model == SG_COLECO) {
 		readColecoKeypads();
-		readColecoSpinners();
 		if (adamOn) {
 			readAdamKeyboard();
 		}
+		oskForEachDown(pressOsk);
+		readColecoSpinners();
 	}
 	if (systemKind == SYSTEM_MS) {
 		bool pause = plugged[0] == MS_DEVICE_GAMEPAD || plugged[0] == MS_DEVICE_PADDLE || plugged[0] == MS_DEVICE_SPORTS_PAD
@@ -2230,7 +2408,13 @@ static void giveDescriptors(bool always) {
 	                                       : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgDescriptors : msDescriptors;
 	const char* ways[PLAYERS][4] = {{NULL}};  // up, down, left, right
 	unsigned n = 0;
+	if (oskHas()) {
+		given[n++] = (struct retro_input_descriptor) {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "On-Screen Keyboard"};
+	}
 	for (; d->description && n < MOST - 1 - 2 * PLAYERS; ++d) {
+		if (oskHas() && d->device == RETRO_DEVICE_JOYPAD && d->port == 0 && d->id == RETRO_DEVICE_ID_JOYPAD_L3) {
+			continue;
+		}
 		bool const stick = d->device == RETRO_DEVICE_ANALOG && d->index == RETRO_DEVICE_INDEX_ANALOG_LEFT;
 		if (stick && (players >> d->port & 1)) {
 			continue;
@@ -2239,6 +2423,9 @@ static void giveDescriptors(bool always) {
 			ways[d->port][d->id - RETRO_DEVICE_ID_JOYPAD_UP] = d->description;
 		}
 		given[n++] = *d;
+		if (oskHas() && systemKind == SYSTEM_SG && sg.model == SG_COLECO && d->device == RETRO_DEVICE_JOYPAD && d->port == 0 && d->id == RETRO_DEVICE_ID_JOYPAD_L2) {
+			given[n - 1].description = "Keypad 0, Purple (Super Action)";
+		}
 	}
 	for (unsigned port = 0; port < PLAYERS; ++port) {
 		for (unsigned axis = 0; axis < 2; ++axis) {  // (RETRO_DEVICE_ID_ANALOG_X, then Y)
@@ -2786,7 +2973,7 @@ void retro_set_input_poll(retro_input_poll_t cb) {
 }
 
 void retro_set_input_state(retro_input_state_t cb) {
-	inputState = cb;
+	frontendInput = cb;
 }
 
 void retro_init(void) {
@@ -3913,6 +4100,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 	applyCpuClock();
 	giveMemoryMaps();
 	loaded = true;
+	if (useOsk()) {
+		giveDescriptors(true);
+	}
 	applyHd();
 	return true;
 }
@@ -3994,6 +4184,7 @@ void retro_unload_game(void) {
 	game = NULL;
 	loaded = false;
 	systemKind = SYSTEM_NONE;
+	useOsk();
 }
 
 unsigned retro_get_region(void) {
@@ -4020,6 +4211,9 @@ static void runFrame(void) {
 		applyCpuClock();
 		if (loaded) {
 			plugDevices();
+			if (useOsk()) {
+				giveDescriptors(true);
+			}
 		}
 	}
 	readPads();
@@ -4092,6 +4286,9 @@ static void runFrame(void) {
 		filterPicture(&shown);
 	}
 	giveGeometry(shown.width, shown.height, ratio);
+	if (oskHas()) {
+		oskDraw((u16*) shown.pixels, shown.pitch / sizeof(u16), shown.width, shown.height);
+	}
 	videoRefresh(shown.pixels, shown.width, shown.height, shown.pitch);
 	lastShown = shown;
 	if (!soundDone) {
@@ -4118,7 +4315,8 @@ void retro_reset(void) {
 // Save states: the system's own, after a header giving its length, then what the sound mixing carries
 // from one frame to the next; padded to the size the frontend was told (a Master System or SG-1000
 // state can be a little longer for the rows of a picture drawn on since the frame began; a Mega Drive
-// state is the same length all game).
+// state is the same length all game). After the mixing comes the keyboard on the screen, for the machines that can
+// have one, whether or not its option is on; a state from before it leaves it closed.
 
 enum { STATE_SLACK = 32 * 1495 * 4, MIXER = sizeof(double) + STREAMS * 2 * sizeof(float) };
 
@@ -4147,19 +4345,27 @@ static size_t stateSize(void) {
 	return systemKind == SYSTEM_MS || systemKind == SYSTEM_GG ? msStateSize() : systemKind == SYSTEM_SG || systemKind == SYSTEM_SC ? sgStateSize() : mdStateSize();
 }
 
+static size_t oskSize(void) {
+	return megaDrive() && !mdPicoKeyboard ? 0 : OSK_STATE_SIZE;
+}
+
 size_t retro_serialize_size(void) {
-	return loaded ? stateSize() + 8 + MIXER + (megaDrive() ? 0 : STATE_SLACK) : 0;
+	return loaded ? stateSize() + 8 + MIXER + oskSize() + (megaDrive() ? 0 : STATE_SLACK) : 0;
 }
 
 bool retro_serialize(void* data, size_t size) {
 	size_t need = stateSize();
-	if (!loaded || need + 8 + MIXER > size) {
+	size_t const extra = MIXER + oskSize();
+	if (!loaded || need + 8 + extra > size) {
 		return false;
 	}
 	u8* at = data;
 	u64 length = need;
 	memcpy(at, &length, 8);
 	mixerSave(at + 8 + need);
+	if (oskSize()) {
+		oskSave(at + 8 + need + MIXER);
+	}
 	// (an ordinary save, as for rewind, needn't replay exactly: the compiled code kept, for speed)
 	int context = RETRO_SAVESTATE_CONTEXT_UNKNOWN;
 	mdSavesReplay = !environment(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &context) || context != RETRO_SAVESTATE_CONTEXT_NORMAL;
@@ -4170,7 +4376,7 @@ bool retro_serialize(void* data, size_t size) {
 	} else {
 		mdStateSave(at + 8);
 	}
-	memset(at + 8 + need + MIXER, 0, size - 8 - need - MIXER);
+	memset(at + 8 + need + extra, 0, size - 8 - need - extra);
 	return true;
 }
 
@@ -4185,6 +4391,7 @@ bool retro_unserialize(const void* data, size_t size) {
 	}
 	const u8* state = (const u8*) data + 8;
 	mixerLoad(state + length);
+	oskLoad(state + length + MIXER, size - 8 - (size_t) length - MIXER);
 	previousWidth = previousHeight = 0;  // no ghost of a frame from before
 	if (systemKind == SYSTEM_SG || systemKind == SYSTEM_SC) {
 		bool loadedState = sgStateLoad(state, (size_t) length);
