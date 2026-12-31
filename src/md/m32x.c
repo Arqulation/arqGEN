@@ -817,7 +817,7 @@ static inline i32 framebufferQueue(i32 t) {
 	return queueEmptyAt - 8 > t + 3 ? queueEmptyAt - 8 : t + 3;
 }
 
-static inline void wait(i32* dmaHax, i32 clocks) {
+static inline void busWait(i32* dmaHax, i32 clocks) {
 	if (dmaHax) {
 		*dmaHax += clocks;
 	} else {
@@ -847,7 +847,7 @@ static void pwmCatchUp(i32* dmaHax) {
 }
 
 static u16 readInternal(unsigned which, u32 address, i32* dmaHax) {
-	wait(dmaHax, address >= 0x4200 ? CLOCKS_PALETTE : address >= 0x4100 ? CLOCKS_VDP : CLOCKS_REGISTER);
+	busWait(dmaHax, address >= 0x4200 ? CLOCKS_PALETTE : address >= 0x4100 ? CLOCKS_VDP : CLOCKS_REGISTER);
 	if (address >= 0x4200) {
 		if (!m32x.vdp.framebufferAccess) {
 			return 0;
@@ -864,7 +864,7 @@ static u16 readInternal(unsigned which, u32 address, i32* dmaHax) {
 }
 
 static void writeInternal(unsigned which, unsigned upper, unsigned lower, u32 address, u16 data, i32* dmaHax) {
-	wait(dmaHax, address >= 0x4200 ? CLOCKS_PALETTE : address >= 0x4100 ? CLOCKS_VDP : CLOCKS_REGISTER);
+	busWait(dmaHax, address >= 0x4200 ? CLOCKS_PALETTE : address >= 0x4100 ? CLOCKS_VDP : CLOCKS_REGISTER);
 	if (address >= 0x4200) {
 		if (!m32x.vdp.framebufferAccess) {
 			return;
@@ -885,7 +885,7 @@ static void writeInternal(unsigned which, unsigned upper, unsigned lower, u32 ad
 void m32xBusCs0(unsigned which, u32 A, u32* DB, unsigned size, bool write, i32* dmaHax) {
 	const u32 address = A & 0x07fffffe;
 	if (address <= 0x3fff) {
-		wait(dmaHax, CLOCKS_BOOT);
+		busWait(dmaHax, CLOCKS_BOOT);
 		if (!write) {
 			*DB = (*DB & 0xffff0000) | boot[which][address >> 1];
 		}
@@ -910,14 +910,14 @@ static u16 busWord(u32 address, unsigned upper, unsigned lower, u16 data, bool w
 		if (m32x.dreq.vram) {
 			stall(dmaHax);
 		}
-		wait(dmaHax, CLOCKS_CARTRIDGE);
+		busWait(dmaHax, CLOCKS_CARTRIDGE);
 		return mdCartStandardRead(upper, lower, address & 0xffffff, 0);
 	}
 	if (!m32x.vdp.framebufferAccess || framebufferEngaged()) {
 		return 0;
 	}
 	if (!write) {
-		wait(dmaHax, CLOCKS_FRAMEBUFFER_READ);
+		busWait(dmaHax, CLOCKS_FRAMEBUFFER_READ);
 		return m32x.vdp.dram[m32x.vdp.bbram + (address >> 1 & 0xffff)];
 	}
 	address &= 0x0403ffff;
