@@ -9,4 +9,7 @@
 // the file in it (*archived). "" with no game loaded, and for a disc in an archive or an arcade board's set.
 const char* gameKind(bool* archived);
 
+// Whether it plays on the 32X, which a game called .md or .bin can do too.
+bool gameIs32x(void);
+
 #endif
