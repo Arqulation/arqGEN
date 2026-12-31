@@ -2811,6 +2811,12 @@ static u8* msBios(int region, size_t* size) {
 	return bios ? bios : systemFile("bios.sms", size);
 }
 
+// Whether a cartridge is one for the 32X: by its name, or by its header, as they're often called .md or .bin.
+// (On a Mega Drive alone it only says that it needs a 32X.)
+static bool is32x(void) {
+	return arqHasExtension(kindPath, "32x") || (gameSize >= 0x108 && !memcmp(game + 0x100, "SEGA 32X", 8));
+}
+
 static bool loadMd(void) {
 	int region = -1;
 	if (optionIs(environment, "arq_gen_region", "NTSC-U")) {
@@ -2899,7 +2905,7 @@ static bool loadMd(void) {
 		free(bios);
 		return ok;
 	}
-	if (arqHasExtension(kindPath, "32x")) {
+	if (is32x()) {
 		systemKind = SYSTEM_32X;
 		size_t vectorsSize = 0, masterSize = 0, slaveSize = 0;
 		u8* vectors = systemFile("32X_G_BIOS.BIN", &vectorsSize);
@@ -3826,6 +3832,10 @@ bool retro_load_game(const struct retro_game_info* info) {
 	loaded = true;
 	applyHd();
 	return true;
+}
+
+bool gameIs32x(void) {
+	return loaded && systemKind == SYSTEM_32X;
 }
 
 const char* gameKind(bool* archived) {

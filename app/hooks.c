@@ -83,6 +83,9 @@ static uint32_t cheevosConsole(const uint8_t* data, size_t size) {
 	bool archived;
 	const char* const dot = strrchr(gameKind(&archived), '.');
 	rc_hash_init_custom_filereader(archived ? &unpackedReader : NULL);
+	if (gameIs32x()) {
+		return RC_CONSOLE_SEGA_32X;  // (whatever it's called)
+	}
 	for (size_t i = 0; dot && i < sizeof(consoles) / sizeof(consoles[0]); ++i) {
 		if (!strcasecmp(dot + 1, consoles[i].extension)) {
 			return consoles[i].console;
