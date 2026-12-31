@@ -138,10 +138,8 @@ static void updatePitch(Y, C, O) {
 	updateEnvelope(op);
 }
 
-static void updateKeyState(Y, C, O) {
-	if (op->keyOn == op->keyLine) {
-		return;
-	}
+// (These parts, which few samples need, are kept out of the way of what each one does.)
+static __attribute__((noinline)) void updateKeyState(Y, C, O) {
 	op->keyOn = op->keyLine;
 	if (op->keyOn) {
 		op->phase.value = 0;
@@ -161,10 +159,7 @@ static void updateKeyState(Y, C, O) {
 	updateLevel(y, channel, op);
 }
 
-static void runEnvelope(Y, C, O) {
-	if (y->envelope.clock & ((1 << op->envelope.divider) - 1)) {
-		return;
-	}
+static __attribute__((noinline)) void runEnvelope(Y, C, O) {
 	if (op->envelope.state == Attack && op->envelope.value == 0) {
 		op->envelope.state = Decay;
 		updateEnvelope(op);
@@ -192,12 +187,7 @@ static void runEnvelope(Y, C, O) {
 	updateLevel(y, channel, op);
 }
 
-static void runPhase(Y, C, O) {
-	updateKeyState(y, channel, op);
-	op->phase.value = (op->phase.value + op->phase.delta) & 0xfffff;
-	if (!(op->ssg.enable && op->envelope.value >= 0x200)) {
-		return;
-	}
+static __attribute__((noinline)) void runSsg(Y, C, O) {
 	if (!op->ssg.hold && !op->ssg.alternate) {
 		op->phase.value = 0;
 	}
@@ -396,10 +386,12 @@ void ym2612WriteData(Y, u8 data) {
 	}
 }
 
+enum { SILENCE = 0x1a00 };  // the level from which on an operator gives 0, a floor of -78 dB
+
 static inline i32 wave(const struct Ym2612Operator* op, u32 modulation) {
 	i32 x = (i32) ((modulation >> 1) + (op->phase.value >> 10));
 	i32 y = sine[x & 0x3ff] + op->outputLevel;
-	return y < 0x1a00 ? pow2[y & 0x1ff] * 4 >> (y >> 9) : 0;  // a floor of -78 dB
+	return y < SILENCE ? pow2[y & 0x1ff] * 4 >> (y >> 9) : 0;
 }
 
 static inline i32 clampBits(i32 x, i32 limit) {
@@ -488,13 +480,22 @@ void ym2612Clock(Y, i16 out[2]) {
 			op[n].prior = op[n].output;
 		}
 		for (int n = 0; n < 4; ++n) {
-			runPhase(y, channel, &op[n]);
-			if (y->envelope.divider) {
-				continue;
+			if (__builtin_expect(op[n].keyOn != op[n].keyLine, 0)) {
+				updateKeyState(y, channel, &op[n]);
 			}
-			runEnvelope(y, channel, &op[n]);
+			op[n].phase.value = (op[n].phase.value + op[n].phase.delta) & 0xfffff;
+			if (__builtin_expect(op[n].ssg.enable && op[n].envelope.value >= 0x200, 0)) {
+				runSsg(y, channel, &op[n]);
+			}
+			if (!y->envelope.divider && !(y->envelope.clock & ((1 << op[n].envelope.divider) - 1))) {
+				runEnvelope(y, channel, &op[n]);
+			}
 		}
 
+		if (op[0].outputLevel >= SILENCE && op[1].outputLevel >= SILENCE && op[2].outputLevel >= SILENCE && op[3].outputLevel >= SILENCE) {
+			op[0].output = op[1].output = op[2].output = op[3].output = 0;  // whatever modulates them
+			goto voice;
+		}
 		i32 feedback = modMask & ((op[0].prior + op[0].priorBuffer) >> (9 - channel->feedback));
 		op[0].output = (i16) wave(&op[0], (u32) (feedback * (channel->feedback > 0)));
 
