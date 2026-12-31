@@ -91,6 +91,10 @@ target_link_libraries(cddclocktest arq_gen)
 option(ARQ_GEN_APP "Build arq_gen, the standalone SDL2 app" OFF)
 if(ARQ_GEN_APP)
 	arqulators_app(arq_gen-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${CMAKE_CURRENT_SOURCE_DIR}/src
+		SOURCES libretro/libretro.c app/hooks.c arqulators/app/hooks/cdreader.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${CMAKE_CURRENT_SOURCE_DIR}/src
 		LIBS arq_gen arqulators-libretro ZLIB::ZLIB m)
+	# A game's hash for its achievements, from every kind of file.
+	add_executable(dischashtest EXCLUDE_FROM_ALL tests/dischashtest.c libretro/libretro.c app/hooks.c arqulators/app/hooks/cdreader.c)
+	target_include_directories(dischashtest PRIVATE $<TARGET_PROPERTY:arq_gen-app,INCLUDE_DIRECTORIES>)
+	target_link_libraries(dischashtest arq_gen arqulators-libretro arqulators-rcheevos ZLIB::ZLIB m)
 endif()

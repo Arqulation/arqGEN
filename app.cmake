@@ -16,8 +16,8 @@ set(APP_MIME application/x-genesis-rom application/x-sms-rom application/x-gameg
 # The console's screen: the window is a multiple of it before a game says its own.
 set(APP_WINDOW 320 224)
 # The game list's files (archives too), and what's looked for inside an archive.
-set(APP_EXTENSIONS md gen bin smd 32x cue chd iso m3u sms gg sg sc sf7 omv col ddp dsk zip 7z)
-set(APP_ARCHIVED md gen bin smd 32x sms gg sg sc sf7 omv col ddp dsk cue iso)
+set(APP_EXTENSIONS md gen bin smd 32x cue chd ccd iso mds ecm m3u sms gg sg sc sf7 omv col ddp dsk zip 7z)
+set(APP_ARCHIVED md gen bin smd 32x sms gg sg sc sf7 omv col ddp dsk cue chd ccd iso mds ecm m3u)
 # The systems: each one's key (its folder setting is <key>_folder), name, and the folder names it's
 # found by in the Games folder (its key and these, any case): ROCKNIX's (genesis, megadrive, its
 # -japan and hack folders, segacd, megacd, sega32x, mastersystem, gamegear, sg-1000), ES-DE's (the jp

@@ -56,6 +56,7 @@ static char gamePath[4096];
 static char kindPath[4096];
 // A disc in a .zip or .7z, open while it plays
 static struct Archive* archive;
+static char archivePath[4096];  // the file it is
 
 static bool megaDrive(void) {
 	return systemKind == SYSTEM_MD || systemKind == SYSTEM_MCD || systemKind == SYSTEM_32X;
@@ -280,6 +281,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_gen_replay_switch", "Action Replay Switch", NULL,
 		"The Action Replay's switch: the codes entered in its menu are in the game while it is On.",
 		NULL, "media", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
+	{ "arq_gen_archives", "Archives", NULL,
+		"How a disc in a .zip or .7z is read. In Place reads it from the archive as it is (a .7z, or a CHD "
+		"inside, goes to RAM). RAM refuses a disc it has no room for; Compressed RAM needs about a quarter "
+		"less. Applies when a game next starts.",
+		NULL, "media", { { "In Place", NULL }, { "RAM", NULL }, { "RAM, compressed", "Compressed RAM" }, { "Storage", NULL }, { NULL, NULL } }, "In Place" },
 	{ "arq_gen_cd_bram", "Mega CD Backup RAM", NULL,
 		"The Mega CD's own save memory kept for each game, or one for each BIOS region shared by every "
 		"game (scd_U.brm, scd_E.brm or scd_J.brm in the save folder), as the console has it. Changing it "
@@ -2548,16 +2554,47 @@ static struct CompactDisc* discs[DISCS_MOST];  // those opened; the one in the d
 static unsigned discCount, discIndex, initialIndex;
 static bool discEjected;
 
+static bool isDisc(const char* path) {
+	static const char* const kinds[] = {"cue", "chd", "ccd", "iso", "mds", "ecm", "m3u"};
+	for (size_t n = 0; n < sizeof(kinds) / sizeof(kinds[0]); ++n) {
+		if (arqHasExtension(path, kinds[n])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// A list's text, with a zero after it: a file, or one in the archive that's open.
+static char* readList(const char* path) {
+	size_t size = 0;
+	FILE* f = archiveFopen(path);
+	if (!f) {
+		return (char*) arqReadFile(path, &size);
+	}
+	enum { MOST = 65536 };
+	char* text = malloc(MOST);
+	if (text) {
+		text[fread(text, 1, MOST - 1, f)] = 0;
+	}
+	fclose(f);
+	return text;
+}
+
 static void readPlaylist(void) {
-	discCount = 0;
+	discCount = discIndex = 0;
+	discEjected = false;
 	if (!arqHasExtension(gamePath, "m3u")) {
 		snprintf(discPaths[discCount++], sizeof(discPaths[0]), "%s", gamePath);
 		return;
 	}
-	size_t size = 0;
-	char* text = (char*) arqReadFile(gamePath, &size);
+	char* text = readList(gamePath);
 	const char* slash = strrchr(gamePath, '/');
 	int folder = slash ? (int) (slash - gamePath + 1) : 0;
+	// (in an archive at its top, "Game.zip#Game.m3u", the folder is the archive)
+	size_t const outer = strlen(archivePath);
+	if (archive && outer >= (size_t) folder && !strncmp(gamePath, archivePath, outer) && gamePath[outer] == '#') {
+		folder = (int) outer + 1;
+	}
 	for (char* line = text ? strtok(text, "\r\n") : NULL; line && discCount < DISCS_MOST; line = strtok(NULL, "\r\n")) {
 		while (*line == ' ' || *line == '\t') {
 			++line;
@@ -2576,7 +2613,6 @@ static void readPlaylist(void) {
 		snprintf(discPaths[discCount++], sizeof(discPaths[0]), "%s", gamePath);
 	}
 	discIndex = initialIndex < discCount ? initialIndex : 0;
-	discEjected = false;
 }
 
 // The frontend's disc menu: the tray opened, another disc chosen, and the tray closed.
@@ -2770,7 +2806,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqGEN";
 	info->library_version = "1.3";
-	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|iso|m3u|sms|gg|sg|sc|sf7|omv|col|ddp|dsk|zip|7z";
+	info->valid_extensions = "md|gen|bin|smd|32x|cue|chd|ccd|iso|mds|ecm|m3u|sms|gg|sg|sc|sf7|omv|col|ddp|dsk|zip|7z";
 	info->need_fullpath = true;
 	info->block_extract = true;
 }
@@ -2854,7 +2890,7 @@ static bool loadMd(void) {
 	md.megasdSample = mdplusStereo;
 	const char* name = strrchr(gamePath, '/') ? strrchr(gamePath, '/') + 1 : gamePath;
 
-	if (arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u")) {
+	if (isDisc(kindPath)) {
 		systemKind = SYSTEM_MCD;
 		readPlaylist();
 		disc = compactDiscOpen(discPaths[discIndex]);
@@ -3787,8 +3823,21 @@ bool retro_load_game(const struct retro_game_info* info) {
 		game = unpackFile(gamePath, cartridges, name, sizeof(name), &gameSize);
 		if (!game) {
 			char text[512];
-			archive = archiveOpen(gamePath, ARCHIVE_IN_PLACE, NULL, text, sizeof(text));
+			enum ArchiveMode const mode = optionIs(environment, "arq_gen_archives", "RAM") ? ARCHIVE_RAM
+			                              : optionIs(environment, "arq_gen_archives", "RAM, compressed") ? ARCHIVE_RAM_COMPRESSED
+			                              : optionIs(environment, "arq_gen_archives", "Storage") ? ARCHIVE_STORAGE : ARCHIVE_IN_PLACE;
+			const char* saves = NULL;
+			if (mode == ARCHIVE_STORAGE && !environment(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &saves)) {
+				saves = NULL;
+			}
+			archive = archiveOpen(gamePath, mode, saves, text, sizeof(text));
 			if (archive) {
+				if (archiveMode(archive) != ARCHIVE_IN_PLACE) {
+					archiveDescribe(archive, text, sizeof(text));
+					struct retro_message message = {text, 600};
+					environment(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+				}
+				snprintf(archivePath, sizeof(archivePath), "%s", gamePath);
 				snprintf(gamePath, sizeof(gamePath), "%s", archiveImage(archive));
 				snprintf(kindPath, sizeof(kindPath), "%s", gamePath);
 			} else if (!(game = unpackFile(gamePath, binary, name, sizeof(name), &gameSize))) {
@@ -3800,7 +3849,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 			snprintf(kindPath, sizeof(kindPath), "%s", name);
 		}
 	}
-	bool cd = arqHasExtension(kindPath, "cue") || arqHasExtension(kindPath, "chd") || arqHasExtension(kindPath, "iso") || arqHasExtension(kindPath, "m3u");
+	bool cd = isDisc(kindPath);
 	if (!cd && !game && !arcade && !board) {
 		game = arqReadFile(gamePath, &gameSize);
 	}
@@ -3874,11 +3923,15 @@ bool gameIs32x(void) {
 
 const char* gameKind(bool* archived) {
 	*archived = false;
-	if (!loaded || archive || archiveIs(kindPath)) {
+	if (!loaded || archiveIs(kindPath)) {
 		return "";
 	}
-	*archived = archiveIs(gamePath);
+	*archived = !archive && archiveIs(gamePath);
 	return kindPath;
+}
+
+const char* gameDisc(void) {
+	return loaded && archive && discCount ? discPaths[0] : NULL;
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t count) {
