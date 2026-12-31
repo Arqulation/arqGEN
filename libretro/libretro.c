@@ -3722,6 +3722,33 @@ static void giveMemoryMaps(void) {
 	}
 }
 
+// A cartridge copied with a Super Magic Drive (.smd, or called .bin as well): 512 bytes of the copier's, then the
+// game in blocks of 16 KiB, each with its odd bytes first and then its even ones. Put right here. One in several
+// files, or cut off, is left as it is. (Bytes 8 and 9 are the copier's mark, and bit 6 of byte 2 says there's more.)
+static void smdDecode(u8* rom, size_t* size) {
+	enum { HEAD = 512, BLOCK = 16384, HALF = BLOCK / 2 };
+	if (*size < HEAD + BLOCK || *size % BLOCK != HEAD || rom[8] != 0xaa || rom[9] != 0xbb || rom[2] & 0x40) {
+		return;
+	}
+	// Only if a game's header comes out: "SEGA" at $100, or at $101 as a few have it
+	char name[6];
+	for (int n = 0; n < 6; ++n) {
+		name[n] = (char) rom[HEAD + (n & 1 ? 0 : HALF) + 0x80 + n / 2];
+	}
+	if (memcmp(name, "SEGA", 4) && memcmp(name + 1, "SEGA", 4)) {
+		return;
+	}
+	*size -= HEAD;
+	static u8 block[BLOCK];
+	for (size_t at = 0; at < *size; at += BLOCK) {
+		memcpy(block, rom + HEAD + at, BLOCK);
+		for (int n = 0; n < HALF; ++n) {
+			rom[at + n * 2] = block[HALF + n];
+			rom[at + n * 2 + 1] = block[n];
+		}
+	}
+}
+
 bool retro_load_game(const struct retro_game_info* info) {
 	if (!info || !info->path) {
 		return false;
@@ -3776,6 +3803,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 			loadError("Can't read the game.");
 			return false;
 		}
+		smdDecode(game, &gameSize);  // (before its patch, which is made for the game as it is on the cartridge)
 		char patchName[256];
 		void* data = game;
 		if (patchGame(gamePath, &data, &gameSize, patchName, sizeof(patchName)) < 0) {
