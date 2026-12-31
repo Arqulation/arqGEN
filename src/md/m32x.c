@@ -27,7 +27,7 @@ u16 m32xSdram[0x20000];
 u32 m32xRomPlain;
 uintptr_t m32xBootMap[2];
 int m32xSh2Mode = SH2_MODE_EXACT;
-bool m32xJitOn = true;
+u8 m32xCpu = M32X_RECOMPILER;
 
 static u16 boot[2][0x8000];  // each CPU's boot ROM, mirrored over 0x0000-0x3fff, and the registers' zeros
 static u16 nothing[0x8000];  // the fast map's page where there's no plain memory
@@ -35,6 +35,7 @@ static i32 shNext;           // the SH-2s' next event: the piece's end, or a DMA
 static i32 shEnd;            // the piece's end
 static bool shRunning;
 static int setUp = -2;       // the mode the recompiler was set up for
+static u8 setUpCpu;          // and what runs the SH-2s in it
 
 // The SH-2s' time: on their bus while they run, else where they stopped.
 static inline i32 shNow(void) {
@@ -1070,8 +1071,14 @@ static void run(u64 until) {
 static void modeSet(void) {
 	m32xSh2Mode = arq_genMode == MODE_EXACT ? SH2_MODE_EXACT : arq_genMode == MODE_FAST ? SH2_MODE_TURBO : SH2_MODE_FAST;
 	sh2JitInit(&shNext);
-	sh2JitEnable(m32xJitOn);
+	sh2JitEnable(m32xCpu == M32X_RECOMPILER);
+	sh2QuickOn = m32xCpu != M32X_STEPS;
 	setUp = arq_genMode;
+	setUpCpu = m32xCpu;
+}
+
+static bool modeChanged(void) {
+	return setUp != arq_genMode || (setUpCpu != m32xCpu && arq_genMode != MODE_EXACT);
 }
 
 // The SH-2s' timestamps from 0 again, where they are (m32x.thread's clock was put back with the rest).
@@ -1115,7 +1122,7 @@ void m32xSyncTo(u64 upTo) {
 	if (shRunning) {
 		return;
 	}
-	if (setUp != arq_genMode) {
+	if (modeChanged()) {
 		sh2SlaveSettle();
 		sh2CachePurge(&CPU[0]);
 		sh2CachePurge(&CPU[1]);
@@ -1379,7 +1386,7 @@ void m32xStateLoad(const u8* at) {
 	static u16 before[0x20000];
 	void (*pwmSample)(double, double) = m32x.pwmSample;
 	struct M32xState sm = {(u8*) at};
-	if (setUp != arq_genMode) {
+	if (modeChanged()) {
 		sh2SlaveSettle();
 		modeSet();  // (now, so that a state of the same mode goes on with its caches)
 	}

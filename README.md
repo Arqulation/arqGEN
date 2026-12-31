@@ -28,7 +28,8 @@ clock; **Balanced** runs the Mega Drive a line at a time with recompilers for th
 SH-2s, its picture and sound made on threads of their own;
 **Fast** is Balanced with the Mega CD's VDP left behind the 68000 while nothing could see it, and
 the 32X's SH-2s run in longer turns on their recompiler's leanest path. The Master System, Game Gear
-and SG-1000 run as Exact in every mode.
+and SG-1000 run as Exact in every mode. The 32X CPU option swaps the SH-2s' recompiler in Balanced and
+Fast for the block interpreter or the plain one, to find out why a game goes wrong.
 Frameskip (off, automatic from the frontend's sound buffer, or a fixed count) skips drawing only, so the game
 runs the same. The FM option picks the chip: the first consoles' YM2612 with its ladder buzz, the later YM3438, or
 the YM3438 with every bit its operators make. Options beyond the console (Balanced and Fast) lift the

@@ -146,6 +146,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"It needs the 32X's boot ROMs in the system folder (32X_G_BIOS.BIN, 32X_M_BIOS.BIN and "
 		"32X_S_BIOS.BIN). Changing it restarts the game.",
 		NULL, "system", { { "Auto", NULL }, { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_gen_32x_cpu", "32X CPU", NULL,
+		"What runs the 32X's two processors in Balanced and Fast. The recompiler is the fastest. The block "
+		"interpreter is what runs where a system allows no recompiler. The pure interpreter goes an instruction "
+		"at a time and is the slowest, as Exact always does. The two are for finding out why a game goes wrong.",
+		NULL, "system", { { "Recompiler", NULL }, { "Block Interpreter", NULL }, { "Pure Interpreter", NULL }, { NULL, NULL } }, "Recompiler" },
 	{ "arq_gen_threads", "Threads", NULL,
 		"Balanced and Fast make the picture and the sound on threads of their own, as the device's cores "
 		"allow. Off keeps them on the main thread, for devices whose cores are busy.",
@@ -344,6 +349,7 @@ static int percent(const char* key) {
 static void readOptions(void) {
 	optionsRefresh(environment);
 	arq_genMode = optionIs(environment, "arq_gen_mode", "Exact") ? MODE_EXACT : optionIs(environment, "arq_gen_mode", "Balanced") ? MODE_BALANCED : MODE_FAST;
+	m32xCpu = optionIs(environment, "arq_gen_32x_cpu", "Pure Interpreter") ? M32X_STEPS : optionIs(environment, "arq_gen_32x_cpu", "Block Interpreter") ? M32X_BLOCKS : M32X_RECOMPILER;
 	mdPagesLost();
 	mdRenderThreads(!optionIs(environment, "arq_gen_threads", "Off"));
 	psgVolume = percent("arq_gen_psg_volume") / 100.0;

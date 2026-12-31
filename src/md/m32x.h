@@ -93,7 +93,10 @@ extern u16 m32xSdram[0x20000];
 void m32xLoad(const u8* vectors, const u8* master, const u8* slave);
 void m32xPower(bool reset);
 void m32xClocksReduced(u64 reduce);
-extern bool m32xJitOn;
+// What runs the SH-2s in Balanced and Fast (Exact always goes a step at a time). Where the recompiler can't
+// run, M32X_RECOMPILER is M32X_BLOCKS.
+enum { M32X_RECOMPILER, M32X_BLOCKS, M32X_STEPS };
+extern u8 m32xCpu;
 void m32xRomChanged(void);  // by a cheat
 void m32xSync(void);  // the 68000 lets the 32X catch up
 void m32xSyncTo(u64 until);  // up to a clock it has already passed

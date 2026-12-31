@@ -854,7 +854,7 @@ int main(int argc, char** argv) {
 	}
 	lockLog = getenv("LOCKLOG") ? fopen(getenv("LOCKLOG"), "w") : NULL;
 	mdRenderThreads(!getenv("THREADS") || strcmp(getenv("THREADS"), "0"));
-	m32xJitOn = !getenv("JIT") || strcmp(getenv("JIT"), "0");
+	m32xCpu = !getenv("JIT") ? M32X_RECOMPILER : !strcmp(getenv("JIT"), "0") ? M32X_BLOCKS : !strcmp(getenv("JIT"), "steps") ? M32X_STEPS : M32X_RECOMPILER;
 	if (!strcmp(argv[1], "sg") || !strcmp(argv[1], "sc") || !strcmp(argv[1], "col")) {
 		if (argv[1][1] == 'o') {
 			static uint8_t bios[8192];
