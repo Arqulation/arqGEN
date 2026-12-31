@@ -1388,9 +1388,10 @@ u16 mdBusRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	return mdBusAccessRead(upper, lower, address, data);
 }
 
-// Whether a write to the cartridge can move what the 68000 reads its code from only by a ROM bank.
+// Whether a write to the cartridge can move what the 68000 reads its code from only by a ROM bank. (An SVP's
+// never does: it has no banks, and none of it is in the table. Its one game writes to it over 2,000 times a frame.)
 static inline bool cartKeepsPages(void) {
-	return md.cart.board == MD_BOARD_STANDARD && !md.megaCD && !md.cart.replayRom && !md.cart.upmem && !md.megasd.open && !md.megasd.disc;
+	return (md.cart.board == MD_BOARD_STANDARD || md.cart.board == MD_BOARD_SVP) && !md.megaCD && !md.cart.replayRom && !md.cart.upmem && !md.megasd.open && !md.megasd.disc;
 }
 
 void mdBusWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
