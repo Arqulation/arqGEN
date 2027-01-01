@@ -762,12 +762,20 @@ void mdSvpSync(void) {
 
 // The 68000's side.
 
+// (Balanced and Fast: it runs on alone to the VDP's next event, and is ahead of when the rest last caught up.)
+static void reached(void) {
+	if (arq_genMode != MODE_EXACT && md.active == MD_ACTIVE_CPU && md.cpuThread.clock > mdSvpUntil) {
+		mdSvpUntil = md.cpuThread.clock;
+	}
+	mdSvpSync();
+}
+
 u16 mdSvpRead(u32 address, u16 data) {
 	if (address <= 0x1fffff) {
 		data = romWord(address >> 1);
 	}
 	if (address >= 0x300000 && address <= 0x3affff) {
-		mdSvpSync();
+		reached();
 	}
 	if (address >= 0x300000 && address <= 0x37ffff) {
 		data = s.dram[address >> 1 & 0xffff];
@@ -794,7 +802,7 @@ u16 mdSvpRead(u32 address, u16 data) {
 
 void mdSvpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (address >= 0x300000 && address <= 0x37ffff) {
-		mdSvpSync();
+		reached();
 		u16* word = &s.dram[address >> 1 & 0xffff];
 		if (upper) {
 			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
@@ -806,7 +814,7 @@ void mdSvpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 u16 mdSvpReadIO(u32 address, u16 data) {
-	mdSvpSync();
+	reached();
 	if (address == 0xa15000 || address == 0xa15002) {
 		data = s.XST;
 	}
@@ -818,7 +826,7 @@ u16 mdSvpReadIO(u32 address, u16 data) {
 }
 
 void mdSvpWriteIO(u32 address, u16 data) {
-	mdSvpSync();
+	reached();
 	if (address == 0xa15000 || address == 0xa15002) {
 		s.XST = data;
 		s.PM0 |= 2;

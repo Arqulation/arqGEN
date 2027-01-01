@@ -263,7 +263,7 @@ static void catchUp(void) {
 	}
 	// Balanced: nothing else is seen by the 68000 before the VDP's next line event but through the bus, and
 // the Z80 (cpuWait).
-	catchAt = arq_genMode != MODE_EXACT && md.cart.board != MD_BOARD_SVP ? md.vdpHorizon : 0;
+	catchAt = arq_genMode != MODE_EXACT ? md.vdpHorizon : 0;
 	if (mdC2 && catchAt) {
 		u64 const timer = c2TimerClock();  // (an interrupt there)
 		catchAt = timer < catchAt ? timer : catchAt;
@@ -1475,6 +1475,9 @@ static inline void ramRefresh(void) {
 
 static inline const u16* plainRom(u32 address) {
 	const struct MdCart* c = &md.cart;
+	if (c->board == MD_BOARD_SVP && md.cpu.io.romEnable && address <= 0x1fffff && address < c->romSize * 2 && !md.megaCD && !md.megasd.open) {
+		return &c->rom[address >> 1 & c->romMask];
+	}
 	if (!plainCart || address > 0x3fffff || !md.cpu.io.romEnable || md.megasd.open || (address >= c->sramAddr && address < c->sramAddr + c->sramSize)) {
 		return NULL;
 	}
