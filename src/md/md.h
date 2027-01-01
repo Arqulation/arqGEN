@@ -570,7 +570,8 @@ void mdMegasdSample(void);
 void mdMegasdPower(void);
 
 // svp.c
-void mdSvpRun(void);
+extern u64 mdSvpUntil;  // the 68000's clock when the rest last caught up with it: how far the chip is to be run
+void mdSvpSync(void);
 void mdSvpPower(void);
 u32 mdSvpBootClocks(void);
 u16 mdSvpRead(u32 address, u16 data);

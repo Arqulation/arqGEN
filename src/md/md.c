@@ -208,8 +208,8 @@ static void catchUp(void) {
 			mdApuRun();
 		}
 	}
-	if (md.cart.board == MD_BOARD_SVP && md.cartThread.clock < md.cpuThread.clock) {
-		mdSvpRun();
+	if (md.cart.board == MD_BOARD_SVP) {
+		mdSvpUntil = md.cpuThread.clock;  // (run when something would see it: mdSvpSync)
 	}
 	if (md.opn2Thread.clock < md.cpuThread.clock) {
 		mdOpn2RunTo(md.cpuThread.clock);
@@ -2795,6 +2795,9 @@ bool mdSavesReplay = true;
 
 void mdStateSave(u8* state) {
 	mdRenderFence();  // the canvas drawn
+	if (md.cart.board == MD_BOARD_SVP) {
+		mdSvpSync();
+	}
 	if (mdSavesReplay) {
 		replayPoint(false);  // (what a load puts afresh, put so here too: see md.h)
 		replayFrames = 60;
@@ -3040,6 +3043,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 	threadFrequency(&md.opn2Thread, md.frequency / 7.0);
 	if (md.cart.board == MD_BOARD_SVP) {
 		threadFrequency(&md.cartThread, 23000000);
+		mdSvpUntil = 0;
 	}
 	if (md.megaCD) {
 		threadFrequency(&mcd.thread, 12500000);

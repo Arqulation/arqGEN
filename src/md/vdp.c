@@ -1506,6 +1506,10 @@ static void frame(void) {
 	if (arq_genMode == MODE_EXACT) {
 		memset(md.canvas, 0, sizeof(u32) * MD_SCREEN_WIDTH * md.rows);
 	}
+	if (md.cart.board == MD_BOARD_SVP) {
+		mdSvpSync();
+		mdSvpUntil = 0;
+	}
 	// As ares's scheduler does when it leaves for a frame: every clock back by the one furthest behind.
 	u64 reduce = md.cpuThread.clock;
 	for (u32 n = 0; n < md.threadCount; ++n) {

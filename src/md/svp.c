@@ -11,11 +11,17 @@
 // of RAM it shares with the 68000, and a small ROM and RAM of its own. ares's
 // (ares/md/cartridge/board/svp.cpp and component/processor/ssp1601).
 //
-// It keeps a clock like the other parts and is run when the 68000's passes it. In ares it can hand
-// back to the 68000 at each word it reads of its program, part way through an instruction; here an
-// instruction is done in stages, so it stops at the same places (svpRun).
+// It keeps a clock like the other parts. In ares it runs when the 68000's passes it and can hand back at
+// each word it reads of its program, part way through an instruction. Here it is left behind until
+// something could tell: the 68000 (or a DMA) at its RAM or ports, its interrupt line changing, a state
+// saved (mdSvpSync). Nothing it does reaches the rest by itself, so that changes nothing. It stops where
+// ares's does: the last instructions of a run are done in stages (svpRun), the ones before whole (svpFast).
 
 #define s md.svp
+
+u64 mdSvpUntil;
+// Whether any of its memories were written since svpFast last looked.
+static bool wrote;
 
 enum { SSP_PMC_HAVE_ADDRESS = 1, SSP_PMC_SET = 2 };
 
@@ -63,7 +69,7 @@ static bool programRead(u16 address) {
 		clocks = 4;
 	}
 	md.cartThread.clock += md.cartThread.scalar * clocks;
-	return md.cpuThread.clock < md.cartThread.clock;
+	return mdSvpUntil < md.cartThread.clock;
 }
 
 // The external registers: the programmable memory ports.
@@ -140,6 +146,7 @@ static u32 writePM(unsigned reg, u16 d) {
 	if (reg == 4 || (s.ST & 0x60)) {
 		u16 address = (u16) s.PMAC[1][reg];
 		u16 mode = (u16) (s.PMAC[1][reg] >> 16);
+		wrote = true;
 		if ((mode & 0x43ff) == 0x0018) {
 			i32 increment = getIncrement(mode);
 			if (mode & 0x0400) {
@@ -252,7 +259,7 @@ static inline u32 updateP(void) {
 	return s.P = (u32) ((i32) (i16) s.X * (i32) (i16) s.Y) << !MACS;
 }
 
-static u16 readGR(unsigned r) {
+static inline u16 readGR(unsigned r) {
 	switch (r) {
 	case 0:
 		return 0xffff;
@@ -281,7 +288,7 @@ static u16 readGR(unsigned r) {
 	}
 }
 
-static void writeGR(unsigned r, u16 v) {
+static inline void writeGR(unsigned r, u16 v) {
 	switch (r) {
 	case 0:
 	case 7:
@@ -303,6 +310,7 @@ static void writeGR(unsigned r, u16 v) {
 			s.STACK = 0;
 		}
 		s.FRAME[s.STACK++] = v;
+		wrote = true;
 		return;
 	case 6:
 		s.PC = v;
@@ -317,7 +325,7 @@ static void writeGR(unsigned r, u16 v) {
 	}
 }
 
-static u16 readPR1(unsigned r, unsigned bank, unsigned mode) {
+static inline u16 readPR1(unsigned r, unsigned bank, unsigned mode) {
 	r &= 3, bank &= 1, mode &= 3;
 	u16* p = &s.RAM[bank << 8];
 	u8* i = &s.R[bank << 2];
@@ -353,10 +361,11 @@ static inline u16 readPR1op(u16 op) {
 	return readPR1(op, op >> 8, op >> 2);
 }
 
-static void writePR1(u16 op, u16 v) {
+static inline void writePR1(u16 op, u16 v) {
 	unsigned r = op & 3, bank = op >> 8 & 1, mode = op >> 2 & 3;
 	u16* p = &s.RAM[bank << 8];
 	u8* i = &s.R[bank << 2];
+	wrote = true;
 	if (r == 3) {
 		p[mode] = v;
 	} else if (mode == 0) {
@@ -368,7 +377,7 @@ static void writePR1(u16 op, u16 v) {
 	}
 }
 
-static bool test(u16 op) {
+static inline bool test(u16 op) {
 	bool want = BIT(op, 8);
 	switch (op >> 4 & 7) {
 	case 0:
@@ -391,16 +400,18 @@ static bool test(u16 op) {
 }
 
 static inline void flagsZN(void) {
-	flag(13, s.A == 0);
-	flag(15, s.A >> 31);
+	s.ST = (u16) ((s.ST & 0x5fff) | (u32) (s.A == 0) << 13 | s.A >> 31 << 15);
+}
+
+static inline void flagsCV(u32 carry, u32 overflow) {
+	s.ST = (u16) ((s.ST & 0xafff) | carry >> 31 << 12 | overflow >> 31 << 14);
 }
 
 static void add(u32 source) {
 	u32 result = s.A + source;
 	u32 carries = s.A ^ source ^ result;
 	u32 overflow = (s.A ^ result) & (source ^ result);
-	flag(12, (carries ^ overflow) >> 31);
-	flag(14, overflow >> 31);
+	flagsCV(carries ^ overflow, overflow);
 	s.A = (!OP || !FV) ? result : 0x7fffffff;
 	flagsZN();
 }
@@ -409,8 +420,7 @@ static void sub(u32 source) {
 	u32 result = s.A - source;
 	u32 carries = s.A ^ source ^ result;
 	u32 overflow = (s.A ^ result) & (source ^ s.A);
-	flag(12, (carries ^ overflow) >> 31);
-	flag(14, overflow >> 31);
+	flagsCV(carries ^ overflow, overflow);
 	s.A = (!OP || !FV) ? result : 0x80000000;
 	flagsZN();
 }
@@ -419,13 +429,12 @@ static void cmp(u32 source) {
 	u32 result = s.A - source;
 	u32 carries = s.A ^ source ^ result;
 	u32 overflow = (s.A ^ result) & (source ^ s.A);
-	flag(12, (carries ^ overflow) >> 31);
-	flag(14, overflow >> 31);
+	flagsCV(carries ^ overflow, overflow);
 	flag(13, result == 0);
 	flag(15, result >> 31);
 }
 
-static void alu(unsigned kind, u32 v) {
+static inline void alu(unsigned kind, u32 v) {
 	switch (kind) {
 	case 1:
 		sub(v);
@@ -453,7 +462,7 @@ static void alu(unsigned kind, u32 v) {
 
 // Whether the instruction reads a second word of the program, and from where. What comes before that
 // read in ares is done here (the pointer it goes through moves on).
-static bool second(u16 op, u16* address) {
+static inline bool second(u16 op, u16* address) {
 	switch (op >> 9) {
 	case 0x04: case 0x06: case 0x24: case 0x26:                // ldi d,imm; ldi (ri),imm; call; bra
 	case 0x14: case 0x34: case 0x44: case 0x54: case 0x64: case 0x74:  // alu a,imm
@@ -468,10 +477,12 @@ static bool second(u16 op, u16* address) {
 		u16* p = &s.RAM[bank << 8];
 		u8* i = &s.R[bank << 2];
 		if (r == 3) {
+			wrote = true;
 			*address = p[mode]++;
 			return true;
 		}
 		if (mode == 0) {
+			wrote = true;
 			*address = p[i[r]]++;
 			return true;
 		}
@@ -483,7 +494,7 @@ static bool second(u16 op, u16* address) {
 }
 
 // The instruction, its second word (if it has one) in "word".
-static void execute(u16 op, u16 word) {
+static inline __attribute__((always_inline)) void execute(u16 op, u16 word) {
 	unsigned code = op >> 9;
 	switch (code) {
 	case 0x00: {  // ld d,s
@@ -517,6 +528,7 @@ static void execute(u16 op, u16 word) {
 		break;
 	case 0x07:  // ld addr,a
 		s.RAM[op & 0x1ff] = (u16) AH;
+		wrote = true;
 		break;
 	case 0x09:  // ld d,ri
 		writeGR(op >> 4 & 15, s.R[(op & 3) | (op >> 6 & 4)]);
@@ -535,6 +547,7 @@ static void execute(u16 op, u16 word) {
 			s.STACK = 0;
 		}
 		s.FRAME[s.STACK++] = s.PC;
+		wrote = true;
 		s.PC = word;
 		break;
 	case 0x26:  // bra cond,addr
@@ -610,13 +623,93 @@ static void execute(u16 op, u16 word) {
 	updateP();
 }
 
-// Until it is ahead of the 68000. Stages: 0 an interrupt?, 1 its vector read, 2 the instruction's
+// A word of its program for svpFast, and its clocks.
+static inline u16 programWord(u16 address, u32* clocks) {
+	if (address <= 0x03ff) {
+		*clocks += 1;
+		return s.iram[address];
+	}
+	if (address >= 0xfc00) {
+		*clocks += 1;
+		return s.srom[address & 0x3ff];
+	}
+	*clocks += 4;
+	return romWord(address);
+}
+
+// What an instruction can change besides its memories, to tell a loop that only waits.
+struct Seen {
+	u16 X, Y, ST, STACK, PM0, PM1, PM2, XST, PM4;
+	u32 A, PMC, STATUS;
+	u8 R[8];
+	u32 PMAC[2][6];
+};
+
+static void see(struct Seen* seen) {
+	memset(seen, 0, sizeof(*seen));
+	seen->X = s.X, seen->Y = s.Y, seen->ST = s.ST, seen->STACK = s.STACK;
+	seen->PM0 = s.PM0, seen->PM1 = s.PM1, seen->PM2 = s.PM2, seen->XST = s.XST, seen->PM4 = s.PM4;
+	seen->A = s.A, seen->PMC = s.PMC, seen->STATUS = s.STATUS;
+	memcpy(seen->R, s.R, sizeof(seen->R));
+	memcpy(seen->PMAC, s.PMAC, sizeof(seen->PMAC));
+}
+
+// Whole instructions, while each is sure to end before the clock it is to stop at. Nothing from outside
+// reaches it in that time: a loop that comes back to a jump with everything as it was does so until the
+// end, and its rounds are only counted.
+enum { SVP_LONGEST = 8 };  // clocks: two words of the game's ROM
+static u32 waitsAt = ~0u;  // where the last such loop jumped to: looked at from its first round on
+static void svpFast(void) {
+	u64 const left = (mdSvpUntil - md.cartThread.clock) / md.cartThread.scalar;
+	u32 const end = (u32) (left < 1u << 30 ? left : 1u << 30) - SVP_LONGEST;
+	u32 clocks = 0, lastClocks = 0, lastA = 0;
+	u32 target = ~0u;  // of the last jump back; no memory written since
+	bool have = false;
+	struct Seen seen;
+	while (clocks < end && !(IE && s.IRQ)) {
+		u16 const at = s.PC++;
+		u16 const op = programWord(at, &clocks);
+		u16 address;
+		s.value = op;
+		s.op = op;
+		if (second(op, &address)) {
+			s.value = programWord(address, &clocks);
+		}
+		execute(op, s.value);
+		if (s.PC <= at) {
+			bool const same = s.PC == target && !wrote && s.A == lastA;
+			if (same || s.PC == waitsAt) {
+				struct Seen now;
+				see(&now);
+				if (same && have && clocks < end && !memcmp(&now, &seen, sizeof(now))) {
+					u32 const round = clocks - lastClocks;
+					clocks += (end - clocks) / round * round;
+					waitsAt = s.PC;
+				}
+				seen = now;
+				have = true;
+			} else {
+				have = false;
+			}
+			target = s.PC;
+			wrote = false;
+			lastA = s.A;
+			lastClocks = clocks;
+		}
+	}
+	md.cartThread.clock += md.cartThread.scalar * clocks;
+}
+
+// Until it is ahead of where the 68000 was. Stages: 0 an interrupt?, 1 its vector read, 2 the instruction's
 // first word to read, 3 that word read, 4 its second word (if any) read.
-void mdSvpRun(void) {
+static void svpRun(void) {
 	u16 address;
 	while (true) {
 		switch (s.stage) {
 		case 0:
+			if (mdSvpUntil - md.cartThread.clock > (SVP_LONGEST + 1) * md.cartThread.scalar) {
+				svpFast();
+			}
 			s.stage = 2;
 			if (IE && s.IRQ) {
 				flag(7, 0);
@@ -661,11 +754,20 @@ void mdSvpRun(void) {
 	}
 }
 
+void mdSvpSync(void) {
+	if (md.cartThread.clock < mdSvpUntil) {
+		svpRun();
+	}
+}
+
 // The 68000's side.
 
 u16 mdSvpRead(u32 address, u16 data) {
 	if (address <= 0x1fffff) {
 		data = romWord(address >> 1);
+	}
+	if (address >= 0x300000 && address <= 0x3affff) {
+		mdSvpSync();
 	}
 	if (address >= 0x300000 && address <= 0x37ffff) {
 		data = s.dram[address >> 1 & 0xffff];
@@ -692,6 +794,7 @@ u16 mdSvpRead(u32 address, u16 data) {
 
 void mdSvpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (address >= 0x300000 && address <= 0x37ffff) {
+		mdSvpSync();
 		u16* word = &s.dram[address >> 1 & 0xffff];
 		if (upper) {
 			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
@@ -703,6 +806,7 @@ void mdSvpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 u16 mdSvpReadIO(u32 address, u16 data) {
+	mdSvpSync();
 	if (address == 0xa15000 || address == 0xa15002) {
 		data = s.XST;
 	}
@@ -714,6 +818,7 @@ u16 mdSvpReadIO(u32 address, u16 data) {
 }
 
 void mdSvpWriteIO(u32 address, u16 data) {
+	mdSvpSync();
 	if (address == 0xa15000 || address == 0xa15002) {
 		s.XST = data;
 		s.PM0 |= 2;
@@ -721,6 +826,7 @@ void mdSvpWriteIO(u32 address, u16 data) {
 }
 
 void mdSvpHblank(bool line) {
+	mdSvpSync();
 	s.IRQ = (u8) ((s.IRQ & ~4) | line << 2);  // INT1
 }
 
@@ -730,6 +836,7 @@ u32 mdSvpBootClocks(void) {
 }
 
 void mdSvpPower(void) {
+	mdSvpUntil = 0;
 	threadFrequency(&md.cartThread, 23000000);
 	memset(s.RAM, 0, sizeof(s.RAM));
 	memset(s.FRAME, 0, sizeof(s.FRAME));
