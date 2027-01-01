@@ -92,8 +92,10 @@ static void jit68UnlinkSite(a64ins* site) {
 	static const u8 nop5[5] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
 	memcpy(site, nop5, sizeof(nop5));
 #else
+	codeMemWrite();
 	*site = 0xD503201F;
-	__builtin___clear_cache((char*) site, (char*) (site + 1));
+	codeMemRun();
+	codeMemFlush((char*) site, (char*) (site + 1));
 #endif
 }
 
@@ -1370,6 +1372,7 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 	}
 	x.pc = start;
 	x.ram = false;
+	codeMemWrite();
 	a64ins* entry = x.e.p;
 	a64_stp_x_pre(&x.e, 29, 30, SP, -64);
 	a64_stp_x(&x.e, 19, 22, SP, 16);
@@ -1391,6 +1394,7 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 		x.accessed = false;
 		left = jit68Instruction(&x, address, opcode);
 		if (x.fail) {
+			codeMemRun();
 			return;  // (an extension word it couldn't read: nothing kept)
 		}
 		if (left) {
@@ -1403,11 +1407,12 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 	if (!left) {
 		jit68LeaveLinked(&x, x.pc);  // (on in the interpreter, or the next block)
 	}
+	codeMemRun();
 	if (x.e.full) {
 		jit68Flush();
 		return;
 	}
-	__builtin___clear_cache((char*) entry, (char*) x.e.p);
+	codeMemFlush((char*) entry, (char*) x.e.p);
 	jit68Next = x.e.p;
 	b->code = entry;
 	b->body = body;
