@@ -1800,6 +1800,11 @@ static void cpuMain(void) {
 			m68kInterrupt(Vector_Level2, 2);  // (it stays until the game clears the timer: c2Irq)
 			return;
 		}
+	} else if (m68k.r.stop && arq_genMode != MODE_EXACT && md.cpuThread.clock < catchAt && md.cpu.state.stolenMcycles < 7) {
+		// Stopped until an interrupt, which only an event brings: the clocks to the last before it at once.
+		u64 clocks = (catchAt - 1 - md.cpuThread.clock) / md.cpuThread.scalar;
+		cpuStep(clocks < 0x10000 ? (u32) clocks : 0x10000);
+		waited = md.cpuThread.clock;
 	}
 	m68kInstruction();
 }
