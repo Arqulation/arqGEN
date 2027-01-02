@@ -266,6 +266,14 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The pads in both ports when the frontend asks for a plain one: six buttons, or three, which a few "
 		"games need.",
 		NULL, "input", { { "6-Button", NULL }, { "3-Button", NULL }, { NULL, NULL } }, "6-Button" },
+	{ "arq_gen_multitap", "Team Player", NULL,
+		"Auto: a Team Player in port 1 for a game whose header says it takes one, so four can play. Applies when "
+		"a game next starts.",
+		NULL, "input", { { "Off", NULL }, { "Auto", NULL }, { NULL, NULL } }, "Off" },
+	{ "arq_gen_multitap", "Team Player", NULL,
+		"Auto: a Team Player in port 1 for a game whose header says it takes one, so four can play. Applies when "
+		"a game next starts.",
+		NULL, "input", { { "Off", NULL }, { "Auto", NULL }, { NULL, NULL } }, "Off" },
 	{ "arq_gen_left_stick_dpad", "Left Stick as D-Pad", NULL, "The left stick presses the D-pad too. Off: the game ignores the left stick.",
 		NULL, "input", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
 	{ "arq_gen_osk", "On-Screen Keyboard", NULL,
@@ -1386,6 +1394,7 @@ enum {
 
 static unsigned portDevice[2] = {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD};
 static int plugged[2];      // what each port has, as the system names it
+static bool gameTeamPlayer;  // a Team Player in port 1, for a game whose header says it takes one
 static bool gamePaddle, gameSportsPad, gameGraphicBoard;
 static double paddlePosition[2];
 
@@ -1396,6 +1405,9 @@ static int deviceFor(unsigned port) {
 		// the 4-Way Play is in both ports when either has it
 		if (device == DEVICE_4WAY_PLAY || portDevice[port ^ 1] == DEVICE_4WAY_PLAY) {
 			return MD_PAD_4WAY_PLAY;
+		}
+		if (port == 0 && device == RETRO_DEVICE_JOYPAD && gameTeamPlayer) {
+			return MD_PAD_TEAM_PLAYER;
 		}
 		return device == RETRO_DEVICE_NONE ? MD_PAD_NONE : device == DEVICE_MD3 ? MD_PAD_CONTROL : device == DEVICE_MD6 ? MD_PAD_FIGHTING
 		       : device == DEVICE_MOUSE ? MD_PAD_MOUSE : device == DEVICE_TEAM_PLAYER ? MD_PAD_TEAM_PLAYER
@@ -1418,6 +1430,19 @@ static int deviceFor(unsigned port) {
 	}
 	return port == 0 && gamePaddle ? MS_DEVICE_PADDLE : port == 0 && gameSportsPad ? MS_DEVICE_SPORTS_PAD
 	       : port == 0 && gameGraphicBoard ? MS_DEVICE_GRAPHIC_BOARD : MS_DEVICE_GAMEPAD;
+}
+
+// The header's list of the devices a Mega Drive game takes, at 0x190: '4' is the Team Player.
+static bool headerTakesTeamPlayer(void) {
+	if (!md.cart.rom || md.cart.romSize < 0x200 >> 1) {
+		return false;
+	}
+	for (unsigned n = 0x190; n < 0x1a0; ++n) {
+		if ((u8) (md.cart.rom[n >> 1] >> (n & 1 ? 0 : 8)) == '4') {
+			return true;
+		}
+	}
+	return false;
 }
 
 // The devices chosen, into the game running (the SG-1000 has pads only, the ColecoVision plugColeco's).
@@ -4100,6 +4125,10 @@ bool retro_load_game(const struct retro_game_info* info) {
 	applyCpuClock();
 	giveMemoryMaps();
 	loaded = true;
+	gameTeamPlayer = systemKind == SYSTEM_MD && optionIs(environment, "arq_gen_multitap", "Auto") && headerTakesTeamPlayer();
+	if (gameTeamPlayer) {
+		plugDevices();
+	}
 	if (useOsk()) {
 		giveDescriptors(true);
 	}
@@ -4137,6 +4166,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 }
 
 void retro_unload_game(void) {
+	gameTeamPlayer = false;
 	vgmStop();
 	forgetCheats();
 	patchCount = cheatCount = 0;
