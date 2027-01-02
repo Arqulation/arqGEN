@@ -2614,7 +2614,7 @@ static bool mdCheat(const char* code, struct Cheat* cheat) {
 }
 
 // A Master System, Game Gear or SG-1000 code: DDA-AAA or DDA-AAA-CCC (Game Genie), 00AA-AADD (Pro
-// Action Replay) or AAAA:DD.
+// Action Replay), AAAA:DD or AAAA-DD.
 static bool msCheat(const char* code, struct Cheat* cheat, int* compare) {
 	size_t length = strlen(code);
 	u32 address, data, ref;
@@ -2642,7 +2642,7 @@ static bool msCheat(const char* code, struct Cheat* cheat, int* compare) {
 		if (!hexValue(code + 2, 5, "-", &address) || !hexValue(code + 7, 2, "", &data)) {
 			return false;
 		}
-	} else if (length == 7 && code[4] == ':') {
+	} else if (length == 7 && (code[4] == ':' || code[4] == '-')) {
 		if (!hexValue(code, 4, "", &address) || !hexValue(code + 5, 2, "", &data)) {
 			return false;
 		}
@@ -2727,6 +2727,21 @@ static void applyCheats(void) {
 			continue;
 		}
 		for (char* code = strtok(text, "+ ,;\t\n"); code; code = strtok(NULL, "+ ,;\t\n")) {
+			// a Mega Drive address and value with a space between them, as cheat files write them: AAAAAA DDDD,
+			// or the Action Replay's own two groups of five
+			size_t const digits = megaDrive() ? strlen(code) : 0;
+			u32 first = 0, second = 0;
+			if ((digits == 5 || digits == 6) && hexValue(code, digits, "", &first)) {
+				char* next = strtok(NULL, "+ ,;\t\n");
+				if (next && strlen(next) <= 5 && hexValue(next, strlen(next), "", &second) && (digits == 6 || strlen(next) == 5)) {
+					char pair[16];
+					snprintf(pair, sizeof(pair), "%06X:%04X", digits == 6 ? first : first << 4 | second >> 16, second & 0xffff);
+					addCheat(pair);
+				} else if (next) {
+					addCheat(next);
+				}
+				continue;
+			}
 			addCheat(code);
 		}
 		free(text);
